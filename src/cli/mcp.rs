@@ -1,0 +1,525 @@
+//! Built-in Model Context Protocol (MCP) server over stdio JSON-RPC 2.0.
+//!
+//! Lets AI agents (Antigravity, Claude, Cursor, Codex, etc.) drive Polaris
+//! atomically without fragile shell wrappers or manual clicks.
+
+use anyhow::Result;
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+	io::{self, BufRead, Write},
+	path::PathBuf,
+};
+
+use crate::{
+	cli::{audit_assets, check, client_util, consent, diff, exec, pull, pull_instance, push, save, status, sync_file},
+	sessions,
+};
+
+/// Start built-in Model Context Protocol (MCP) server over stdio
+#[derive(Parser)]
+pub struct Mcp {
+	/// Default project path used when tool calls omit `project`
+	#[arg(short = 'p', long)]
+	project: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+	#[allow(dead_code)]
+	jsonrpc: Option<String>,
+	#[serde(default)]
+	id: Option<Value>,
+	method: String,
+	#[serde(default)]
+	params: Value,
+}
+
+#[derive(Serialize)]
+pub struct RpcResponse {
+	jsonrpc: &'static str,
+	id: Value,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	result: Option<Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	error: Option<RpcError>,
+}
+
+#[derive(Serialize)]
+pub struct RpcError {
+	code: i32,
+	message: String,
+}
+
+impl Mcp {
+	pub fn main(self) -> Result<()> {
+		let stdin = io::stdin();
+		let stdout = io::stdout();
+		let mut out = stdout.lock();
+
+		for line in stdin.lock().lines() {
+			let line = match line {
+				Ok(l) => l,
+				Err(_) => break,
+			};
+			let trimmed = line.trim();
+			if trimmed.is_empty() {
+				continue;
+			}
+
+			let req: RpcRequest = match serde_json::from_str(trimmed) {
+				Ok(r) => r,
+				Err(err) => {
+					let resp = RpcResponse {
+						jsonrpc: "2.0",
+						id: Value::Null,
+						result: None,
+						error: Some(RpcError {
+							code: -32700,
+							message: format!("Parse error: {err}"),
+						}),
+					};
+					writeln!(out, "{}", serde_json::to_string(&resp)?)?;
+					out.flush()?;
+					continue;
+				}
+			};
+
+			// Notifications (no id) require no response
+			let Some(id) = req.id else {
+				continue;
+			};
+
+			let response = handle_rpc_request(id, &req.method, &req.params, self.project.as_ref());
+			writeln!(out, "{}", serde_json::to_string(&response)?)?;
+			out.flush()?;
+		}
+
+		Ok(())
+	}
+}
+
+pub fn handle_rpc_request(id: Value, method: &str, params: &Value, default_project: Option<&PathBuf>) -> RpcResponse {
+	match method {
+		"initialize" => RpcResponse {
+			jsonrpc: "2.0",
+			id,
+			result: Some(json!({
+				"protocolVersion": "2024-11-05",
+				"capabilities": {
+					"tools": {}
+				},
+				"serverInfo": {
+					"name": "polaris",
+					"version": env!("CARGO_PKG_VERSION")
+				}
+			})),
+			error: None,
+		},
+		"ping" => RpcResponse {
+			jsonrpc: "2.0",
+			id,
+			result: Some(json!({})),
+			error: None,
+		},
+		"tools/list" => RpcResponse {
+			jsonrpc: "2.0",
+			id,
+			result: Some(json!({ "tools": tool_definitions() })),
+			error: None,
+		},
+		"tools/call" => {
+			let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+			let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+			match dispatch_tool(tool_name, &args, default_project) {
+				Ok((val, is_error)) => RpcResponse {
+					jsonrpc: "2.0",
+					id,
+					result: Some(json!({
+						"content": [{
+							"type": "text",
+							"text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+						}],
+						"isError": is_error
+					})),
+					error: None,
+				},
+				Err(err) => RpcResponse {
+					jsonrpc: "2.0",
+					id,
+					result: Some(json!({
+						"content": [{
+							"type": "text",
+							"text": serde_json::to_string_pretty(&json!({
+								"ok": false,
+								"error": err.to_string()
+							})).unwrap_or_default()
+						}],
+						"isError": true
+					})),
+					error: None,
+				},
+			}
+		}
+		other => RpcResponse {
+			jsonrpc: "2.0",
+			id,
+			result: None,
+			error: Some(RpcError {
+				code: -32601,
+				message: format!("Method not found: {other}"),
+			}),
+		},
+	}
+}
+
+fn opt_str(args: &Value, key: &str) -> Option<String> {
+	args.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn opt_path(args: &Value, key: &str, default_project: Option<&PathBuf>) -> Option<PathBuf> {
+	opt_str(args, key)
+		.map(PathBuf::from)
+		.or_else(|| default_project.cloned())
+}
+
+fn opt_u16(args: &Value, key: &str) -> Option<u16> {
+	args.get(key)
+		.and_then(Value::as_u64)
+		.and_then(|n| u16::try_from(n).ok())
+}
+
+fn opt_bool(args: &Value, key: &str) -> Option<bool> {
+	args.get(key).and_then(Value::as_bool)
+}
+
+fn opt_timeout_ms(args: &Value, default_secs: u64) -> u64 {
+	args.get("timeout")
+		.and_then(Value::as_u64)
+		.unwrap_or(default_secs)
+		.saturating_mul(1000)
+		.clamp(1000, 120_000)
+}
+
+fn dispatch_tool(name: &str, args: &Value, default_project: Option<&PathBuf>) -> Result<(Value, bool)> {
+	let project = opt_path(args, "project", default_project);
+	let session = opt_str(args, "session");
+	let host = opt_str(args, "host");
+	let port = opt_u16(args, "port");
+
+	match name {
+		"polaris_status" => {
+			let report = status::collect_status(project, session, host, port)?;
+			let ok = report.ok;
+			Ok((serde_json::to_value(report)?, !ok))
+		}
+		"polaris_list" => {
+			let all = sessions::get_all()?;
+			let list: Vec<Value> = all
+				.into_iter()
+				.map(|(id, s)| {
+					json!({
+						"id": id,
+						"pid": s.pid,
+						"address": s.get_address(),
+						"project": s.project,
+						"projects": s.projects,
+						"running": crate::util::process_exists(s.pid),
+					})
+				})
+				.collect();
+			Ok((json!({ "ok": true, "sessions": list }), false))
+		}
+		"polaris_push" => {
+			let project_path = client_util::resolve_optional_project(project);
+			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let val = push::run_push(
+				&target,
+				opt_bool(args, "scriptsOnly"),
+				opt_bool(args, "validate").unwrap_or(true),
+				opt_bool(args, "dryRun").unwrap_or(false),
+				opt_bool(args, "force").unwrap_or(false),
+				opt_timeout_ms(args, 15),
+			)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_pull" => {
+			let project_path = client_util::resolve_optional_project(project);
+			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let val = pull::run_pull(
+				&target,
+				opt_bool(args, "scriptsOnly"),
+				opt_bool(args, "dryRun").unwrap_or(false),
+				opt_timeout_ms(args, 20),
+			)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_diff" => {
+			let project_path = client_util::resolve_optional_project(project);
+			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let val = diff::run_diff(&target, opt_bool(args, "scriptsOnly"), opt_timeout_ms(args, 20))?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_sync_file" => {
+			let file = opt_str(args, "file").ok_or_else(|| anyhow::anyhow!("Missing required argument 'file'"))?;
+			let project_path = client_util::resolve_optional_project(project);
+			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let val = sync_file::run_sync_file(
+				&target,
+				PathBuf::from(file),
+				opt_str(args, "direction").as_deref().unwrap_or("push"),
+				opt_str(args, "expectedHash"),
+				opt_bool(args, "force").unwrap_or(false),
+				opt_bool(args, "validate").unwrap_or(true),
+				opt_timeout_ms(args, 15),
+			)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_exec" => {
+			let code = opt_str(args, "code").ok_or_else(|| anyhow::anyhow!("Missing required argument 'code'"))?;
+			let mode = opt_str(args, "mode").unwrap_or_else(|| String::from("edit"));
+			let project_path = client_util::resolve_optional_project(project);
+			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let res = exec::run_exec(
+				&target,
+				&code,
+				&mode,
+				opt_timeout_ms(args, 15),
+				true,
+				opt_bool(args, "validate").unwrap_or(true),
+				false,
+			)?;
+			let ok = res.ok;
+			Ok((serde_json::to_value(res)?, !ok))
+		}
+		"polaris_check" => {
+			let target = opt_str(args, "target").map(PathBuf::from).or(project);
+			let report = check::run_check(target)?;
+			let ok = report.ok;
+			Ok((serde_json::to_value(report)?, !ok))
+		}
+		"polaris_audit_assets" => {
+			let report = audit_assets::run_audit(
+				project,
+				opt_bool(args, "studio").unwrap_or(false),
+				opt_timeout_ms(args, 30),
+				session,
+				host,
+				port,
+			)?;
+			let ok = report.ok;
+			Ok((serde_json::to_value(report)?, !ok))
+		}
+		"polaris_consent" => {
+			let project_path = client_util::resolve_optional_project(project);
+			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let decision = opt_str(args, "decision");
+			let val = consent::run_consent(&target, decision.as_deref())?;
+			Ok((val, false))
+		}
+		"polaris_pull_instance" => {
+			let instance_path = opt_str(args, "instancePath")
+				.ok_or_else(|| anyhow::anyhow!("Missing required argument 'instancePath'"))?;
+			let output =
+				opt_str(args, "output").ok_or_else(|| anyhow::anyhow!("Missing required argument 'output'"))?;
+			let project_path = client_util::resolve_optional_project(project);
+			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let val = pull_instance::run_pull_instance(
+				&target,
+				&instance_path,
+				PathBuf::from(output),
+				opt_timeout_ms(args, 30),
+			)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_save" => {
+			let project_path = client_util::resolve_optional_project(project);
+			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let notes = opt_str(args, "notes");
+			let allow_shortcut = opt_bool(args, "allowShortcut").unwrap_or(true);
+			let val = save::run_save(&target, notes.as_deref(), allow_shortcut, opt_timeout_ms(args, 20))?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		unknown => anyhow::bail!("Unknown Polaris MCP tool: {unknown}"),
+	}
+}
+
+pub fn tool_definitions() -> Value {
+	json!([
+		{
+			"name": "polaris_status",
+			"description": "Verify real Roblox Studio connection, placeId/gameId match against default.project.json, Team Create state, pending consent prompts and Luau validation errors.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"project": { "type": "string", "description": "Optional project directory or .project.json path" },
+					"session": { "type": "string" },
+					"host": { "type": "string" },
+					"port": { "type": "integer" }
+				}
+			}
+		},
+		{
+			"name": "polaris_list",
+			"description": "List all active Polaris daemon sessions, ports, PIDs and mounted projects.",
+			"inputSchema": { "type": "object", "properties": {} }
+		},
+		{
+			"name": "polaris_push",
+			"description": "One-shot push of local disk changes to the connected Roblox Studio session with Luau syntax pre-validation and Studio ACK.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"project": { "type": "string" },
+					"scriptsOnly": { "type": "boolean", "description": "Only push Luau scripts; leave UI, PBR models and audio untouched" },
+					"dryRun": { "type": "boolean" },
+					"validate": { "type": "boolean", "default": true },
+					"force": { "type": "boolean" },
+					"timeout": { "type": "integer", "default": 15 }
+				}
+			}
+		},
+		{
+			"name": "polaris_pull",
+			"description": "One-shot pull of changes from Roblox Studio back to local disk.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"project": { "type": "string" },
+					"scriptsOnly": { "type": "boolean" },
+					"dryRun": { "type": "boolean" },
+					"timeout": { "type": "integer", "default": 20 }
+				}
+			}
+		},
+		{
+			"name": "polaris_diff",
+			"description": "Compute live differences between disk and the connected Roblox Studio place without modifying either side.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"project": { "type": "string" },
+					"scriptsOnly": { "type": "boolean" },
+					"timeout": { "type": "integer", "default": 20 }
+				}
+			}
+		},
+		{
+			"name": "polaris_sync_file",
+			"description": "Atomically sync a single file between disk and Roblox Studio with SHA-256 checksum and drift conflict detection.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["file"],
+				"properties": {
+					"file": { "type": "string", "description": "Path to the file to sync" },
+					"direction": { "type": "string", "enum": ["push", "pull", "auto"], "default": "push" },
+					"expectedHash": { "type": "string", "description": "Optional SHA-256 checksum to guard against concurrent edits" },
+					"force": { "type": "boolean", "default": false },
+					"validate": { "type": "boolean", "default": true },
+					"project": { "type": "string" },
+					"timeout": { "type": "integer", "default": 15 }
+				}
+			}
+		},
+		{
+			"name": "polaris_exec",
+			"description": "Execute Luau code inside Roblox Studio (edit, server or client Playtest context) and return structured { ok, result, logs, error, traceback }.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["code"],
+				"properties": {
+					"code": { "type": "string", "description": "Luau source code to execute" },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"validate": { "type": "boolean", "default": true },
+					"project": { "type": "string" },
+					"timeout": { "type": "integer", "default": 15 }
+				}
+			}
+		},
+		{
+			"name": "polaris_check",
+			"description": "Offline Luau syntax pre-validator for a single file or entire project.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"target": { "type": "string", "description": "File or project path" }
+				}
+			}
+		},
+		{
+			"name": "polaris_audit_assets",
+			"description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references for broken, empty, placeholder, local-only or inaccessible assets.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"project": { "type": "string" },
+					"studio": { "type": "boolean", "default": false, "description": "Also verify asset permissions live in Studio" },
+					"timeout": { "type": "integer", "default": 30 }
+				}
+			}
+		},
+		{
+			"name": "polaris_consent",
+			"description": "Inspect or answer a pending Studio plugin confirmation prompt without clicking in the UI.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"decision": { "type": "string", "enum": ["accept", "reject"] },
+					"project": { "type": "string" }
+				}
+			}
+		},
+		{
+			"name": "polaris_pull_instance",
+			"description": "Extract a specific instance subtree from connected Roblox Studio (e.g. game.StarterGui.OvergrownUI) to a .rbxmx or .rbxm file on disk.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["instancePath", "output"],
+				"properties": {
+					"instancePath": { "type": "string", "description": "Instance path in Studio (e.g. game.StarterGui.HUD)" },
+					"output": { "type": "string", "description": "Output .rbxmx or .rbxm path on disk" },
+					"project": { "type": "string" },
+					"timeout": { "type": "integer", "default": 30 }
+				}
+			}
+		},
+		{
+			"name": "polaris_save",
+			"description": "Commit Team Create script drafts and trigger native Roblox Studio save with optional notes.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"notes": { "type": "string", "description": "Optional save description / waypoint note" },
+					"allowShortcut": { "type": "boolean", "default": true },
+					"project": { "type": "string" },
+					"timeout": { "type": "integer", "default": 20 }
+				}
+			}
+		}
+	])
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn mcp_initialize_and_tools_list_return_valid_jsonrpc() {
+		let init = handle_rpc_request(json!(1), "initialize", &json!({}), None);
+		assert!(init.error.is_none());
+		assert_eq!(init.result.unwrap()["serverInfo"]["name"], "polaris");
+
+		let tools = handle_rpc_request(json!(2), "tools/list", &json!({}), None);
+		assert!(tools.error.is_none());
+		let arr = tools.result.unwrap()["tools"].as_array().unwrap().clone();
+		assert!(arr.len() >= 10);
+	}
+}

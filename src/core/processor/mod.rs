@@ -5,16 +5,20 @@ use log::{debug, error, info, trace, warn};
 use serde::Deserialize;
 use std::{
 	io::IsTerminal,
-	sync::{Arc, Mutex},
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc, Mutex,
+	},
 	thread::Builder,
 };
 
-use super::{changes::Changes, queue::Queue, tree::Tree};
+use super::{changes::Changes, collect_changes_luau_issues, filter_changes_scripts_only, queue::Queue, tree::Tree};
 use crate::{
 	argon_error, argon_warn,
 	config::Config,
 	constants::BLACKLISTED_PATHS,
 	lock, logger,
+	luau_check::SyntaxIssue,
 	project::{Project, ProjectDetails},
 	server,
 	vfs::{Vfs, VfsEvent},
@@ -35,12 +39,23 @@ pub struct Processor {
 }
 
 impl Processor {
-	pub fn new(queue: Arc<Queue>, tree: Arc<Mutex<Tree>>, vfs: Arc<Vfs>, project: Arc<Mutex<Project>>) -> Self {
+	pub fn new(
+		queue: Arc<Queue>,
+		tree: Arc<Mutex<Tree>>,
+		vfs: Arc<Vfs>,
+		project: Arc<Mutex<Project>>,
+		scripts_only: Arc<AtomicBool>,
+		validate_luau: Arc<AtomicBool>,
+		validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
+	) -> Self {
 		let handler = Arc::new(Handler {
 			queue,
 			tree,
 			vfs: vfs.clone(),
 			project,
+			scripts_only,
+			validate_luau,
+			validation_errors,
 		});
 
 		let handler = handler.clone();
@@ -80,6 +95,9 @@ struct Handler {
 	tree: Arc<Mutex<Tree>>,
 	vfs: Arc<Vfs>,
 	project: Arc<Mutex<Project>>,
+	scripts_only: Arc<AtomicBool>,
+	validate_luau: Arc<AtomicBool>,
+	validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
 }
 
 impl Handler {
@@ -92,7 +110,7 @@ impl Handler {
 		let mut tree = lock!(self.tree);
 		let path = event.path();
 
-		let changes = {
+		let mut changes = {
 			if BLACKLISTED_PATHS.iter().any(|blacklisted| path.ends_with(blacklisted)) {
 				trace!("Processing of {path:?} aborted: blacklisted");
 				return;
@@ -127,7 +145,33 @@ impl Handler {
 			changes
 		};
 
+		if self.scripts_only.load(Ordering::Relaxed) {
+			changes = filter_changes_scripts_only(changes, &tree);
+		}
+
 		if !changes.is_empty() {
+			if self.validate_luau.load(Ordering::Relaxed) {
+				let mut issues = Vec::new();
+				collect_changes_luau_issues(&changes, &tree, &mut issues);
+
+				if !issues.is_empty() {
+					for issue in &issues {
+						let file = issue.file.as_deref().unwrap_or("<script>");
+						argon_error!(
+							"Luau syntax error in {}:{}:{}: {} (push blocked)",
+							file,
+							issue.line,
+							issue.column,
+							issue.message
+						);
+					}
+					*lock!(self.validation_errors) = issues;
+					return;
+				} else {
+					lock!(self.validation_errors).clear();
+				}
+			}
+
 			trace!("Synced {} changes", changes.total());
 
 			let result = self.queue.push(server::SyncChanges(changes), None);
@@ -148,13 +192,14 @@ impl Handler {
 			if let VfsEvent::Write(_) = event {
 				debug!("Project file was modified. Reloading project..");
 
-				let old_details = ProjectDetails::from_project(&project, &tree);
+				let scripts_only = self.scripts_only.load(Ordering::Relaxed);
+				let old_details = ProjectDetails::from_project(&project, &tree).with_scripts_only(scripts_only);
 
 				match project.reload() {
 					Ok(project) => {
 						info!("Project reloaded");
 
-						let details = ProjectDetails::from_project(project, &tree);
+						let details = ProjectDetails::from_project(project, &tree).with_scripts_only(scripts_only);
 
 						if details == old_details {
 							return;
@@ -177,8 +222,17 @@ impl Handler {
 	fn on_client_event(&self, request: WriteRequest) {
 		profiling::start_frame!();
 
-		let changes = request.changes;
+		let mut changes = request.changes;
 		let client_id = request.client_id;
+
+		if self.scripts_only.load(Ordering::Relaxed) {
+			let tree = lock!(self.tree);
+			changes = filter_changes_scripts_only(changes, &tree);
+		}
+
+		if changes.is_empty() {
+			return;
+		}
 
 		trace!("Received client event: {:?} changes", changes.total());
 

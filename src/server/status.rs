@@ -1,33 +1,106 @@
-use actix_web::{get, web::Data, HttpResponse, Responder};
+use actix_web::{get, web::Data, HttpRequest, HttpResponse, Responder};
 use serde::Serialize;
 use std::sync::Arc;
 
-use crate::core::{consent::Pending, Core};
+use crate::{core::consent::Pending, luau_check::SyntaxIssue, server::Router};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientRoleInfo {
+	name: String,
+	role: String,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Status {
 	clients: Vec<String>,
-	/// Confirmation the plugin is waiting on, so `list` can explain why a
-	/// session is not syncing instead of just showing an empty client list
+	client_roles: Vec<ClientRoleInfo>,
+	/// Confirmation the plugin is waiting on, so `list` and `status` can explain
+	/// why a session is not syncing instead of just showing an empty client list
 	pending: Option<Pending>,
-	/// Place the attached editor is on, which is how `list` tells two sessions
-	/// apart when they use the same project name
+	/// Place the attached editor is on
 	#[serde(skip_serializing_if = "Option::is_none")]
 	place_id: Option<u64>,
+	/// Game (Universe) the attached editor is on
+	#[serde(skip_serializing_if = "Option::is_none")]
+	game_id: Option<u64>,
+	/// Current Studio mode (`edit` or `play`)
+	studio_mode: String,
+	/// Whether Studio reported Team Create active
+	team_create: bool,
+	/// Bound project metadata
+	project_name: String,
+	project_path: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	bound_game_id: Option<u64>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	bound_place_ids: Vec<u64>,
+	scripts_only: bool,
+	validate_luau: bool,
+	unsynced_changes: usize,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	validation_errors: Vec<SyntaxIssue>,
+	multi_project: bool,
+	route_count: usize,
 }
 
-/// Reports which editors are attached to this session, so `list` and the
-/// editor extension can tell "server up" from "Studio actually connected"
+/// Reports which editors are attached to this session and full Studio state,
+/// so `list`, `status`, MCP and editor extensions can tell "server up" from
+/// "Studio actually connected to the matching place".
 #[get("/status")]
-async fn main(core: Data<Arc<Core>>) -> impl Responder {
-	let clients = core.queue().clients();
+async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Responder {
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
+
+	let queue = core.queue();
+	let clients = queue.clients();
+	let client_roles = queue
+		.client_roles()
+		.into_iter()
+		.map(|(name, role)| ClientRoleInfo { name, role })
+		.collect();
 	let pending = core.consent().get();
 	let place_id = core.place();
+	let game_id = core.game_id();
+	let studio_mode = core.studio_mode();
+	let team_create = core.team_create();
+	let scripts_only = core.scripts_only();
+	let validate_luau = core.validate_luau();
+	let unsynced_changes = queue.unsynced_count();
+	let validation_errors = core.validation_errors();
+
+	let (project_name, project_path, bound_game_id, bound_place_ids) = {
+		let p = core.project();
+		(
+			p.name.clone(),
+			p.path.to_string_lossy().to_string(),
+			p.game_id,
+			p.place_ids.clone(),
+		)
+	};
+
+	let route_count = router.list_routes().len();
 
 	HttpResponse::Ok().json(Status {
 		clients,
+		client_roles,
 		pending,
 		place_id,
+		game_id,
+		studio_mode,
+		team_create,
+		project_name,
+		project_path,
+		bound_game_id,
+		bound_place_ids,
+		scripts_only,
+		validate_luau,
+		unsynced_changes,
+		validation_errors,
+		multi_project: route_count > 1,
+		route_count,
 	})
 }

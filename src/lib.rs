@@ -2,6 +2,7 @@
 
 use rbx_dom_weak::{types::Variant, UstrMap};
 
+pub mod audit;
 pub mod cli;
 pub mod config;
 pub mod constants;
@@ -12,6 +13,7 @@ pub mod glob;
 pub mod installer;
 pub mod integration;
 pub mod logger;
+pub mod luau_check;
 pub mod middleware;
 pub mod program;
 pub mod project;

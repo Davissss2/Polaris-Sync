@@ -6,6 +6,7 @@ use std::{path::PathBuf, process, sync::Arc, thread};
 
 use crate::{
 	argon_error, argon_info, argon_warn,
+	cli::Cli,
 	config::Config,
 	core::Core,
 	ext::PathExt,
@@ -27,11 +28,15 @@ pub struct Serve {
 	#[arg()]
 	session: Option<String>,
 
+	/// Additional projects to serve on the same daemon (routed automatically by placeId/gameId)
+	#[arg(long = "multi", value_name = "PROJECT", num_args = 1..)]
+	multi: Vec<PathBuf>,
+
 	/// Server host name
 	#[arg(short = 'H', long)]
 	host: Option<String>,
 
-	/// Server port
+	/// Server port (pass 0 to pick a free dynamic port)
 	#[arg(short = 'P', long)]
 	port: Option<u16>,
 
@@ -42,6 +47,14 @@ pub struct Serve {
 	/// Whether to run using roblox-ts
 	#[arg(short, long)]
 	ts: bool,
+
+	/// Sync only Luau scripts (never modify or delete Studio UI, MeshParts, or Audio)
+	#[arg(long)]
+	scripts_only: bool,
+
+	/// Disable Luau syntax pre-validation before pushing script changes to Studio
+	#[arg(long, alias = "no-check")]
+	no_validate: bool,
 
 	/// Run Polaris asynchronously
 	#[arg(short = 'A', long = "async")]
@@ -58,6 +71,10 @@ pub struct Serve {
 
 impl Serve {
 	pub fn main(self) -> Result<()> {
+		if !self.multi.is_empty() {
+			return self.serve_multi();
+		}
+
 		let project_path = project::resolve(self.project.clone().unwrap_or_default())?;
 
 		Config::load_workspace(project_path.get_parent());
@@ -111,29 +128,13 @@ impl Serve {
 			}
 		}
 
-		let core = Core::new(project, true)?;
+		let scripts_only = self.scripts_only || config.scripts_only;
+		let validate_luau = !self.no_validate && config.validate_luau;
+
+		let core = Core::new_with_options(project, true, scripts_only, validate_luau)?;
 		let host = self.host.unwrap_or(core.host().unwrap_or(config.host.clone()));
-		let mut port = self.port.unwrap_or(core.port().unwrap_or(config.port));
-
-		if !server::is_port_free(&host, port) {
-			if config.scan_ports {
-				let new_port = server::get_free_port(&host, port);
-
-				argon_warn!(
-					"Port {} is already in use, using {} instead!",
-					port.to_string().bold(),
-					new_port.to_string().bold()
-				);
-
-				port = new_port;
-			} else {
-				bail!(
-					"Port {} is already in use! Enable {} setting to use first available port automatically",
-					port.to_string().bold(),
-					"scan_ports".bold()
-				);
-			}
-		}
+		let requested_port = self.port.unwrap_or(core.port().unwrap_or(config.port));
+		let port = resolve_port(&host, requested_port, config.scan_ports)?;
 
 		let core = Arc::new(core);
 
@@ -169,34 +170,107 @@ impl Serve {
 			Some(project_path.clone()),
 		)?;
 
-		let token = if self.secure {
-			let token = util::get_or_create_token()?;
-
-			argon_info!(
-				"Session token: {}. Paste it in the Polaris plugin settings",
-				token.bold()
-			);
-
-			Some(token)
-		} else {
-			argon_warn!(
-				"Session is open: any local process can control it. Run {} to require a token",
-				"polaris serve --secure".bold()
-			);
-
-			None
-		};
-
+		let token = resolve_token(self.secure)?;
 		let server = Server::new(core, &host, port, token);
 
-		argon_info!(
-			"Serving on: {}, project: {}",
-			server::format_address(&host, port).bold(),
-			project_path.to_string().bold()
-		);
+		if Cli::json() {
+			println!(
+				"{}",
+				serde_json::to_string(&serde_json::json!({
+					"address": server::format_address(&host, port),
+					"host": host,
+					"port": port,
+					"project": project_path.to_string_lossy(),
+					"scriptsOnly": scripts_only,
+					"validateLuau": validate_luau,
+				}))?
+			);
+		} else {
+			argon_info!(
+				"Serving on: {}, project: {}{}",
+				server::format_address(&host, port).bold(),
+				project_path.to_string().bold(),
+				if scripts_only { " (scripts-only)" } else { "" }
+			);
+		}
 
 		server.start()?;
 
+		Ok(())
+	}
+
+	fn serve_multi(self) -> Result<()> {
+		let config = Config::new();
+		let scripts_only = self.scripts_only || config.scripts_only;
+		let validate_luau = !self.no_validate && config.validate_luau;
+
+		let mut paths = Vec::new();
+		if let Some(first) = self.project {
+			paths.push(first);
+		}
+		paths.extend(self.multi);
+
+		let mut resolved_paths = Vec::new();
+		let mut cores = Vec::new();
+
+		for raw in paths {
+			let resolved = project::resolve(raw)?;
+			if !resolved.exists() {
+				bail!("Project file not found: {}", resolved.to_string().bold());
+			}
+			let project = Project::load(&resolved)?;
+			if !project.is_place() {
+				bail!("Cannot serve non-place project: {}", resolved.to_string().bold());
+			}
+			let core = Core::new_with_options(project, true, scripts_only, validate_luau)?;
+			resolved_paths.push(resolved);
+			cores.push(Arc::new(core));
+		}
+
+		if cores.is_empty() {
+			bail!("No projects provided to `--multi`");
+		}
+
+		let host = self.host.unwrap_or_else(|| config.host.clone());
+		let requested_port = self.port.unwrap_or(config.port);
+		let port = resolve_port(&host, requested_port, config.scan_ports)?;
+
+		let first_project = resolved_paths.first().cloned();
+		sessions::add_with_projects(
+			self.session,
+			Some(host.clone()),
+			Some(port),
+			process::id(),
+			config.run_async,
+			first_project,
+			resolved_paths.clone(),
+		)?;
+
+		let token = resolve_token(self.secure)?;
+		let server = Server::new_multi(cores, &host, port, token);
+
+		if Cli::json() {
+			println!(
+				"{}",
+				serde_json::to_string(&serde_json::json!({
+					"address": server::format_address(&host, port),
+					"host": host,
+					"port": port,
+					"multiProject": true,
+					"projects": resolved_paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+					"scriptsOnly": scripts_only,
+					"validateLuau": validate_luau,
+				}))?
+			);
+		} else {
+			argon_info!(
+				"Serving {} projects on {} (auto-routed by placeId/gameId)",
+				resolved_paths.len().to_string().bold(),
+				server::format_address(&host, port).bold()
+			);
+		}
+
+		server.start()?;
 		Ok(())
 	}
 
@@ -229,12 +303,70 @@ impl Serve {
 			args.push("--ts".into());
 		}
 
+		if self.scripts_only {
+			args.push("--scripts-only".into());
+		}
+
+		if self.no_validate {
+			args.push("--no-validate".into());
+		}
+
 		if self.secure {
 			args.push("--secure".into());
 		}
 
+		args.push("--polaris-spawn".into());
+
 		Program::new(ProgramName::Polaris).args(args).spawn()?;
 
 		Ok(())
+	}
+}
+
+fn resolve_port(host: &str, requested_port: u16, scan_ports: bool) -> Result<u16> {
+	if requested_port == 0 {
+		return Ok(server::get_free_port(host, 0));
+	}
+
+	if !server::is_port_free(host, requested_port) {
+		if scan_ports {
+			let new_port = server::get_free_port(host, requested_port);
+
+			argon_warn!(
+				"Port {} is already in use, using {} instead!",
+				requested_port.to_string().bold(),
+				new_port.to_string().bold()
+			);
+
+			Ok(new_port)
+		} else {
+			bail!(
+				"Port {} is already in use! Enable {} setting or pass `--port 0` to pick a free port automatically",
+				requested_port.to_string().bold(),
+				"scan_ports".bold()
+			);
+		}
+	} else {
+		Ok(requested_port)
+	}
+}
+
+fn resolve_token(secure: bool) -> Result<Option<String>> {
+	if secure {
+		let token = util::get_or_create_token()?;
+
+		argon_info!(
+			"Session token: {}. Paste it in the Polaris plugin settings",
+			token.bold()
+		);
+
+		Ok(Some(token))
+	} else {
+		argon_warn!(
+			"Session is open: any local process can control it. Run {} to require a token",
+			"polaris serve --secure".bold()
+		);
+
+		Ok(None)
 	}
 }

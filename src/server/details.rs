@@ -1,12 +1,19 @@
 use actix_msgpack::MsgPackResponseBuilder;
-use actix_web::{get, web::Data, HttpResponse, Responder};
+use actix_web::{get, web::Data, HttpRequest, HttpResponse, Responder};
 use log::trace;
 use std::sync::Arc;
 
-use crate::{core::Core, project::ProjectDetails};
+use crate::{project::ProjectDetails, server::Router};
 
 #[get("/details")]
-async fn main(core: Data<Arc<Core>>) -> impl Responder {
+async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Responder {
 	trace!("Received request: details");
-	HttpResponse::Ok().msgpack(ProjectDetails::from_project(&core.project(), &core.tree()))
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
+
+	let details = ProjectDetails::from_project(&core.project(), &core.tree()).with_scripts_only(core.scripts_only());
+	HttpResponse::Ok().msgpack(details)
 }

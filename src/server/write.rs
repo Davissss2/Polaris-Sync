@@ -4,15 +4,15 @@ use log::trace;
 use std::sync::Arc;
 
 use crate::{
-	core::{processor::WriteRequest, Core},
-	server::{self, Auth},
+	core::processor::WriteRequest,
+	server::{self, Auth, Router},
 };
 
 #[post("/write")]
 async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<WriteRequest>,
-	core: Data<Arc<Core>>,
+	router: Data<Arc<Router>>,
 	auth: Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: write");
@@ -22,6 +22,10 @@ async fn main(
 	}
 
 	let request = request.0;
+	let core = match router.resolve(&http_request, Some(request.client_id), None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
 
 	if !core.queue().is_subscribed(request.client_id) {
 		return HttpResponse::Unauthorized().body("Not subscribed");

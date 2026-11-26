@@ -11,20 +11,31 @@ use std::{
 
 use crate::util;
 
+mod audit_assets;
 mod build;
+mod check;
+mod client_util;
 mod config;
 mod consent;
 mod debug;
+mod diff;
 mod doc;
 mod exec;
 mod info;
 mod init;
 mod list;
+mod mcp;
 mod plugin;
+mod pull;
+mod pull_instance;
+mod push;
+mod save;
 mod serve;
 mod sourcemap;
+mod status;
 mod stop;
 mod studio;
+mod sync_file;
 mod workspace;
 
 lazy_static! {
@@ -156,6 +167,16 @@ impl Cli {
 			Commands::Exec(command) => command.main(),
 			Commands::Consent(command) => command.main(),
 			Commands::List(command) => command.main(),
+			Commands::Status(command) => command.main(),
+			Commands::Push(command) => command.main(),
+			Commands::Pull(command) => command.main(),
+			Commands::PullInstance(command) => command.main(),
+			Commands::Save(command) => command.main(),
+			Commands::Diff(command) => command.main(),
+			Commands::SyncFile(command) => command.main(),
+			Commands::Check(command) => command.main(),
+			Commands::AuditAssets(command) => command.main(),
+			Commands::Mcp(command) => command.main(),
 			Commands::Info(command) => command.main(),
 			Commands::Plugin(command) => command.main(),
 			Commands::Workspace(command) => command.main(),
@@ -177,6 +198,16 @@ pub enum Commands {
 	Exec(exec::Exec),
 	Consent(consent::Consent),
 	List(list::List),
+	Status(status::Status),
+	Push(push::Push),
+	Pull(pull::Pull),
+	PullInstance(pull_instance::PullInstance),
+	Save(save::Save),
+	Diff(diff::Diff),
+	SyncFile(sync_file::SyncFile),
+	Check(check::Check),
+	AuditAssets(audit_assets::AuditAssets),
+	Mcp(mcp::Mcp),
 	Info(info::Info),
 	Plugin(plugin::Plugin),
 	Workspace(workspace::Workspace),

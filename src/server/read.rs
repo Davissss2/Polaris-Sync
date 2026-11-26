@@ -1,19 +1,16 @@
 use actix_msgpack::{MsgPack, MsgPackResponseBuilder};
-use actix_web::{post, web::Data, HttpRequest, HttpResponse};
+use actix_web::{post, web, HttpRequest, HttpResponse};
 use log::trace;
 use std::sync::Arc;
 
-use crate::{
-	core::Core,
-	server::{self, Auth, AuthRequest},
-};
+use crate::server::{self, Auth, AuthRequest, Router};
 
 #[post("/read")]
 async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<AuthRequest>,
-	core: Data<Arc<Core>>,
-	auth: Data<Auth>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: read");
 
@@ -22,14 +19,20 @@ async fn main(
 	}
 
 	let id = request.client_id;
+	let core = match router.resolve(&http_request, Some(id), None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
+
 	let queue = core.queue();
 
 	if !queue.is_subscribed(id) {
 		return HttpResponse::Unauthorized().body("Not subscribed");
 	}
 
-	match queue.get_timeout(id) {
-		Ok(message) => HttpResponse::Ok().msgpack(message),
+	match web::block(move || queue.get_timeout(id)).await {
+		Ok(Ok(message)) => HttpResponse::Ok().msgpack(message),
+		Ok(Err(err)) => HttpResponse::InternalServerError().body(err.to_string()),
 		Err(err) => HttpResponse::InternalServerError().body(err.to_string()),
 	}
 }

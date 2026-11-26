@@ -4,10 +4,7 @@ use log::trace;
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::{
-	core::Core,
-	server::{self, Auth},
-};
+use crate::server::{self, Auth, Router};
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -20,13 +17,22 @@ struct Request {
 	place_id: Option<u64>,
 	#[serde(default)]
 	game_id: Option<u64>,
+	/// Client role: "edit" (default), "server", or "client" (Playtest bridges)
+	#[serde(default = "default_role")]
+	role: String,
+	#[serde(default)]
+	team_create: Option<bool>,
+}
+
+fn default_role() -> String {
+	String::from("edit")
 }
 
 #[post("/subscribe")]
 async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<Request>,
-	core: Data<Arc<Core>>,
+	router: Data<Arc<Router>>,
 	auth: Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: subscribe");
@@ -34,6 +40,11 @@ async fn main(
 	if let Some(response) = server::unauthorized(&http_request, &auth) {
 		return response;
 	}
+
+	let core = match router.resolve(&http_request, None, request.place_id, request.game_id) {
+		Ok(core) => core,
+		Err(reason) => return HttpResponse::Conflict().body(reason),
+	};
 
 	// The plugin chooses what to apply, but a project that is bound to another
 	// place must never be served to this editor, not even by mistake
@@ -47,13 +58,15 @@ async fn main(
 		}
 	}
 
-	if let Some(place_id) = request.place_id {
-		core.note_place(place_id);
-	}
+	let mode = if request.role == "edit" { "edit" } else { "play" };
+	core.note_studio_info(request.place_id, request.game_id, Some(mode), request.team_create);
 
-	let subscribed = core.queue().subscribe(request.client_id, &request.name);
+	let subscribed = core
+		.queue()
+		.subscribe_with_role(request.client_id, &request.name, &request.role);
 
 	if subscribed.is_ok() {
+		router.register_client(request.client_id, &core);
 		HttpResponse::Ok().body("Subscribed successfully")
 	} else {
 		HttpResponse::BadRequest().body("Already subscribed")

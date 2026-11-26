@@ -83,6 +83,11 @@ local SETTINGS_DATA: { { Title: string, Settings: { SettingData } } } = {
 				Description = "Automatically attempt to connect to the server when you open a new place",
 			},
 			{
+				Setting = "AutoConnectBound",
+				Name = "Auto Connect Bound Places",
+				Description = "Automatically connect when the served project explicitly matches this PlaceId or GameId",
+			},
+			{
 				Setting = "AutoReconnect",
 				Name = "Auto Reconnect",
 				Description = "If the connection is lost, automatically reconnect to the server after delay",

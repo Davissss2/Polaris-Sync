@@ -99,7 +99,7 @@ pub fn new_snapshot_node(
 	let mut meta = Meta::new()
 		.with_source(Source::project(name, path, node.clone(), node_path.clone()))
 		.with_context(context)
-		.with_keep_unknowns(node.keep_unknowns.unwrap_or_else(|| util::is_service(&class)));
+		.with_keep_unknowns(node.keep_unknowns.unwrap_or(true));
 
 	if class == "MeshPart" {
 		meta.set_mesh_source(helpers::save_mesh(&properties));

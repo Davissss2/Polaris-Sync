@@ -472,7 +472,7 @@ impl Default for Context {
 	}
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Meta {
 	/// Instance source that is guaranteed to exist
@@ -481,13 +481,20 @@ pub struct Meta {
 	/// Project context
 	#[serde(skip)]
 	pub context: Context,
-	/// Whether to keep unknown child instances
+	/// Whether to keep unknown child instances (defaults to true so Studio UI,
+	/// PBR models and audio are never wiped by an empty mapped folder)
 	pub keep_unknowns: bool,
 	#[serde(skip)]
 	/// Original name of the instance
 	pub original_name: Option<String>,
 	/// Custom Mesh Part source path
 	pub mesh_source: Option<String>,
+}
+
+impl Default for Meta {
+	fn default() -> Self {
+		Self::new()
+	}
 }
 
 impl Meta {
@@ -497,7 +504,7 @@ impl Meta {
 		Self {
 			source: Source::new(),
 			context: Context::new(),
-			keep_unknowns: false,
+			keep_unknowns: true,
 			original_name: None,
 			mesh_source: None,
 		}

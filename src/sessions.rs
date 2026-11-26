@@ -1,7 +1,12 @@
 use anyhow::{Context, Result};
 use log::{debug, trace, warn};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::PathBuf, process, thread};
+use std::{
+	collections::HashMap,
+	fs,
+	path::{Path, PathBuf},
+	process, thread,
+};
 
 use crate::util;
 
@@ -13,6 +18,9 @@ pub struct Session {
 	/// Project file served by this session
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub project: Option<PathBuf>,
+	/// Additional projects served by a multi-project router session
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub projects: Vec<PathBuf>,
 }
 
 impl Session {
@@ -24,6 +32,19 @@ impl Session {
 		}
 
 		None
+	}
+
+	pub fn serves_project(&self, project_path: &Path) -> bool {
+		let target_canon = project_path
+			.canonicalize()
+			.unwrap_or_else(|_| project_path.to_path_buf());
+
+		let matches = |p: &PathBuf| {
+			let c = p.canonicalize().unwrap_or_else(|_| p.clone());
+			c == target_canon
+		};
+
+		self.project.as_ref().is_some_and(matches) || self.projects.iter().any(matches)
 	}
 }
 
@@ -69,13 +90,33 @@ pub fn add(
 	run_async: bool,
 	project: Option<PathBuf>,
 ) -> Result<()> {
+	add_with_projects(id, host, port, pid, run_async, project, Vec::new())
+}
+
+pub fn add_with_projects(
+	id: Option<String>,
+	host: Option<String>,
+	port: Option<u16>,
+	pid: u32,
+	run_async: bool,
+	project: Option<PathBuf>,
+	projects: Vec<PathBuf>,
+) -> Result<()> {
 	let mut sessions = get_sessions()?;
+
+	// Synchronously purge dead/orphaned PIDs before registering a new session
+	// (critical on Windows where ctrl-c handlers do not always run)
+	sessions.active_sessions.retain(|_, s| util::process_exists(s.pid));
+	if !sessions.active_sessions.contains_key(&sessions.last_session) {
+		sessions.last_session = sessions.active_sessions.keys().next().cloned().unwrap_or_default();
+	}
 
 	let session = Session {
 		host,
 		port,
 		pid,
 		project,
+		projects,
 	};
 	let id = id.unwrap_or(generate_id(&sessions));
 
@@ -116,12 +157,29 @@ pub fn get(id: Option<String>, host: Option<String>, port: Option<u16>) -> Resul
 	}
 
 	for (_, session) in sessions.active_sessions {
-		if session.host == host || session.port == port {
+		let host_ok = host.is_none() || session.host == host;
+		let port_ok = port.is_none() || session.port == port;
+		if host_ok && port_ok {
 			return Ok(Some(session));
 		}
 	}
 
 	Ok(None)
+}
+
+/// Finds a running session serving `project_path`, preferring alive processes.
+pub fn find_for_project(project_path: &Path) -> Result<Option<(String, Session)>> {
+	let sessions = get_sessions()?;
+
+	let mut candidates: Vec<(String, Session)> = sessions
+		.active_sessions
+		.into_iter()
+		.filter(|(_, s)| s.serves_project(project_path))
+		.collect();
+
+	// Prefer alive processes
+	candidates.sort_by_key(|(_, s)| !util::process_exists(s.pid));
+	Ok(candidates.into_iter().next())
 }
 
 pub fn get_multiple(ids: &Vec<String>) -> Result<HashMap<String, Session>> {

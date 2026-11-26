@@ -251,6 +251,8 @@ pub struct ProjectDetails {
 	game_id: Option<u64>,
 	place_ids: Vec<u64>,
 	root_refs: Vec<Ref>,
+	#[serde(default)]
+	scripts_only: bool,
 }
 
 /// Compares what a project says it belongs to with what the editor reports.
@@ -301,7 +303,13 @@ impl ProjectDetails {
 			} else {
 				vec![tree.root_ref()]
 			},
+			scripts_only: false,
 		}
+	}
+
+	pub fn with_scripts_only(mut self, scripts_only: bool) -> Self {
+		self.scripts_only = scripts_only;
+		self
 	}
 }
 

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::{
-	core::{consent::Pending, Core},
-	server::{self, Auth},
+	core::consent::Pending,
+	server::{self, Auth, Router},
 };
 
 #[derive(Deserialize)]
@@ -23,7 +23,7 @@ struct AnnounceRequest {
 pub async fn announce(
 	http_request: HttpRequest,
 	request: MsgPack<AnnounceRequest>,
-	core: Data<Arc<Core>>,
+	router: Data<Arc<Router>>,
 	auth: Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: consent");
@@ -31,6 +31,11 @@ pub async fn announce(
 	if let Some(response) = server::unauthorized(&http_request, &auth) {
 		return response;
 	}
+
+	let core = match router.resolve(&http_request, Some(request.client_id), None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
 
 	core.consent().announce(Pending {
 		client_id: request.client_id,
@@ -60,7 +65,7 @@ struct DecisionReply {
 pub async fn read_pending(
 	http_request: HttpRequest,
 	request: MsgPack<ClientRequest>,
-	core: Data<Arc<Core>>,
+	router: Data<Arc<Router>>,
 	auth: Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: consent read");
@@ -68,6 +73,11 @@ pub async fn read_pending(
 	if let Some(response) = server::unauthorized(&http_request, &auth) {
 		return response;
 	}
+
+	let core = match router.resolve(&http_request, Some(request.client_id), None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
 
 	HttpResponse::Ok().msgpack(DecisionReply {
 		decision: core.consent().decision_for(request.client_id),
@@ -87,7 +97,7 @@ struct DecideRequest {
 pub async fn decide(
 	http_request: HttpRequest,
 	request: MsgPack<DecideRequest>,
-	core: Data<Arc<Core>>,
+	router: Data<Arc<Router>>,
 	auth: Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: consent decide");
@@ -95,6 +105,11 @@ pub async fn decide(
 	if let Some(response) = server::unauthorized(&http_request, &auth) {
 		return response;
 	}
+
+	let core = match router.resolve(&http_request, Some(request.client_id), None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
 
 	if core.consent().decide(request.client_id, request.accept) {
 		HttpResponse::Ok().finish()
@@ -109,7 +124,7 @@ pub async fn decide(
 pub async fn clear(
 	http_request: HttpRequest,
 	request: MsgPack<ClientRequest>,
-	core: Data<Arc<Core>>,
+	router: Data<Arc<Router>>,
 	auth: Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: consent clear");
@@ -118,9 +133,12 @@ pub async fn clear(
 		return response;
 	}
 
-	if core.consent().clear(request.client_id) {
-		HttpResponse::Ok().finish()
-	} else {
-		HttpResponse::NotFound().body("There is no pending prompt for this client")
-	}
+	let core = match router.resolve(&http_request, Some(request.client_id), None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
+
+	core.consent().clear(request.client_id);
+
+	HttpResponse::Ok().finish()
 }

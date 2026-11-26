@@ -1,5 +1,6 @@
 --!strict
 local CollectionService = game:GetService("CollectionService")
+local ScriptEditorService = game:GetService("ScriptEditorService")
 
 local Polaris = script:FindFirstAncestor("Polaris")
 
@@ -13,6 +14,7 @@ type Watcher = typeof(setmetatable(
 		isActive: boolean,
 		connections: { [Instance]: { RBXScriptConnection } },
 		tagConnections: { [string | CollectionService]: { RBXScriptConnection } },
+		editorConnection: RBXScriptConnection?,
 		signal: Signal.Signal,
 	},
 	{} :: WatcherImpl
@@ -41,6 +43,7 @@ function Watcher.new()
 		isActive = false,
 		connections = {},
 		tagConnections = {},
+		editorConnection = nil,
 		signal = Signal.new(),
 	}, Watcher)
 end
@@ -53,6 +56,24 @@ function Watcher:start(rootInstances)
 	for _, instance in rootInstances do
 		self:__connectEvents(instance)
 	end
+
+	-- In Team Create, editing a script updates the ScriptEditorService draft
+	-- before committing to instance.Source. Listening to TextDocumentDidChange
+	-- guarantees disk syncback sees Team Create draft edits immediately.
+	pcall(function()
+		self.editorConnection = ScriptEditorService.TextDocumentDidChange:Connect(function(document)
+			if not self.isActive then
+				return
+			end
+			if document:IsCommandBar() then
+				return
+			end
+			local targetScript = document:GetScript()
+			if targetScript then
+				self:__onChanged(targetScript, "Source")
+			end
+		end)
+	end)
 
 	local tagConnections = {}
 
@@ -79,6 +100,11 @@ end
 
 function Watcher:stop()
 	Log.trace("Stopping watcher..")
+
+	if self.editorConnection then
+		self.editorConnection:Disconnect()
+		self.editorConnection = nil
+	end
 
 	for _, connections in self.connections do
 		for _, connection in connections do

@@ -1,30 +1,49 @@
 use anyhow::{bail, Result};
 use log::trace;
-use rbx_dom_weak::{types::Ref, Ustr};
+use rbx_dom_weak::{
+	types::{Ref, Variant},
+	ustr, Ustr,
+};
 use serde::Serialize;
 use snapshot::AddedSnapshot;
 use std::{
 	fs::File,
 	io::BufWriter,
 	path::{Path, PathBuf},
-	sync::{Arc, Mutex, MutexGuard},
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc, Mutex, MutexGuard,
+	},
 };
 
 use self::{
+	changes::Changes,
 	consent::Consent,
 	meta::{Meta, SourceEntry},
-	processor::Processor,
+	processor::{read, Processor},
 	queue::Queue,
+	rpc::RpcBroker,
 	tree::Tree,
 };
-use crate::{core::snapshot::Snapshot, lock, middleware::new_snapshot, project::Project, util, vfs::Vfs};
+use crate::{
+	config::Config,
+	core::snapshot::Snapshot,
+	lock,
+	luau_check::{self, SyntaxIssue},
+	middleware::new_snapshot,
+	project::Project,
+	util,
+	vfs::Vfs,
+};
 
 pub mod changes;
 pub mod consent;
+pub mod hash;
 pub mod helpers;
 pub mod meta;
 pub mod processor;
 pub mod queue;
+pub mod rpc;
 pub mod snapshot;
 pub mod tree;
 
@@ -34,14 +53,33 @@ pub struct Core {
 	queue: Arc<Queue>,
 	processor: Arc<Processor>,
 	consent: Arc<Consent>,
+	rpc: Arc<RpcBroker>,
 	/// Place the last editor that subscribed (or tried to) was on
 	place: Mutex<Option<u64>>,
-	_vfs: Arc<Vfs>,
+	/// Game (Universe) ID reported by Studio
+	game_id: Mutex<Option<u64>>,
+	/// Last Studio execution state reported (`edit` or `play`)
+	studio_mode: Mutex<String>,
+	/// Whether Studio reported an active Team Create session
+	team_create: AtomicBool,
+	/// Whether this session restricts sync to scripts only
+	scripts_only: Arc<AtomicBool>,
+	/// Whether Luau syntax validation blocks broken scripts before push
+	validate_luau: Arc<AtomicBool>,
+	/// Latest Luau syntax errors preventing sync
+	validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
+	vfs: Arc<Vfs>,
 }
 
 impl Core {
 	#[profiling::function]
 	pub fn new(project: Project, watch: bool) -> Result<Self> {
+		let config = Config::new();
+		Self::new_with_options(project, watch, config.scripts_only, config.validate_luau)
+	}
+
+	#[profiling::function]
+	pub fn new_with_options(project: Project, watch: bool, scripts_only: bool, validate_luau: bool) -> Result<Self> {
 		profiling::start_frame!();
 
 		trace!("Initializing VFS");
@@ -64,6 +102,10 @@ impl Core {
 		let tree = Arc::new(Mutex::new(Tree::new(snapshot)));
 		let queue = Arc::new(Queue::new());
 		let consent = Arc::new(Consent::new());
+		let rpc = Arc::new(RpcBroker::new());
+		let scripts_only = Arc::new(AtomicBool::new(scripts_only));
+		let validate_luau = Arc::new(AtomicBool::new(validate_luau));
+		let validation_errors = Arc::new(Mutex::new(Vec::new()));
 
 		trace!("Starting Processor");
 
@@ -73,6 +115,9 @@ impl Core {
 			tree.clone(),
 			vfs.clone(),
 			project.clone(),
+			scripts_only.clone(),
+			validate_luau.clone(),
+			validation_errors.clone(),
 		));
 
 		trace!("Core initialized successfully!");
@@ -83,8 +128,15 @@ impl Core {
 			queue,
 			processor,
 			consent,
+			rpc,
 			place: Mutex::new(None),
-			_vfs: vfs,
+			game_id: Mutex::new(None),
+			studio_mode: Mutex::new(String::from("edit")),
+			team_create: AtomicBool::new(false),
+			scripts_only,
+			validate_luau,
+			validation_errors,
+			vfs,
 		})
 	}
 
@@ -108,6 +160,10 @@ impl Core {
 		lock!(self.tree)
 	}
 
+	pub fn vfs(&self) -> Arc<Vfs> {
+		self.vfs.clone()
+	}
+
 	pub fn queue(&self) -> Arc<Queue> {
 		self.queue.clone()
 	}
@@ -117,38 +173,178 @@ impl Core {
 		self.consent.clone()
 	}
 
-	/// Remembers which place the editor is on, so `list` can tell two sessions
-	/// apart without opening Studio
+	/// Request/response RPC broker for exec, diff, pull, and sync-file
+	pub fn rpc(&self) -> Arc<RpcBroker> {
+		self.rpc.clone()
+	}
+
+	/// Remembers which place the editor is on, so `list` and `status` can tell
+	/// two sessions apart without opening Studio
 	pub fn note_place(&self, place_id: u64) {
 		*lock!(self.place) = Some(place_id);
+	}
+
+	pub fn note_studio_info(
+		&self,
+		place_id: Option<u64>,
+		game_id: Option<u64>,
+		mode: Option<&str>,
+		team_create: Option<bool>,
+	) {
+		if let Some(pid) = place_id {
+			*lock!(self.place) = Some(pid);
+		}
+		if let Some(gid) = game_id {
+			*lock!(self.game_id) = Some(gid);
+		}
+		if let Some(m) = mode {
+			*lock!(self.studio_mode) = m.to_owned();
+		}
+		if let Some(tc) = team_create {
+			self.team_create.store(tc, Ordering::Relaxed);
+		}
 	}
 
 	pub fn place(&self) -> Option<u64> {
 		*lock!(self.place)
 	}
 
+	pub fn game_id(&self) -> Option<u64> {
+		*lock!(self.game_id)
+	}
+
+	pub fn studio_mode(&self) -> String {
+		lock!(self.studio_mode).clone()
+	}
+
+	pub fn team_create(&self) -> bool {
+		self.team_create.load(Ordering::Relaxed)
+	}
+
+	pub fn scripts_only(&self) -> bool {
+		self.scripts_only.load(Ordering::Relaxed)
+	}
+
+	pub fn set_scripts_only(&self, enabled: bool) {
+		self.scripts_only.store(enabled, Ordering::Relaxed);
+	}
+
+	pub fn validate_luau(&self) -> bool {
+		self.validate_luau.load(Ordering::Relaxed)
+	}
+
+	pub fn set_validate_luau(&self, enabled: bool) {
+		self.validate_luau.store(enabled, Ordering::Relaxed);
+	}
+
+	pub fn validation_errors(&self) -> Vec<SyntaxIssue> {
+		lock!(self.validation_errors).clone()
+	}
+
+	pub fn set_validation_errors(&self, issues: Vec<SyntaxIssue>) {
+		*lock!(self.validation_errors) = issues;
+	}
+
 	pub fn processor(&self) -> Arc<Processor> {
 		self.processor.clone()
+	}
+
+	/// Validates every Luau script currently in the project tree.
+	pub fn validate_project_luau(&self) -> Vec<SyntaxIssue> {
+		let tree = self.tree();
+		let mut issues = Vec::new();
+		validate_tree_walk(&tree, tree.root_ref(), &mut issues);
+		issues
+	}
+
+	/// Re-scans the project from disk against the in-memory Tree and computes
+	/// the diff (used by `polaris push` one-shot).
+	pub fn rescan_disk(
+		&self,
+		scripts_only_override: Option<bool>,
+		validate: bool,
+	) -> Result<(Changes, Vec<SyntaxIssue>)> {
+		let mut tree = self.tree();
+		let root_id = tree.root_ref();
+		let mut changes = read::process_changes(root_id, &mut tree, &self.vfs).unwrap_or_else(Changes::new);
+
+		let scripts_only = scripts_only_override.unwrap_or_else(|| self.scripts_only());
+		if scripts_only {
+			changes = filter_changes_scripts_only(changes, &tree);
+		}
+
+		let mut issues = Vec::new();
+		if validate {
+			collect_changes_luau_issues(&changes, &tree, &mut issues);
+			*lock!(self.validation_errors) = issues.clone();
+		}
+
+		Ok((changes, issues))
+	}
+
+	/// Finds the instance Ref corresponding to a file path on disk.
+	pub fn find_ref_for_path(&self, target: &Path) -> Option<Ref> {
+		let tree = self.tree();
+		let canonical_target = target.canonicalize().ok();
+
+		if let Some(ids) = tree.get_ids(target) {
+			if let Some(&id) = ids.first() {
+				return Some(id);
+			}
+		}
+
+		for (path, ids) in tree.id_map().iter_all() {
+			if path == target {
+				if let Some(&id) = ids.first() {
+					return Some(id);
+				}
+			}
+			if let (Some(ref c_target), Ok(c_path)) = (&canonical_target, path.canonicalize()) {
+				if c_target == &c_path {
+					if let Some(&id) = ids.first() {
+						return Some(id);
+					}
+				}
+			}
+		}
+
+		None
 	}
 
 	/// Create snapshot of the tree or a subtree
 	pub fn snapshot(&self, instance: Ref) -> Option<AddedSnapshot> {
 		let tree = self.tree();
+		let scripts_only = self.scripts_only();
 
-		fn walk(children: &[Ref], tree: &Tree) -> Vec<Snapshot> {
+		fn walk(children: &[Ref], tree: &Tree, scripts_only: bool) -> Vec<Snapshot> {
 			let mut snapshot_children = Vec::new();
 
-			for child in children {
-				let meta = tree.get_meta(*child).unwrap();
-				let child = tree.get_instance(*child).unwrap();
+			for child_id in children {
+				let meta = tree.get_meta(*child_id).unwrap();
+				let child = tree.get_instance(*child_id).unwrap();
+
+				let nested = walk(child.children(), tree, scripts_only);
+
+				if scripts_only
+					&& !util::is_script(&child.class)
+					&& !util::is_service(&child.class)
+					&& nested.is_empty()
+				{
+					continue;
+				}
+
+				let mut meta = meta.clone();
+				if scripts_only {
+					meta.keep_unknowns = true;
+				}
 
 				let snapshot = Snapshot::new()
 					.with_id(child.referent())
 					.with_name(&child.name)
 					.with_class(&child.class)
 					.with_properties(child.properties.clone())
-					.with_children(walk(child.children(), tree))
-					.with_meta(meta.clone());
+					.with_children(nested)
+					.with_meta(meta);
 
 				snapshot_children.push(snapshot);
 			}
@@ -161,7 +357,10 @@ impl Core {
 		} else {
 			tree.root()
 		};
-		let meta = tree.get_meta(root.referent()).unwrap();
+		let mut meta = tree.get_meta(root.referent()).unwrap().clone();
+		if scripts_only {
+			meta.keep_unknowns = true;
+		}
 
 		Some(
 			Snapshot::new()
@@ -169,8 +368,8 @@ impl Core {
 				.with_name(&root.name)
 				.with_class(&root.class)
 				.with_properties(root.properties.clone())
-				.with_children(walk(root.children(), &tree))
-				.with_meta(meta.clone())
+				.with_children(walk(root.children(), &tree, scripts_only))
+				.with_meta(meta)
 				.as_new(root.parent()),
 		)
 	}
@@ -264,6 +463,121 @@ impl Core {
 			Ok(())
 		} else {
 			bail!("No matching file was found")
+		}
+	}
+}
+
+fn validate_tree_walk(tree: &Tree, id: Ref, issues: &mut Vec<SyntaxIssue>) {
+	let Some(instance) = tree.get_instance(id) else {
+		return;
+	};
+
+	if util::is_script(&instance.class) {
+		if let Some(Variant::String(source)) = instance.properties.get(&ustr("Source")) {
+			let file = tree
+				.get_meta(id)
+				.and_then(|m| m.source.paths().first().map(|p| p.to_string_lossy().to_string()));
+			issues.extend(luau_check::validate_luau(source, file.as_deref()));
+		}
+	}
+
+	for &child in instance.children() {
+		validate_tree_walk(tree, child, issues);
+	}
+}
+
+fn snapshot_contains_script(snapshot: &Snapshot) -> bool {
+	if util::is_script(&snapshot.class) {
+		return true;
+	}
+	snapshot.children.iter().any(snapshot_contains_script)
+}
+
+pub fn filter_changes_scripts_only(changes: Changes, tree: &Tree) -> Changes {
+	let mut filtered = Changes::new();
+
+	for added in changes.additions {
+		if util::is_script(&added.class) || added.children.iter().any(snapshot_contains_script) {
+			filtered.additions.push(added);
+		}
+	}
+
+	for updated in changes.updates {
+		let is_script = updated
+			.class
+			.as_ref()
+			.map(|c| util::is_script(c))
+			.or_else(|| tree.get_instance(updated.id).map(|i| util::is_script(&i.class)))
+			.unwrap_or(false);
+		if is_script {
+			filtered.updates.push(updated);
+		}
+	}
+
+	for removed in changes.removals {
+		let is_script = tree
+			.get_instance(removed)
+			.map(|i| util::is_script(&i.class))
+			.unwrap_or(true);
+		if is_script {
+			filtered.removals.push(removed);
+		}
+	}
+
+	filtered
+}
+
+pub fn collect_changes_luau_issues(changes: &Changes, tree: &Tree, issues: &mut Vec<SyntaxIssue>) {
+	fn walk_snapshot(snapshot: &Snapshot, issues: &mut Vec<SyntaxIssue>) {
+		if util::is_script(&snapshot.class) {
+			if let Some(Variant::String(source)) = snapshot.properties.get(&ustr("Source")) {
+				let file = snapshot
+					.meta
+					.source
+					.paths()
+					.first()
+					.map(|p| p.to_string_lossy().to_string());
+				issues.extend(luau_check::validate_luau(source, file.as_deref()));
+			}
+		}
+		for child in &snapshot.children {
+			walk_snapshot(child, issues);
+		}
+	}
+
+	for added in &changes.additions {
+		if util::is_script(&added.class) {
+			if let Some(Variant::String(source)) = added.properties.get(&ustr("Source")) {
+				let file = added
+					.meta
+					.source
+					.paths()
+					.first()
+					.map(|p| p.to_string_lossy().to_string());
+				issues.extend(luau_check::validate_luau(source, file.as_deref()));
+			}
+		}
+		for child in &added.children {
+			walk_snapshot(child, issues);
+		}
+	}
+
+	for updated in &changes.updates {
+		if let Some(properties) = &updated.properties {
+			let is_script = updated
+				.class
+				.as_ref()
+				.map(|c| util::is_script(c))
+				.or_else(|| tree.get_instance(updated.id).map(|i| util::is_script(&i.class)))
+				.unwrap_or(false);
+			if is_script {
+				if let Some(Variant::String(source)) = properties.get(&ustr("Source")) {
+					let file = tree
+						.get_meta(updated.id)
+						.and_then(|m| m.source.paths().first().map(|p| p.to_string_lossy().to_string()));
+					issues.extend(luau_check::validate_luau(source, file.as_deref()));
+				}
+			}
 		}
 	}
 }

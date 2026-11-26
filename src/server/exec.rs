@@ -1,12 +1,13 @@
 use actix_msgpack::MsgPack;
-use actix_web::{post, web::Data, HttpRequest, HttpResponse};
+use actix_web::{post, web, HttpRequest, HttpResponse};
 use log::{error, trace};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::{
-	core::Core,
-	server::{self, Auth},
+	core::rpc::ExecResult,
+	luau_check,
+	server::{self, Auth, Router},
 	studio,
 };
 
@@ -14,15 +15,36 @@ use crate::{
 #[serde(rename_all = "camelCase")]
 struct Request {
 	code: String,
+	#[serde(default)]
 	focus: bool,
+	#[serde(default = "default_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+	#[serde(default)]
+	wait: Option<bool>,
+	#[serde(default = "default_validate")]
+	validate: bool,
+}
+
+fn default_mode() -> String {
+	String::from("edit")
+}
+
+fn default_timeout_ms() -> u64 {
+	15_000
+}
+
+fn default_validate() -> bool {
+	true
 }
 
 #[post("/exec")]
 async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<Request>,
-	core: Data<Arc<Core>>,
-	auth: Data<Auth>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: exec");
 
@@ -30,13 +52,96 @@ async fn main(
 		return response;
 	}
 
-	let queue = core.queue();
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => {
+			return HttpResponse::NotFound().json(ExecResult {
+				request_id: String::new(),
+				ok: false,
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(err),
+				traceback: None,
+				mode: request.mode.clone(),
+				duration_ms: 0,
+			});
+		}
+	};
 
-	let pushed = queue.push(
+	let mode = match request.mode.as_str() {
+		"edit" | "server" | "client" => request.mode.clone(),
+		other => {
+			return HttpResponse::BadRequest().json(ExecResult {
+				request_id: String::new(),
+				ok: false,
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(format!(
+					"Invalid execution mode '{other}'. Expected one of: edit, server, client"
+				)),
+				traceback: None,
+				mode: other.to_owned(),
+				duration_ms: 0,
+			});
+		}
+	};
+
+	if request.validate {
+		let issues = luau_check::validate_luau(&request.code, Some("<exec>"));
+		if !issues.is_empty() {
+			let msg = issues
+				.iter()
+				.map(|i| format!("line {}:{}: {}", i.line, i.column, i.message))
+				.collect::<Vec<_>>()
+				.join("; ");
+			return HttpResponse::BadRequest().json(ExecResult {
+				request_id: String::new(),
+				ok: false,
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(format!("Luau syntax error before execution: {msg}")),
+				traceback: None,
+				mode,
+				duration_ms: 0,
+			});
+		}
+	}
+
+	let queue = core.queue();
+	if !queue.has_client_with_role(&mode) {
+		let hint = if mode == "edit" {
+			"No Studio editor connected to this session. Connect the Polaris plugin in Studio first."
+		} else {
+			"No Playtest bridge connected for this mode. Start Playtest in Studio first."
+		};
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"requestId": "",
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"result": null,
+			"logs": [],
+			"error": hint,
+			"traceback": null,
+			"mode": mode,
+			"durationMs": 0
+		}));
+	}
+
+	let wait_for_result = request.wait.unwrap_or(true);
+	let (request_id, rx) = if wait_for_result {
+		let (id, rx) = core.rpc().register();
+		(Some(id), Some(rx))
+	} else {
+		(None, None)
+	};
+
+	let pushed = queue.push_to_role(
 		server::ExecuteCode {
 			code: request.code.clone(),
+			request_id: request_id.clone(),
+			mode: Some(mode.clone()),
 		},
-		None,
+		&mode,
 	);
 
 	if request.focus {
@@ -49,7 +154,149 @@ async fn main(
 	}
 
 	match pushed {
-		Ok(()) => HttpResponse::Ok().body("Code executed successfully"),
-		Err(err) => HttpResponse::InternalServerError().body(err.to_string()),
+		Ok(true) => {}
+		Ok(false) => {
+			if let Some(id) = request_id {
+				core.rpc().cancel(&id);
+			}
+			return HttpResponse::ServiceUnavailable().json(ExecResult {
+				request_id: String::new(),
+				ok: false,
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(format!("No Studio client available in '{mode}' mode")),
+				traceback: None,
+				mode,
+				duration_ms: 0,
+			});
+		}
+		Err(err) => {
+			if let Some(id) = request_id {
+				core.rpc().cancel(&id);
+			}
+			return HttpResponse::InternalServerError().json(ExecResult {
+				request_id: String::new(),
+				ok: false,
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(err.to_string()),
+				traceback: None,
+				mode,
+				duration_ms: 0,
+			});
+		}
+	}
+
+	if let (Some(req_id), Some(rx)) = (request_id, rx) {
+		let timeout = Duration::from_millis(request.timeout_ms.clamp(500, 120_000));
+		let rpc = core.rpc();
+		let id_clone = req_id.clone();
+
+		let waited = web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await;
+
+		match waited {
+			Ok(Ok(value)) => match serde_json::from_value::<ExecResult>(value.clone()) {
+				Ok(exec_res) => HttpResponse::Ok().json(exec_res),
+				Err(_) => HttpResponse::Ok().json(value),
+			},
+			Ok(Err(err)) => HttpResponse::GatewayTimeout().json(ExecResult {
+				request_id: req_id,
+				ok: false,
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(err.to_string()),
+				traceback: None,
+				mode,
+				duration_ms: timeout.as_millis() as u64,
+			}),
+			Err(err) => HttpResponse::InternalServerError().json(ExecResult {
+				request_id: req_id,
+				ok: false,
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(err.to_string()),
+				traceback: None,
+				mode,
+				duration_ms: 0,
+			}),
+		}
+	} else {
+		HttpResponse::Ok().json(ExecResult {
+			request_id: String::new(),
+			ok: true,
+			result: serde_json::Value::Null,
+			logs: Vec::new(),
+			error: None,
+			traceback: None,
+			mode,
+			duration_ms: 0,
+		})
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecResultPost {
+	#[serde(default)]
+	client_id: Option<u32>,
+	#[serde(flatten)]
+	result: ExecResult,
+}
+
+/// Studio plugin reports structured execution output here (JSON).
+#[post("/exec/result")]
+pub async fn result_json(
+	http_request: HttpRequest,
+	body: web::Json<ExecResultPost>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, body.client_id, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
+
+	let payload = match serde_json::to_value(&body.result) {
+		Ok(v) => v,
+		Err(err) => return HttpResponse::BadRequest().body(err.to_string()),
+	};
+
+	if core.rpc().complete(&body.result.request_id, payload) {
+		HttpResponse::Ok().finish()
+	} else {
+		HttpResponse::NotFound().body("Unknown or expired exec requestId")
+	}
+}
+
+/// Studio plugin reports structured execution output here (MsgPack).
+#[post("/exec/result-mp")]
+pub async fn result_msgpack(
+	http_request: HttpRequest,
+	body: MsgPack<ExecResultPost>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, body.client_id, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
+
+	let payload = match serde_json::to_value(&body.result) {
+		Ok(v) => v,
+		Err(err) => return HttpResponse::BadRequest().body(err.to_string()),
+	};
+
+	if core.rpc().complete(&body.result.request_id, payload) {
+		HttpResponse::Ok().finish()
+	} else {
+		HttpResponse::NotFound().body("Unknown or expired exec requestId")
 	}
 }

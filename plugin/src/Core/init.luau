@@ -41,6 +41,14 @@ function Core.new(host: string?, port: string?)
 	self.connections = {}
 	self.status = 0
 	self.lastSync = os.clock()
+	self.teamCreate = (function()
+		local ok, result = pcall(function()
+			local RunService = game:GetService("RunService")
+			local Players = game:GetService("Players")
+			return RunService:IsEdit() and game.PlaceId ~= 0 and #Players:GetPlayers() > 0
+		end)
+		return ok and result == true
+	end)()
 
 	self.tree = Tree.new()
 	self.client = Client.new(host or Config:get("Host"), port or Config:get("Port"), Config:get("Https"))
@@ -90,12 +98,13 @@ function Core:run(): Promise.Promise
 
 		local project = self.client:fetchDetails():expect()
 		self.project = project
+		self.processor.read.scriptsOnly = project.scriptsOnly == true
 
 		self:__verifyProject(project, true):expect()
 
 		Log.trace("Subscribing to the server queue..")
 
-		self.client:subscribe():expect()
+		self.client:subscribe("edit", self.teamCreate):expect()
 
 		Log.trace("Getting initial snapshot..")
 
@@ -133,6 +142,17 @@ function Core:run(): Promise.Promise
 		self.__ready(project)
 
 		Log.trace("Starting sync loops..")
+
+		-- Periodic heartbeat keeps Playtest / Team Create state fresh on the daemon
+		task.spawn(function()
+			while self.status == Core.Status.Connected do
+				task.wait(10)
+				if self.status ~= Core.Status.Connected then
+					break
+				end
+				self.client:sendHeartbeat("edit", false, self.teamCreate):catch(function() end)
+			end
+		end)
 
 		self:__startSyncbackLoop():catch(function(err)
 			return reject(err)
@@ -351,10 +371,28 @@ function Core:__startSyncLoop()
 				end
 
 				self.project = data
+				self.processor.read.scriptsOnly = data.scriptsOnly == true
 
 				self.__sync(kind, data)
 			elseif kind == "ExecuteCode" then
-				self.executor:execute(data.code)
+				self.executor:execute(data.code, data.requestId, data.mode or "edit", self.client)
+			elseif kind == "DiffRequest" then
+				self:__handleDiffRequest(data)
+			elseif kind == "PullRequest" then
+				self:__handlePullRequest(data)
+			elseif kind == "PullInstanceRequest" then
+				self:__handlePullInstanceRequest(data)
+			elseif kind == "SavePlaceRequest" then
+				self:__handleSavePlaceRequest(data)
+			elseif kind == "InspectFileRequest" then
+				self:__handleInspectFileRequest(data)
+			elseif kind == "SyncAckRequest" then
+				if data.requestId then
+					self.client:sendRpcResult(data.requestId, {
+						ok = true,
+						acknowledged = true,
+					}):catch(function() end)
+				end
 			elseif kind == "Disconnect" then
 				reject(Error.new(Error.Disconnected, data.message))
 			else
@@ -364,6 +402,245 @@ function Core:__startSyncLoop()
 		end
 
 		resolve()
+	end)
+end
+
+function Core:__serializeDiffChanges(changes: Types.Changes)
+	local additions = {}
+	for _, snap in changes.additions do
+		local parent = self.tree:getInstance(snap.parent)
+		local path = if parent then `{parent:GetFullName()}.{snap.name}` else snap.name
+		table.insert(additions, {
+			kind = "add",
+			name = snap.name,
+			className = snap.class,
+			path = path,
+			properties = {},
+		})
+	end
+
+	local updates = {}
+	for _, snap in changes.updates do
+		local inst = self.tree:getInstance(snap.id)
+		local props = {}
+		if snap.properties then
+			for propName in pairs(snap.properties) do
+				table.insert(props, propName)
+			end
+		end
+		table.insert(updates, {
+			kind = "update",
+			name = snap.name or (inst and inst.Name or "?"),
+			className = snap.class or (inst and inst.ClassName or "?"),
+			path = if inst then inst:GetFullName() else "?",
+			properties = props,
+		})
+	end
+
+	local removals = {}
+	for _, obj in changes.removals do
+		local inst = if typeof(obj) == "Instance" then obj else self.tree:getInstance(obj)
+		table.insert(removals, {
+			kind = "remove",
+			name = if inst then inst.Name else "?",
+			className = if inst then inst.ClassName else "?",
+			path = if inst then inst:GetFullName() else "?",
+			properties = {},
+		})
+	end
+
+	return additions, updates, removals
+end
+
+function Core:__handleDiffRequest(data: Types.DiffRequest)
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local snapshot = self.client:getSnapshot():expect()
+			local changes = Changes.new()
+			for _, child in snapshot.children do
+				changes:join(self.processor:diff(child, snapshot.id, false))
+			end
+			local additions, updates, removals = self:__serializeDiffChanges(changes)
+			self.client:sendRpcResult(data.requestId, {
+				ok = true,
+				additions = additions,
+				updates = updates,
+				removals = removals,
+			}):expect()
+		end)
+		if not ok then
+			self.client:sendRpcResult(data.requestId, {
+				ok = false,
+				error = tostring(err),
+			}):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handlePullRequest(data: Types.PullRequest)
+	task.spawn(function()
+		local prevScriptsOnly = self.processor.read.scriptsOnly
+		if data.scriptsOnly ~= nil then
+			self.processor.read.scriptsOnly = data.scriptsOnly
+		end
+
+		local ok, err = pcall(function()
+			local snapshot = self.client:getSnapshot():expect()
+			local changes = Changes.new()
+			for _, child in snapshot.children do
+				changes:join(self.processor:diff(child, snapshot.id, true))
+			end
+			local reversed = self.processor:reverseChanges(changes)
+			local additionsCount = #reversed.additions
+			local updatesCount = #reversed.updates
+			local removalsCount = #reversed.removals
+
+			if not data.dryRun and reversed:total() > 0 then
+				self.client:write(reversed):expect()
+			end
+
+			self.client:sendRpcResult(data.requestId, {
+				ok = true,
+				dryRun = data.dryRun == true,
+				additions = additionsCount,
+				updates = updatesCount,
+				removals = removalsCount,
+			}):expect()
+		end)
+
+		self.processor.read.scriptsOnly = prevScriptsOnly
+
+		if not ok then
+			self.client:sendRpcResult(data.requestId, {
+				ok = false,
+				error = tostring(err),
+			}):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleInspectFileRequest(data: Types.InspectFileRequest)
+	task.spawn(function()
+		local Dom = require(Polaris.Lib.Dom)
+		local inst = self.tree:getInstance(data.instanceId)
+		if not inst then
+			self.client:sendRpcResult(data.requestId, {
+				ok = true,
+				exists = false,
+			}):catch(function() end)
+			return
+		end
+
+		local source = nil
+		if inst:IsA("LuaSourceContainer") then
+			local readOk, val = Dom.readProperty(inst, "Source")
+			if readOk and type(val) == "string" then
+				source = val
+			end
+		end
+
+		self.client:sendRpcResult(data.requestId, {
+			ok = true,
+			exists = true,
+			name = inst.Name,
+			className = inst.ClassName,
+			source = source,
+		}):catch(function() end)
+	end)
+end
+
+local function resolveInstancePath(pathStr: string): Instance?
+	local cleaned = string.gsub(pathStr, "^game%.", "")
+	local current: Instance = game
+	for segment in string.gmatch(cleaned, "[^%.%/]+") do
+		local nextInst = current:FindFirstChild(segment)
+		if not nextInst and current == game then
+			local ok, svc = pcall(function()
+				return game:GetService(segment)
+			end)
+			if ok then
+				nextInst = svc
+			end
+		end
+		if not nextInst then
+			return nil
+		end
+		current = nextInst
+	end
+	return if current == game then nil else current
+end
+
+function Core:__handlePullInstanceRequest(data: Types.PullInstanceRequest)
+	task.spawn(function()
+		local target = resolveInstancePath(data.instancePath)
+		if not target then
+			self.client
+				:sendSnapshotResult(data.requestId, false, nil, `Instance not found: {data.instancePath}`)
+				:catch(function() end)
+			return
+		end
+
+		local ReadProcessor = require(script.Processor.Read)
+		local TempTree = Tree.new()
+		local reader = ReadProcessor.new(TempTree)
+		reader.scriptsOnly = false
+		-- Temporarily ensure the parent is registered so onAdd builds a complete subtree
+		local parentId = require(Polaris.Helpers.generateRef)()
+		TempTree:insertInstance(target.Parent or game, parentId, require(script.Meta).new())
+
+		local prevOnlyCode = Config:get("OnlyCodeMode")
+		local ok, snapshotOrErr = pcall(function()
+			return reader:onAdd(target, parentId)
+		end)
+		local _ = prevOnlyCode
+
+		if ok and snapshotOrErr then
+			snapshotOrErr.parent = parentId
+			self.client
+				:sendSnapshotResult(data.requestId, true, snapshotOrErr, nil)
+				:catch(function(err)
+					Log.warn("Failed to send pull-instance snapshot:", err)
+				end)
+		else
+			self.client
+				:sendSnapshotResult(data.requestId, false, nil, tostring(snapshotOrErr or "Failed to serialize instance"))
+				:catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleSavePlaceRequest(data: Types.SavePlaceRequest)
+	task.spawn(function()
+		local draftsCommitted = 0
+		pcall(function()
+			local DraftsService = game:GetService("DraftsService")
+			local drafts = DraftsService:GetDrafts()
+			if drafts and #drafts > 0 then
+				DraftsService:CommitEditsAsync(drafts)
+				draftsCommitted = #drafts
+			end
+		end)
+
+		local setWaypoint = require(Polaris.Helpers.setWaypoint)
+		setWaypoint("Save", data.notes or "Polaris Save")
+
+		local savedNatively = false
+		pcall(function()
+			(game :: any):SavePlace()
+			savedNatively = true
+		end)
+
+		self.client
+			:sendRpcResult(data.requestId, {
+				ok = true,
+				status = if savedNatively then "Saved" else "DraftsCommitted",
+				method = if savedNatively then "native" else "waypoint",
+				needsShortcut = not savedNatively,
+				draftsCommitted = draftsCommitted,
+				version = game.PlaceVersion,
+				notes = data.notes,
+			})
+			:catch(function() end)
 	end)
 end
 

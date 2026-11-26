@@ -8,6 +8,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Built-in MCP server (`polaris mcp`) over stdio JSON-RPC 2.0 exposing atomic
+  tools (`polaris_status`, `polaris_push`, `polaris_pull`, `polaris_pull_instance`,
+  `polaris_save`, `polaris_diff`, `polaris_sync_file`, `polaris_exec`,
+  `polaris_check`, `polaris_audit_assets`, `polaris_consent`, `polaris_list`)
+  for AI agents
+- `polaris pull-instance <instance_path> -o <output.rbxmx|.rbxm>` to extract a
+  specific Studio subtree (e.g. `game.StarterGui.HUD`) straight to disk
+- `polaris save [--notes "..."]` to commit Team Create script drafts via
+  `DraftsService` and trigger native Studio save
+- One-shot sync commands: `polaris push --studio`, `polaris pull --studio`, and
+  `polaris diff --studio` with Studio acknowledgement and `--scripts-only` /
+  `--dry-run` support
+- Atomic single-file sync (`polaris sync-file <file>`) with SHA-256 checksum
+  verification (`--expected-hash`), 3-way drift conflict detection
+  (`--direction push|pull|auto`), and temp-file atomic writes
+- `polaris status --json` to verify daemon health, real Studio connection,
+  `placeId`/`gameId` match against `default.project.json`, Team Create state,
+  pending consent prompts, and Luau syntax errors
+- Structured `polaris exec` returning `{ ok, result, logs, error, traceback, mode, durationMs }`
+  with `--mode edit|server|client` routed to Edit DM or Playtest Server/Client bridges
+- Offline Luau syntax pre-validator (`polaris check` and automatic push guard in
+  `serve`, `push`, `sync-file`, and `exec`) to prevent broken scripts from being
+  pushed to Studio
+- `polaris audit-assets` to scan `SoundId`, `MeshId`, `ColorMap`, `NormalMap`,
+  `MetalnessMap`, `RoughnessMap`, `TextureId`, `Image`, `AnimationId`, and script
+  asset URIs, with optional `--studio` live permission/preload verification
+- Multi-project single-daemon routing (`polaris serve --multi <projects...>`,
+  `/routes` registry, and `--port 0` dynamic port selection) routing Studio
+  clients automatically by `placeId`/`gameId`
+- `--scripts-only` mode on `serve`, `push`, `pull`, `diff` and safe default
+  `$ignoreUnknownInstances = true` (`keep_unknowns = true`) across `Meta`,
+  project nodes, and `game`/`place` templates so UI, PBR models and audio in
+  Studio are never wiped
+- Studio plugin `AutoConnectBound` (on by default) to auto-connect only when the
+  served project explicitly matches the open `PlaceId`/`GameId`, faster
+  Playtest reconnect backoff + extended server-side Playtest queue timeout, and
+  Team Create support (`LocalScript` `ScriptEditorService:UpdateSourceAsync` +
+  `TextDocumentDidChange` draft watching)
 - The server refuses to serve a project bound to another place: the plugin
   sends its `placeId` and `gameId` when it subscribes, and a mismatch gets a
   `409` with the reason instead of a session. A prompt accepted by inertia, or

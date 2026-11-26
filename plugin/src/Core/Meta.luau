@@ -8,7 +8,7 @@ Meta.__index = Meta
 function Meta.new(): Types.Meta
 	local self = setmetatable({}, Meta)
 
-	self.keepUnknowns = false
+	self.keepUnknowns = true
 	self.meshSource = nil
 
 	return self

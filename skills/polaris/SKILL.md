@@ -165,18 +165,59 @@ are Roblox property names, resolved through the reflection database, so
 
 Save as `src/StarterGui/Main/Title.meta.json` to change only those properties.
 
-### Run Luau in Studio
+### Check real Studio status and place binding
 
 ```bash
-polaris exec 'print(#game.Workspace:GetChildren())'
+polaris status --json
 ```
 
-Requires a connected session. Use it for things the file format cannot express
-(selecting assets, generating content with `Instance.new`, reading runtime
-values). Prefer files for anything that should survive a restart. `exec` does
-not return the output: it confirms the code was sent, and whatever it prints or
-throws stays in the Studio output window. Pass a file path instead of inline
-code when the snippet has quotes, since the shell eats them.
+Verifies daemon health, active Studio clients, whether `default.project.json`
+`placeIds`/`gameId` match the open Studio place (`placeMatch`), Team Create
+status, pending consent prompts, and any Luau syntax errors blocking sync.
+
+### One-shot sync, diff and atomic single-file sync
+
+```bash
+polaris diff --studio --json
+polaris push --studio --scripts-only --json
+polaris pull --studio --dry-run --json
+polaris pull-instance game.StarterGui.HUD -o src/StarterGui/HUD.rbxmx --json
+polaris save --notes "Checkpoint" --json
+polaris sync-file src/ServerScriptService/Main.server.luau --direction auto --json
+polaris check --json
+polaris audit-assets --studio --json
+```
+
+### Run Luau in Studio (structured JSON)
+
+```bash
+polaris exec 'return #game.Workspace:GetChildren()' --mode edit --json
+polaris exec 'return game.Players:GetPlayers()' --mode server --json
+```
+
+Returns structured `{ ok, result, logs, error, traceback, mode, durationMs }`
+and exits non-zero on runtime or syntax error. `--mode server` and
+`--mode client` target active Playtest bridges.
+
+### Built-in MCP server
+
+```bash
+polaris mcp --project ./my-game
+```
+
+Starts a stdio JSON-RPC 2.0 MCP server exposing `polaris_status`,
+`polaris_push`, `polaris_pull`, `polaris_diff`, `polaris_sync_file`,
+`polaris_exec`, `polaris_check`, `polaris_audit_assets`, `polaris_consent`,
+and `polaris_list`.
+
+### Multi-project monorepo daemon
+
+```bash
+polaris serve --multi games/GameA games/GameB
+```
+
+Serves multiple projects from one port (default 8000) and automatically routes
+each Studio window by its `placeId`/`gameId`.
 
 ### Build a place file
 

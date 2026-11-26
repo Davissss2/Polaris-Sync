@@ -5,6 +5,7 @@ use actix_web::{
 	App, HttpRequest, HttpResponse, HttpServer, Responder,
 };
 use derive_from_one::FromOne;
+use rbx_dom_weak::types::Ref;
 use serde::{Deserialize, Serialize};
 use std::{io::Result, net::TcpListener, sync::Arc};
 
@@ -20,12 +21,16 @@ mod exec;
 mod home;
 mod open;
 mod read;
+pub mod router;
 mod snapshot;
 mod status;
 mod stop;
 mod subscribe;
+mod sync_ops;
 mod unsubscribe;
 mod write;
+
+pub use router::Router;
 
 #[derive(Debug, Clone, Serialize, FromOne)]
 pub enum Message {
@@ -34,6 +39,12 @@ pub enum Message {
 	SyncDetails(SyncDetails),
 	ExecuteCode(ExecuteCode),
 	Disconnect(Disconnect),
+	DiffRequest(DiffRequest),
+	PullRequest(PullRequest),
+	PullInstanceRequest(PullInstanceRequest),
+	SavePlaceRequest(SavePlaceRequest),
+	InspectFileRequest(InspectFileRequest),
+	SyncAckRequest(SyncAckRequest),
 }
 
 impl Message {
@@ -52,8 +63,13 @@ pub struct SyncbackChanges();
 pub struct SyncDetails(pub ProjectDetails);
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExecuteCode {
 	pub code: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub request_id: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,14 +77,57 @@ pub struct Disconnect {
 	pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffRequest {
+	pub request_id: String,
+	pub scripts_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequest {
+	pub request_id: String,
+	pub scripts_only: bool,
+	pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullInstanceRequest {
+	pub request_id: String,
+	pub instance_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavePlaceRequest {
+	pub request_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectFileRequest {
+	pub request_id: String,
+	pub instance_id: Ref,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAckRequest {
+	pub request_id: String,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthRequest {
-	client_id: u32,
+	pub client_id: u32,
 }
 
 pub struct Server {
-	core: Arc<Core>,
+	router: Arc<Router>,
 	host: String,
 	port: u16,
 	token: Option<String>,
@@ -77,7 +136,16 @@ pub struct Server {
 impl Server {
 	pub fn new(core: Arc<Core>, host: &str, port: u16, token: Option<String>) -> Self {
 		Self {
-			core,
+			router: Arc::new(Router::single(core)),
+			host: host.to_owned(),
+			port,
+			token,
+		}
+	}
+
+	pub fn new_multi(cores: Vec<Arc<Core>>, host: &str, port: u16, token: Option<String>) -> Self {
+		Self {
+			router: Arc::new(Router::multi(cores)),
 			host: host.to_owned(),
 			port,
 			token,
@@ -86,7 +154,7 @@ impl Server {
 
 	#[actix_web::main]
 	pub async fn start(&self) -> Result<()> {
-		let core = self.core.clone();
+		let router = self.router.clone();
 		let auth = Data::new(Auth::new(self.token.clone()));
 
 		HttpServer::new(move || {
@@ -94,11 +162,14 @@ impl Server {
 			msgpack_config.limit(MAX_PAYLOAD_SIZE);
 
 			App::new()
-				.app_data(Data::new(core.clone()))
+				.app_data(Data::new(router.clone()))
 				.app_data(auth.clone())
 				.app_data(msgpack_config)
 				.service(details::main)
 				.service(status::main)
+				.service(router::list_routes)
+				.service(router::register_route)
+				.service(router::unregister_route)
 				.service(consent::announce)
 				.service(consent::read_pending)
 				.service(consent::decide)
@@ -109,6 +180,17 @@ impl Server {
 				.service(read::main)
 				.service(write::main)
 				.service(exec::main)
+				.service(exec::result_json)
+				.service(exec::result_msgpack)
+				.service(sync_ops::push)
+				.service(sync_ops::pull)
+				.service(sync_ops::pull_instance)
+				.service(sync_ops::save_place)
+				.service(sync_ops::diff)
+				.service(sync_ops::sync_file)
+				.service(sync_ops::rpc_result)
+				.service(sync_ops::rpc_snapshot_result)
+				.service(sync_ops::heartbeat)
 				.service(open::main)
 				.service(stop::main)
 				.service(home::main)
@@ -174,6 +256,15 @@ pub fn unauthorized(request: &HttpRequest, auth: &Auth) -> Option<HttpResponse> 
 
 pub fn get_free_port(host: &str, port: u16) -> u16 {
 	let mut port = port;
+
+	if port == 0 {
+		if let Ok(listener) = TcpListener::bind((host, 0)) {
+			if let Ok(addr) = listener.local_addr() {
+				return addr.port();
+			}
+		}
+		port = 8000;
+	}
 
 	while !is_port_free(host, port) {
 		port += 1;

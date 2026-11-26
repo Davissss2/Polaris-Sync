@@ -68,6 +68,32 @@ local function request(method: string, url: string, body: { [string]: any }?): P
 	end)
 end
 
+local function requestJson(method: string, url: string, body: { [string]: any }?): Promise.TypedPromise<Response>
+	return Promise.new(function(resolve, reject)
+		local headers = getHeaders()
+		headers["Content-Type"] = "application/json"
+
+		local success, response = pcall(function()
+			return HttpService:RequestAsync({
+				Url = url,
+				Method = method,
+				Headers = headers,
+				Body = body and HttpService:JSONEncode(body) or nil,
+			})
+		end)
+
+		if success then
+			if response.Success then
+				resolve(methodify(response))
+			else
+				reject(Error.fromResponse(response))
+			end
+		else
+			reject(Error.fromMessage(response))
+		end
+	end)
+end
+
 local Http = {}
 
 function Http.get(url: string)
@@ -76,6 +102,10 @@ end
 
 function Http.post(url: string, body: { [string]: any }?)
 	return request("POST", url, body)
+end
+
+function Http.postJson(url: string, body: { [string]: any }?)
+	return requestJson("POST", url, body)
 end
 
 return Http

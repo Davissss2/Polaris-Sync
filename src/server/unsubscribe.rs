@@ -3,16 +3,13 @@ use actix_web::{post, web::Data, HttpRequest, HttpResponse};
 use log::trace;
 use std::sync::Arc;
 
-use crate::{
-	core::Core,
-	server::{self, Auth, AuthRequest},
-};
+use crate::server::{self, Auth, AuthRequest, Router};
 
 #[post("/unsubscribe")]
 async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<AuthRequest>,
-	core: Data<Arc<Core>>,
+	router: Data<Arc<Router>>,
 	auth: Data<Auth>,
 ) -> HttpResponse {
 	trace!("Received request: unsubscribe");
@@ -21,7 +18,13 @@ async fn main(
 		return response;
 	}
 
+	let core = match router.resolve(&http_request, Some(request.client_id), None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().body(err),
+	};
+
 	let unsubscribed = core.queue().unsubscribe(request.client_id);
+	router.unregister_client(request.client_id);
 
 	if unsubscribed.is_ok() {
 		HttpResponse::Ok().body("Unsubscribed successfully")

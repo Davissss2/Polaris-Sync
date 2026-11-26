@@ -12,6 +12,7 @@ export type Setting =
 	| "Port"
 	| "Token"
 	| "AutoConnect"
+	| "AutoConnectBound"
 	| "AutoReconnect"
 	| "LiveHydrate"
 	| "KeepUnknowns"
@@ -43,9 +44,10 @@ local DEFAULTS = {
 	Host = "localhost",
 	Port = 8000,
 	Token = "",
-	-- Connecting is a conscious decision: a project that is not bound to a
-	-- place would otherwise apply its tree to whatever happens to be open
+	-- Connecting an unbound project stays a conscious decision; bound projects
+	-- whose placeIds/gameId match this place connect automatically via AutoConnectBound
 	AutoConnect = false,
+	AutoConnectBound = true,
 	AutoReconnect = true,
 	LiveHydrate = true,
 	-- Instances that only exist in Studio are kept instead of deleted, so the

@@ -82,6 +82,10 @@ pub struct Config {
 	pub lua_extension: bool,
 	/// Ignore line endings when reading files to avoid script diffs
 	pub ignore_line_endings: bool,
+	/// Sync only script instances (leaves Studio UI, MeshParts, Audio untouched)
+	pub scripts_only: bool,
+	/// Validate Luau syntax before pushing script changes to Studio
+	pub validate_luau: bool,
 	/// Package manager to use when running roblox-ts scripts (npm, bun, etc.)
 	pub package_manager: String,
 
@@ -120,6 +124,8 @@ impl Default for Config {
 
 			lua_extension: false,
 			ignore_line_endings: true,
+			scripts_only: false,
+			validate_luau: true,
 			package_manager: String::from("npm"),
 
 			kind: ConfigKind::default(),

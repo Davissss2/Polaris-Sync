@@ -2,64 +2,83 @@
   "name": "$name",
   "tree": {
     "$className": "DataModel",
+    "$ignoreUnknownInstances": true,
     "Workspace": {
-      "$path": "src/Workspace"
+      "$path": "src/Workspace",
+      "$ignoreUnknownInstances": true
     },
     "Players": {
-      "$path": "src/Players"
+      "$path": "src/Players",
+      "$ignoreUnknownInstances": true
     },
     "Lighting": {
-      "$path": "src/Lighting"
+      "$path": "src/Lighting",
+      "$ignoreUnknownInstances": true
     },
     "MaterialService": {
-      "$path": "src/MaterialService"
+      "$path": "src/MaterialService",
+      "$ignoreUnknownInstances": true
     },
     "ReplicatedFirst": {
-      "$path": "src/ReplicatedFirst"
+      "$path": "src/ReplicatedFirst",
+      "$ignoreUnknownInstances": true
     },
     "ReplicatedStorage": {
       "$path": "src/ReplicatedStorage",
+      "$ignoreUnknownInstances": true,
       "Packages": {
         "$path": "Packages"
       }
     },
     "ServerScriptService": {
       "$path": "src/ServerScriptService",
+      "$ignoreUnknownInstances": true,
       "ServerPackages": {
         "$path": "ServerPackages"
       }
     },
     "ServerStorage": {
-      "$path": "src/ServerStorage"
+      "$path": "src/ServerStorage",
+      "$ignoreUnknownInstances": true
     },
     "StarterGui": {
-      "$path": "src/StarterGui"
+      "$path": "src/StarterGui",
+      "$ignoreUnknownInstances": true
     },
     "StarterPack": {
-      "$path": "src/StarterPack"
+      "$path": "src/StarterPack",
+      "$ignoreUnknownInstances": true
     },
     "StarterPlayer": {
+      "$ignoreUnknownInstances": true,
       "StarterCharacterScripts": {
-        "$path": "src/StarterPlayer/StarterCharacterScripts"
+        "$path": "src/StarterPlayer/StarterCharacterScripts",
+        "$ignoreUnknownInstances": true
       },
       "StarterPlayerScripts": {
-        "$path": "src/StarterPlayer/StarterPlayerScripts"
+        "$path": "src/StarterPlayer/StarterPlayerScripts",
+        "$ignoreUnknownInstances": true
       }
     },
     "Teams": {
-      "$path": "src/Teams"
+      "$path": "src/Teams",
+      "$ignoreUnknownInstances": true
     },
     "SoundService": {
-      "$path": "src/SoundService"
+      "$path": "src/SoundService",
+      "$ignoreUnknownInstances": true
     },
     "TextChatService": {
-      "$path": "src/TextChatService"
+      "$path": "src/TextChatService",
+      "$ignoreUnknownInstances": true
     },
     "LocalizationService": {
-      "$path": "src/LocalizationService"
+      "$path": "src/LocalizationService",
+      "$ignoreUnknownInstances": true
     },
     "TestService": {
-      "$path": "src/TestService"
+      "$path": "src/TestService",
+      "$ignoreUnknownInstances": true
     }
   }
 }

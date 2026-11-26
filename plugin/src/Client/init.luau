@@ -37,14 +37,14 @@ end
 function Client:fetchDetails(): Promise.TypedPromise<Types.Project>
 	Log.trace("Client request: details")
 
-	local url = self:getUrl("details")
+	local url = self:getUrl(`details?placeId={game.PlaceId}&gameId={game.GameId}`)
 
 	return Http.get(url):andThen(function(response)
 		return response:decode()
 	end)
 end
 
-function Client:subscribe(): Promise.Promise
+function Client:subscribe(role: string?, teamCreate: boolean?): Promise.Promise
 	Log.trace("Client request: subscribe")
 
 	local url = self:getUrl("subscribe")
@@ -56,6 +56,8 @@ function Client:subscribe(): Promise.Promise
 		-- cannot be applied even if someone accepts the prompt by hand
 		placeId = game.PlaceId,
 		gameId = game.GameId,
+		role = role or "edit",
+		teamCreate = teamCreate == true,
 	})
 		:andThen(function()
 			self.isSubscribed = true
@@ -95,6 +97,7 @@ function Client:getSnapshot(instance: Types.Ref?): Promise.TypedPromise<Types.Ad
 	local url = self:getUrl("snapshot")
 
 	return Http.post(url, {
+		clientId = self.clientId,
 		instance = instance or buffer.create(16),
 	}):andThen(function(response)
 		return response:decode()
@@ -183,8 +186,55 @@ function Client:open(instance: Types.Ref, line: number): Promise.Promise
 	local url = self:getUrl("open")
 
 	return Http.post(url, {
+		clientId = self.clientId,
 		instance = instance,
 		line = line,
+	})
+end
+
+function Client:sendExecResult(payload: { [string]: any }): Promise.Promise
+	Log.trace("Client request: exec/result")
+
+	local url = self:getUrl("exec/result")
+	payload.clientId = self.clientId
+
+	return Http.postJson(url, payload)
+end
+
+function Client:sendRpcResult(requestId: string, payload: { [string]: any }): Promise.Promise
+	Log.trace("Client request: rpc/result")
+
+	local url = self:getUrl("rpc/result")
+	payload.clientId = self.clientId
+	payload.requestId = requestId
+
+	return Http.postJson(url, payload)
+end
+
+function Client:sendSnapshotResult(requestId: string, ok: boolean, snapshot: any?, err: string?): Promise.Promise
+	Log.trace("Client request: rpc/snapshot-result")
+
+	local url = self:getUrl("rpc/snapshot-result")
+
+	return Http.post(url, {
+		clientId = self.clientId,
+		requestId = requestId,
+		ok = ok,
+		snapshot = snapshot,
+		error = err,
+	})
+end
+
+function Client:sendHeartbeat(mode: string, inPlaytest: boolean, teamCreate: boolean): Promise.Promise
+	local url = self:getUrl("heartbeat")
+
+	return Http.postJson(url, {
+		clientId = self.clientId,
+		mode = mode,
+		inPlaytest = inPlaytest,
+		teamCreate = teamCreate,
+		placeId = game.PlaceId,
+		gameId = game.GameId,
 	})
 end
 

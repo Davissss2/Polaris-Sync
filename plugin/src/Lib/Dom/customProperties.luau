@@ -3,6 +3,15 @@ local ScriptEditorService = game:GetService("ScriptEditorService")
 
 local Error = require(script.Parent.Error)
 
+local function commitTeamCreateDraft(instance: LuaSourceContainer)
+	pcall(function()
+		local DraftsService = game:GetService("DraftsService")
+		if DraftsService then
+			DraftsService:CommitEditsAsync({ instance })
+		end
+	end)
+end
+
 --- A list of `Enum.Material` values that are used for Terrain.MaterialColors
 local TERRAIN_MATERIAL_COLORS = {
 	Enum.Material.Grass,
@@ -181,14 +190,43 @@ return {
 	Script = {
 		Source = {
 			read = function(instance: Script)
-				return true, ScriptEditorService:GetEditorSource(instance)
+				local ok, src = pcall(function()
+					return ScriptEditorService:GetEditorSource(instance)
+				end)
+				return true, if ok and type(src) == "string" then src else instance.Source
 			end,
 			write = function(instance: Script, _, value: string)
-				task.spawn(function()
+				local ok = pcall(function()
 					ScriptEditorService:UpdateSourceAsync(instance, function()
 						return value
 					end)
 				end)
+				if not ok then
+					instance.Source = value
+				end
+				commitTeamCreateDraft(instance)
+				return true
+			end,
+		},
+	},
+	LocalScript = {
+		Source = {
+			read = function(instance: LocalScript)
+				local ok, src = pcall(function()
+					return ScriptEditorService:GetEditorSource(instance)
+				end)
+				return true, if ok and type(src) == "string" then src else instance.Source
+			end,
+			write = function(instance: LocalScript, _, value: string)
+				local ok = pcall(function()
+					ScriptEditorService:UpdateSourceAsync(instance, function()
+						return value
+					end)
+				end)
+				if not ok then
+					instance.Source = value
+				end
+				commitTeamCreateDraft(instance)
 				return true
 			end,
 		},
@@ -196,14 +234,21 @@ return {
 	ModuleScript = {
 		Source = {
 			read = function(instance: ModuleScript)
-				return true, ScriptEditorService:GetEditorSource(instance)
+				local ok, src = pcall(function()
+					return ScriptEditorService:GetEditorSource(instance)
+				end)
+				return true, if ok and type(src) == "string" then src else instance.Source
 			end,
 			write = function(instance: ModuleScript, _, value: string)
-				task.spawn(function()
+				local ok = pcall(function()
 					ScriptEditorService:UpdateSourceAsync(instance, function()
 						return value
 					end)
 				end)
+				if not ok then
+					instance.Source = value
+				end
+				commitTeamCreateDraft(instance)
 				return true
 			end,
 		},

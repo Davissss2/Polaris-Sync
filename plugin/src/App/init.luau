@@ -57,7 +57,9 @@ local Children = Fusion.Children
 local cleanup = Fusion.cleanup
 local peek = Fusion.peek
 
-local RECONNECT_INTERVAL = 5
+local RECONNECT_INITIAL = 1
+local RECONNECT_MAX = 5
+local BOUND_PROBE_INTERVAL = 4
 
 local App = {}
 App.__index = App
@@ -69,6 +71,7 @@ function App.new()
 
 	self.core = nil
 	self.lastUpdate = os.clock()
+	self.reconnectDelay = RECONNECT_INITIAL
 	self.onCanceled = Signal.new()
 
 	self.host = Config:get("Host")
@@ -127,12 +130,43 @@ function App.new()
 
 		if Config:get("AutoConnect") then
 			self:connect()
+		elseif Config:get("AutoConnectBound") then
+			self:startBoundProbe()
 		end
 	else
 		self:setPage(Unavailable())
 	end
 
 	return self
+end
+
+-- Silently polls /details when disconnected and auto-connects ONLY if the
+-- served project explicitly binds this PlaceId or GameId. Zero risk of syncing
+-- the wrong project, and zero manual clicks required for bound places.
+function App:startBoundProbe()
+	local Client = require(Polaris.Client)
+
+	task.spawn(function()
+		while true do
+			if not self.core and Config:get("AutoConnectBound") and (game.PlaceId ~= 0 or game.GameId ~= 0) then
+				local probe = Client.new(self.host, self.port, Config:get("Https"))
+				local ok, details = pcall(function()
+					return probe:fetchDetails():expect()
+				end)
+
+				if ok and details and not self.core then
+					local placeMatch = details.placeIds and table.find(details.placeIds, game.PlaceId) ~= nil
+					local gameMatch = details.gameId ~= nil and details.gameId == game.GameId
+					if placeMatch or gameMatch then
+						Log.info("Auto-connecting to bound Polaris project:", details.name)
+						self:connect()
+					end
+				end
+			end
+
+			task.wait(BOUND_PROBE_INTERVAL)
+		end
+	end)
 end
 
 function App:setIcon(icon: ("Ok" | "Warn" | "Error")?)
@@ -450,6 +484,7 @@ function App:connect()
 
 	self.core:onReady(function(projectDetails)
 		loading = false
+		self.reconnectDelay = RECONNECT_INITIAL
 		project:set(projectDetails)
 
 		self.syncState:set("Synced")
@@ -523,7 +558,9 @@ function App:connect()
 		self:disconnect()
 
 		if Config:get("AutoReconnect") then
-			task.wait(RECONNECT_INTERVAL)
+			local delaySeconds = self.reconnectDelay or RECONNECT_INITIAL
+			self.reconnectDelay = math.min(delaySeconds * 2, RECONNECT_MAX)
+			task.wait(delaySeconds)
 
 			-- The user may have reconnected or canceled while this thread waited,
 			-- and the old timestamp check made the retry easy to skip for good

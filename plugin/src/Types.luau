@@ -61,12 +61,33 @@ export type Project = {
 	gameId: number?,
 	placeIds: { number },
 	rootRefs: { Ref },
+	scriptsOnly: boolean?,
 }
 
 -- Messages
 
-export type Message = SyncChanges | SyncDetails | ExecuteCode | Disconnect
-export type MessageKind = "SyncChanges" | "SyncDetails" | "ExecuteCode" | "Disconnect"
+export type Message =
+	SyncChanges
+	| SyncDetails
+	| ExecuteCode
+	| Disconnect
+	| DiffRequest
+	| PullRequest
+	| PullInstanceRequest
+	| SavePlaceRequest
+	| InspectFileRequest
+	| SyncAckRequest
+export type MessageKind =
+	"SyncChanges"
+	| "SyncDetails"
+	| "ExecuteCode"
+	| "Disconnect"
+	| "DiffRequest"
+	| "PullRequest"
+	| "PullInstanceRequest"
+	| "SavePlaceRequest"
+	| "InspectFileRequest"
+	| "SyncAckRequest"
 
 export type SyncChanges = {
 	SyncChanges: Changes,
@@ -78,6 +99,38 @@ export type SyncDetails = {
 
 export type ExecuteCode = {
 	code: string,
+	requestId: string?,
+	mode: string?,
+}
+
+export type DiffRequest = {
+	requestId: string,
+	scriptsOnly: boolean?,
+}
+
+export type PullRequest = {
+	requestId: string,
+	scriptsOnly: boolean?,
+	dryRun: boolean?,
+}
+
+export type PullInstanceRequest = {
+	requestId: string,
+	instancePath: string,
+}
+
+export type SavePlaceRequest = {
+	requestId: string,
+	notes: string?,
+}
+
+export type InspectFileRequest = {
+	requestId: string,
+	instanceId: Ref,
+}
+
+export type SyncAckRequest = {
+	requestId: string,
 }
 
 export type Disconnect = {

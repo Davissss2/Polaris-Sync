@@ -171,13 +171,23 @@ polaris workspace expand
 | Command | What it does |
 | --- | --- |
 | `polaris init [path]` | Create a project from a template (`game`, `place`, `model`, `plugin`, `package`, `quick`, `empty`) |
-| `polaris serve [path]` | Start the local server and watch the file system (`--secure` requires a token) |
+| `polaris serve [path]` | Start the local server (`--scripts-only`, `--multi <projects...>`, `--port 0`, `--secure`, `--no-validate`) |
+| `polaris status [path]` | Verify real Studio connection, `placeId`/`gameId` binding match, Team Create state, pending prompts and syntax errors |
+| `polaris push [path]` | One-shot push of local disk changes to Studio with Luau pre-validation and Studio ACK (`--studio`, `--scripts-only`, `--dry-run`) |
+| `polaris pull [path]` | One-shot pull of changes from Roblox Studio back to disk (`--studio`, `--scripts-only`, `--dry-run`) |
+| `polaris pull-instance <path> -o <file>` | Extract a specific Studio subtree (e.g. `game.StarterGui.HUD`) directly to `.rbxmx` or `.rbxm` |
+| `polaris save [--notes "..."]` | Commit Team Create script drafts and trigger native Roblox Studio save |
+| `polaris diff [path]` | Show live differences between disk and connected Studio place (`--studio`, `--scripts-only`) |
+| `polaris sync-file <file>` | Atomically sync a single file with SHA-256 checksum and drift conflict detection (`--direction push\|pull\|auto`, `--expected-hash`) |
+| `polaris check [target]` | Offline Luau syntax pre-validator for a single script or entire project |
+| `polaris audit-assets [path]` | Audit `SoundId`, `MeshId`, `ColorMap`, `TextureId`, `Image` and script asset URIs (add `--studio` to verify permissions live) |
+| `polaris exec <code>` | Execute Luau in Studio (`--mode edit\|server\|client`) returning structured `{ ok, result, logs, error, traceback }` |
+| `polaris mcp` | Built-in Model Context Protocol (MCP) server over stdio JSON-RPC 2.0 for AI agents |
 | `polaris build [path]` | Build a `.rbxl` / `.rbxlx` (or `.rbxm` / `.rbxmx`) |
 | `polaris sourcemap` | Emit a JSON sourcemap of the instance tree |
 | `polaris list` | Every session with its project, address, port, PID and status |
 | `polaris info` | Services, folders, project type and live session address |
 | `polaris workspace expand` | Map every missing service without touching existing folders |
-| `polaris exec <code>` | Execute Luau in the connected Studio session |
 | `polaris consent` | Show, accept or reject the confirmation a session is waiting on |
 | `polaris studio` | Launch a new Roblox Studio instance |
 | `polaris debug [mode]` | Start or stop a playtest (`play`, `run`, `start`, `stop`) |
@@ -349,20 +359,18 @@ without opening Studio.
 
 ## Known limitations
 
-- `polaris exec` does not wait for a result: it sends the code and reports that
-  it was sent. The output and any runtime error only show up in the Studio
-  output window, so a failing snippet still exits with `0`.
 - Deleting an instance in Studio deletes its files, so the plugin asks before
   writing any removal back. `move_to_bin` (on by default) sends the files to the
   system bin instead of erasing them; turn it off only if you have backups.
 
 ## Roadmap
 
-- [x] Polaris Studio plugin (fork of the Argon plugin, session auth, restricted `exec`)
+- [x] Polaris Studio plugin (fork of the Argon plugin, session auth, structured `exec`)
+- [x] Built-in MCP server (`polaris mcp`) for AI agents over stdio JSON-RPC 2.0
+- [x] One-shot `push`, `pull`, `diff`, `sync-file`, `status`, `check`, `audit-assets` and multi-project routing (`serve --multi`)
 - [ ] `polaris import <place.rbxl>` to scaffold a project from an existing place
 - [ ] `polaris asset` for mesh uploads through Roblox Open Cloud
 - [ ] Local dashboard: sessions, instance tree, inspector, live logs
-- [ ] Optional MCP server for agents that prefer tools over a CLI
 
 ## Development
 

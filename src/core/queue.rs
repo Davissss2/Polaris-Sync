@@ -4,7 +4,7 @@ use crossbeam_channel::{Receiver, Sender};
 use std::{
 	collections::HashMap,
 	sync::{
-		atomic::{AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 		RwLock,
 	},
 	time::{SystemTime, UNIX_EPOCH},
@@ -18,8 +18,12 @@ use crate::{
 };
 
 /// A client that has not polled in this long is gone: Studio was closed or
-/// reloaded without unsubscribing
+/// reloaded without unsubscribing.
 const CLIENT_TIMEOUT_MS: u64 = 15_000;
+
+/// While Studio is running a Playtest, the Edit DataModel pauses long-polling;
+/// keeping its queue alive avoids losing disk edits made during Playtest.
+const PLAYTEST_TIMEOUT_MS: u64 = 600_000;
 
 fn now_ms() -> u64 {
 	SystemTime::now()
@@ -44,7 +48,9 @@ macro_rules! write {
 struct Listener {
 	pub id: u32,
 	pub name: String,
+	pub role: String,
 	pub is_internal: bool,
+	pub in_playtest: AtomicBool,
 	pub last_seen: AtomicU64,
 }
 
@@ -92,6 +98,12 @@ impl Queue {
 		let mut failed = Vec::new();
 
 		for listener in read!(self.listeners).iter() {
+			// Playtest server/client bridges only handle ExecuteCode routed by role,
+			// never regular DataModel SyncChanges.
+			if !listener.is_internal && listener.role != "edit" {
+				continue;
+			}
+
 			let queues = read!(self.queues);
 
 			if let Some(channel) = queues.get(&listener.id) {
@@ -125,6 +137,42 @@ impl Queue {
 		}
 
 		Ok(())
+	}
+
+	/// Sends a message only to non-internal listeners matching `role`
+	/// (`"edit"`, `"server"`, or `"client"`). Returns `Ok(true)` if delivered
+	/// to at least one matching listener.
+	pub fn push_to_role<M>(&self, message: M, role: &str) -> Result<bool>
+	where
+		M: Into<Message>,
+	{
+		self.prune();
+
+		let message: Message = message.into();
+		let mut delivered = false;
+		let mut failed = Vec::new();
+
+		for listener in read!(self.listeners).iter() {
+			if listener.is_internal || listener.role != role {
+				continue;
+			}
+
+			let queues = read!(self.queues);
+			if let Some(channel) = queues.get(&listener.id) {
+				if channel.sender.try_send(message.clone()).is_err() {
+					failed.push(listener.id);
+				} else {
+					delivered = true;
+				}
+			}
+		}
+
+		for id in failed {
+			argon_warn!("Client {id} is not consuming changes, disconnecting it");
+			let _ = self.unsubscribe(id);
+		}
+
+		Ok(delivered)
 	}
 
 	pub fn get(&self, id: u32) -> Result<Option<Message>> {
@@ -177,6 +225,10 @@ impl Queue {
 	}
 
 	pub fn subscribe(&self, id: u32, name: &str) -> Result<()> {
+		self.subscribe_with_role(id, name, "edit")
+	}
+
+	pub fn subscribe_with_role(&self, id: u32, name: &str, role: &str) -> Result<()> {
 		if self.is_subscribed(id) {
 			bail!("Already subscribed")
 		}
@@ -187,12 +239,18 @@ impl Queue {
 		let listener = Listener {
 			id,
 			name: name.to_owned(),
+			role: role.to_owned(),
 			is_internal: false,
+			in_playtest: AtomicBool::new(false),
 			last_seen: AtomicU64::new(now_ms()),
 		};
 
 		write!(self.listeners).push(listener);
 		write!(self.queues).insert(id.to_owned(), channel);
+
+		if role == "edit" {
+			*write!(self.unsynced_changes) = 0;
+		}
 
 		Ok(())
 	}
@@ -214,7 +272,9 @@ impl Queue {
 		let listener = Listener {
 			id,
 			name: format!("Internal listener #{id}"),
+			role: String::from("internal"),
 			is_internal: true,
+			in_playtest: AtomicBool::new(false),
 			last_seen: AtomicU64::new(now_ms()),
 		};
 
@@ -254,7 +314,17 @@ impl Queue {
 		read!(self.listeners).iter().any(|listener| listener.id == id)
 	}
 
-	fn touch(&self, id: u32) {
+	pub fn set_playtest(&self, id: u32, in_playtest: bool) {
+		let listeners = self.listeners.read().unwrap();
+		for listener in listeners.iter() {
+			if listener.id == id {
+				listener.in_playtest.store(in_playtest, Ordering::Relaxed);
+				listener.last_seen.store(now_ms(), Ordering::Relaxed);
+			}
+		}
+	}
+
+	pub fn touch(&self, id: u32) {
 		// A read lock is enough: the stamp lives in an atomic, which is what
 		// lets a poll refresh it without taking the listeners for writing
 		let listeners = self.listeners.read().unwrap();
@@ -267,14 +337,19 @@ impl Queue {
 	}
 
 	/// Drops clients that stopped polling. Studio closes without unsubscribing,
-	/// and the leftover listener would be counted as a live connection
+	/// and the leftover listener would be counted as a live connection.
 	fn prune(&self) {
 		let now = now_ms();
 		let mut dead = Vec::new();
 
 		self.listeners.write().unwrap().retain(|listener| {
 			let idle = now.saturating_sub(listener.last_seen.load(Ordering::Relaxed));
-			let alive = listener.is_internal || idle <= CLIENT_TIMEOUT_MS;
+			let limit = if listener.in_playtest.load(Ordering::Relaxed) {
+				PLAYTEST_TIMEOUT_MS
+			} else {
+				CLIENT_TIMEOUT_MS
+			};
+			let alive = listener.is_internal || idle <= limit;
 
 			if !alive {
 				dead.push(listener.id);
@@ -299,6 +374,28 @@ impl Queue {
 			.iter()
 			.find(|listener| !listener.is_internal)
 			.map(|listener| listener.name.to_owned())
+	}
+
+	pub fn has_client_with_role(&self, role: &str) -> bool {
+		self.prune();
+
+		read!(self.listeners)
+			.iter()
+			.any(|listener| !listener.is_internal && listener.role == role)
+	}
+
+	pub fn client_roles(&self) -> Vec<(String, String)> {
+		self.prune();
+
+		read!(self.listeners)
+			.iter()
+			.filter(|listener| !listener.is_internal)
+			.map(|listener| (listener.name.clone(), listener.role.clone()))
+			.collect()
+	}
+
+	pub fn unsynced_count(&self) -> usize {
+		*self.unsynced_changes.read().unwrap()
 	}
 
 	/// Every client currently subscribed, internal listeners excluded. A

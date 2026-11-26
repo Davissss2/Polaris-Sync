@@ -2,21 +2,26 @@
   "name": "$name",
   "tree": {
     "$className": "DataModel",
+    "$ignoreUnknownInstances": true,
     "ReplicatedStorage": {
       "$path": "src/Shared",
+      "$ignoreUnknownInstances": true,
       "Packages": {
         "$path": "Packages"
       }
     },
     "ServerScriptService": {
       "$path": "src/Server",
+      "$ignoreUnknownInstances": true,
       "ServerPackages": {
         "$path": "ServerPackages"
       }
     },
     "StarterPlayer": {
+      "$ignoreUnknownInstances": true,
       "StarterPlayerScripts": {
-        "$path": "src/Client"
+        "$path": "src/Client",
+        "$ignoreUnknownInstances": true
       }
     }
   }
