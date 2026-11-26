@@ -315,8 +315,7 @@ impl Serve {
 			args.push("--secure".into());
 		}
 
-		args.push("--polaris-spawn".into());
-
+		// Program::spawn automatically appends `--polaris-spawn`
 		Program::new(ProgramName::Polaris).args(args).spawn()?;
 
 		Ok(())

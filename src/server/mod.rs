@@ -157,7 +157,7 @@ impl Server {
 		let router = self.router.clone();
 		let auth = Data::new(Auth::new(self.token.clone()));
 
-		HttpServer::new(move || {
+		let mut server = HttpServer::new(move || {
 			let mut msgpack_config = MsgPackConfig::default();
 			msgpack_config.limit(MAX_PAYLOAD_SIZE);
 
@@ -198,9 +198,22 @@ impl Server {
 		})
 		.backlog(0)
 		.disable_signals()
-		.bind((self.host.clone(), self.port))?
-		.run()
-		.await
+		.bind((self.host.clone(), self.port))?;
+
+		// On Windows, Roblox Studio connecting to `localhost` may resolve ::1
+		// (IPv6) even when the project config binds `127.0.0.1` (IPv4), and
+		// vice versa. Bind the complementary loopback socket when available.
+		if self.host == "127.0.0.1" {
+			if let Ok(v6) = TcpListener::bind(("::1", self.port)) {
+				server = server.listen(v6)?;
+			}
+		} else if self.host == "::1" {
+			if let Ok(v4) = TcpListener::bind(("127.0.0.1", self.port)) {
+				server = server.listen(v4)?;
+			}
+		}
+
+		server.run().await
 	}
 
 	async fn default_redirect() -> impl Responder {
