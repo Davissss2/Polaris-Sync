@@ -4,8 +4,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 use keybd_event::{KeyBondingInstance, KeyboardKey};
+#[cfg(target_os = "macos")]
+use std::process::Command;
 
 use crate::{
 	argon_error, argon_info,
@@ -124,19 +126,31 @@ pub fn run_save(
 }
 
 fn send_save_shortcut() -> Result<()> {
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(target_os = "windows")]
 	{
 		if !studio::is_running(None)? {
 			anyhow::bail!("Roblox Studio window not found");
 		}
 		studio::focus(None)?;
 		let mut kb = KeyBondingInstance::new().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-		#[cfg(target_os = "macos")]
-		kb.has_super(true);
-		#[cfg(not(target_os = "macos"))]
 		kb.has_ctrl(true);
 		kb.add_key(KeyboardKey::KeyS);
 		kb.launching();
+		Ok(())
+	}
+
+	#[cfg(target_os = "macos")]
+	{
+		if !studio::is_running(None)? {
+			anyhow::bail!("Roblox Studio window not found");
+		}
+		studio::focus(None)?;
+		Command::new("osascript")
+			.args([
+				"-e",
+				r#"tell application "System Events" to keystroke "s" using command down"#,
+			])
+			.output()?;
 		Ok(())
 	}
 
