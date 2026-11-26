@@ -60,6 +60,13 @@ struct PushResponse {
 	dry_run: bool,
 	studio_connected: bool,
 	acknowledged: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	place_id: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	universe_id: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	project_name: Option<String>,
+	scripts_only: bool,
 	additions: usize,
 	updates: usize,
 	removals: usize,
@@ -99,6 +106,10 @@ pub async fn push(
 				dry_run: body.dry_run,
 				studio_connected: false,
 				acknowledged: false,
+				place_id: None,
+				universe_id: None,
+				project_name: None,
+				scripts_only: body.scripts_only.unwrap_or(false),
 				additions: 0,
 				updates: 0,
 				removals: 0,
@@ -109,6 +120,10 @@ pub async fn push(
 	};
 
 	let studio_connected = core.queue().has_client_with_role("edit");
+	let place_id = core.place();
+	let universe_id = core.game_id();
+	let project_name = Some(core.name());
+	let effective_scripts_only = body.scripts_only.unwrap_or_else(|| core.scripts_only());
 
 	let (changes, issues) = match core.rescan_disk(body.scripts_only, body.validate) {
 		Ok(res) => res,
@@ -119,6 +134,10 @@ pub async fn push(
 				dry_run: body.dry_run,
 				studio_connected,
 				acknowledged: false,
+				place_id,
+				universe_id,
+				project_name,
+				scripts_only: effective_scripts_only,
 				additions: 0,
 				updates: 0,
 				removals: 0,
@@ -135,6 +154,10 @@ pub async fn push(
 			dry_run: body.dry_run,
 			studio_connected,
 			acknowledged: false,
+			place_id,
+			universe_id,
+			project_name,
+			scripts_only: effective_scripts_only,
 			additions: changes.additions.len(),
 			updates: changes.updates.len(),
 			removals: changes.removals.len(),
@@ -154,6 +177,10 @@ pub async fn push(
 			dry_run: true,
 			studio_connected,
 			acknowledged: false,
+			place_id,
+			universe_id,
+			project_name,
+			scripts_only: effective_scripts_only,
 			additions,
 			updates,
 			removals,
@@ -169,6 +196,10 @@ pub async fn push(
 			dry_run: false,
 			studio_connected: false,
 			acknowledged: false,
+			place_id,
+			universe_id,
+			project_name,
+			scripts_only: effective_scripts_only,
 			additions,
 			updates,
 			removals,
@@ -186,6 +217,10 @@ pub async fn push(
 			dry_run: false,
 			studio_connected: true,
 			acknowledged: true,
+			place_id,
+			universe_id,
+			project_name,
+			scripts_only: effective_scripts_only,
 			additions: 0,
 			updates: 0,
 			removals: 0,
@@ -202,6 +237,10 @@ pub async fn push(
 				dry_run: false,
 				studio_connected: true,
 				acknowledged: false,
+				place_id,
+				universe_id,
+				project_name,
+				scripts_only: effective_scripts_only,
 				additions,
 				updates,
 				removals,
@@ -236,6 +275,10 @@ pub async fn push(
 		dry_run: false,
 		studio_connected: true,
 		acknowledged: acked,
+		place_id,
+		universe_id,
+		project_name,
+		scripts_only: effective_scripts_only,
 		additions,
 		updates,
 		removals,

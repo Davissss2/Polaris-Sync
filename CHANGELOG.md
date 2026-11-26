@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-11-26
+
 ### Added
 
 - Built-in MCP server (`polaris mcp`) over stdio JSON-RPC 2.0 exposing atomic
@@ -41,11 +43,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `$ignoreUnknownInstances = true` (`keep_unknowns = true`) across `Meta`,
   project nodes, and `game`/`place` templates so UI, PBR models and audio in
   Studio are never wiped
-- Studio plugin `AutoConnectBound` (on by default) to auto-connect only when the
-  served project explicitly matches the open `PlaceId`/`GameId`, faster
-  Playtest reconnect backoff + extended server-side Playtest queue timeout, and
-  Team Create support (`LocalScript` `ScriptEditorService:UpdateSourceAsync` +
-  `TextDocumentDidChange` draft watching)
+- Studio plugin `AutoConnectBound` (on by default) to auto-connect without a
+  blocking modal when the served project matches the open `PlaceId`/`GameId` or
+  runs in safe `--scripts-only` mode, faster Playtest reconnect backoff +
+  extended server-side Playtest queue timeout, Team Create support
+  (`LocalScript` `ScriptEditorService:UpdateSourceAsync` + `DraftsService`
+  auto-commit + `TextDocumentDidChange` draft watching), and strict
+  `scriptsOnly` property/removal protection inside `Processor:diff`
+- `polaris push --json` now includes `placeId`, `universeId`, `projectName`,
+  and `scriptsOnly` alongside `studioConnected` and `acknowledged`
+- `polaris workspace expand` sets `$keepUnknowns = true` on newly mapped
+  services automatically
 - The server refuses to serve a project bound to another place: the plugin
   sends its `placeId` and `gameId` when it subscribes, and a mismatch gets a
   `409` with the reason instead of a session. A prompt accepted by inertia, or

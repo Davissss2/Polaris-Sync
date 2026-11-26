@@ -257,9 +257,15 @@ end
 
 function Core:__verifyProject(project: Types.Project, initial: boolean?): Promise.Promise
 	-- A project that declares neither a game nor its places is accepted by any
-	-- place, and applying it merges into whatever is open. That has to be a
-	-- conscious choice, so it is always confirmed, even with prompts off
-	if initial and not project.gameId and #project.placeIds == 0 then
+	-- place. When running in full-tree mode, ask before merging; in safe
+	-- `--scripts-only` mode with KeepUnknowns enabled, UI/3D/Audio cannot be
+	-- touched so skip the blocking modal.
+	if
+		initial
+		and not project.gameId
+		and #project.placeIds == 0
+		and not (project.scriptsOnly == true and Config:get("KeepUnknowns"))
+	then
 		local err = Error.new(Error.UnboundProject, project.name)
 
 		if not self.__prompt(err.message) then

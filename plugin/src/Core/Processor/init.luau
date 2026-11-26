@@ -133,7 +133,14 @@ function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPrior
 	end
 
 	-- Diff properties, find updated ones
-	if not clientPriority or ReadProcessor.shouldSyncProperties(instance) then
+	-- In scripts-only mode, never mutate or reset properties on non-script
+	-- instances (Lighting, Workspace, UI, MeshParts, Audio, etc.)
+	local onlyCode = self.read:isOnlyCode()
+	local canDiffProps = if onlyCode
+		then instance:IsA("LuaSourceContainer")
+		else (not clientPriority or ReadProcessor.shouldSyncProperties(instance))
+
+	if canDiffProps then
 		local updatedProperties = {}
 
 		for property, default in Dom.getDefaultProperties(instance.ClassName) do
@@ -211,6 +218,7 @@ function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPrior
 			changes:join(self:diff(childSnapshot, snapshot.id, clientPriority))
 		elseif
 			(clientPriority or not (snapshot.meta.keepUnknowns or Config:get("KeepUnknowns")))
+			and (not onlyCode or child:IsA("LuaSourceContainer"))
 			and Dom.isCreatable(child.ClassName)
 		then
 			changes:remove(child)

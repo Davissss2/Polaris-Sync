@@ -356,6 +356,9 @@ fn set_service_path(node: &mut ProjectNode, service: &str, path: &Path) -> bool 
 			}
 
 			entry.path = Some(ProjectPath::Required(path.to_owned()));
+			if entry.keep_unknowns.is_none() {
+				entry.keep_unknowns = Some(true);
+			}
 
 			return true;
 		}

@@ -140,25 +140,34 @@ function App.new()
 	return self
 end
 
--- Silently polls /details when disconnected and auto-connects ONLY if the
--- served project explicitly binds this PlaceId or GameId. Zero risk of syncing
--- the wrong project, and zero manual clicks required for bound places.
+-- Silently polls /details when disconnected and auto-connects when:
+-- 1. The served project explicitly binds this PlaceId or GameId, OR
+-- 2. The server runs in safe `--scripts-only` mode with an unbound project
+--    (cannot wipe Studio UI, 3D PBR models, or Audio).
 function App:startBoundProbe()
 	local Client = require(Polaris.Client)
 
 	task.spawn(function()
 		while true do
-			if not self.core and Config:get("AutoConnectBound") and (game.PlaceId ~= 0 or game.GameId ~= 0) then
+			if not self.core and Config:get("AutoConnectBound") then
 				local probe = Client.new(self.host, self.port, Config:get("Https"))
 				local ok, details = pcall(function()
 					return probe:fetchDetails():expect()
 				end)
 
 				if ok and details and not self.core then
-					local placeMatch = details.placeIds and table.find(details.placeIds, game.PlaceId) ~= nil
-					local gameMatch = details.gameId ~= nil and details.gameId == game.GameId
-					if placeMatch or gameMatch then
-						Log.info("Auto-connecting to bound Polaris project:", details.name)
+					local hasBinding = (details.gameId ~= nil)
+						or (details.placeIds ~= nil and #details.placeIds > 0)
+					local placeMatch = details.placeIds ~= nil
+						and game.PlaceId ~= 0
+						and table.find(details.placeIds, game.PlaceId) ~= nil
+					local gameMatch = details.gameId ~= nil
+						and game.GameId ~= 0
+						and details.gameId == game.GameId
+					local safeScriptsOnly = details.scriptsOnly == true and not hasBinding
+
+					if placeMatch or gameMatch or safeScriptsOnly then
+						Log.info("Auto-connecting to Polaris project:", details.name)
 						self:connect()
 					end
 				end
