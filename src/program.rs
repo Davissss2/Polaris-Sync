@@ -77,7 +77,21 @@ impl Program {
 	}
 
 	pub fn spawn(&mut self) -> Result<Option<Child>> {
-		let result = self.get_command().spawn();
+		let mut cmd = self.get_command();
+
+		if self.program == ProgramName::Polaris {
+			cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+
+			#[cfg(target_os = "windows")]
+			{
+				use std::os::windows::process::CommandExt;
+				// DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+				const DETACHED_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
+				cmd.creation_flags(DETACHED_FLAGS);
+			}
+		}
+
+		let result = cmd.spawn();
 
 		match result {
 			Ok(child) => Ok(Some(child)),
