@@ -59,7 +59,19 @@ local peek = Fusion.peek
 
 local RECONNECT_INITIAL = 1
 local RECONNECT_MAX = 5
-local BOUND_PROBE_INTERVAL = 4
+local BOUND_PROBE_INTERVAL = 3
+
+local ClientError = require(Polaris.Client.Error)
+
+local function isTransientConnectionError(err: any): boolean
+	if type(err) ~= "table" then
+		return false
+	end
+	return err == ClientError.ConnectFail
+		or err == ClientError.ConnectionClosed
+		or err == ClientError.Timedout
+		or err == ClientError.DnsResolve
+end
 
 local App = {}
 App.__index = App
@@ -83,6 +95,7 @@ function App.new()
 	-- Real sync state, driven by Core instead of assumed by the interface
 	self.syncState = Value("Synced")
 	self.syncError = Value("")
+	self.statusMessage = Value(`Waiting for polaris serve on {self.host}:{self.port}...`)
 
 	self.rootSize = Value(Vector2.new(300, 200))
 	self.icon = Value(Assets.Polaris.Logo)
@@ -127,11 +140,10 @@ function App.new()
 
 	if RunService:IsEdit() then
 		self:home()
+		self:startBoundProbe()
 
 		if Config:get("AutoConnect") then
-			self:connect()
-		elseif Config:get("AutoConnectBound") then
-			self:startBoundProbe()
+			self:connect(true)
 		end
 	else
 		self:setPage(Unavailable())
@@ -140,19 +152,21 @@ function App.new()
 	return self
 end
 
--- Silently polls /details when disconnected and auto-connects when:
--- 1. The served project explicitly binds this PlaceId or GameId, OR
--- 2. The server runs in safe `--scripts-only` mode with an unbound project
---    (cannot wipe Studio UI, 3D PBR models, or Audio).
+-- Silently polls /details when disconnected (with a short 2s timeout) and
+-- auto-connects without freezing the window when:
+-- 1. AutoConnect is enabled, OR
+-- 2. The served project explicitly binds this PlaceId or GameId, OR
+-- 3. The server runs in safe `--scripts-only` mode with an unbound project.
 function App:startBoundProbe()
 	local Client = require(Polaris.Client)
 
 	task.spawn(function()
 		while true do
-			if not self.core and Config:get("AutoConnectBound") then
+			if not self.core then
+				local target = `{self.host}:{self.port}`
 				local probe = Client.new(self.host, self.port, Config:get("Https"))
 				local ok, details = pcall(function()
-					return probe:fetchDetails():expect()
+					return probe:fetchDetails(2):expect()
 				end)
 
 				if ok and details and not self.core then
@@ -165,11 +179,18 @@ function App:startBoundProbe()
 						and game.GameId ~= 0
 						and details.gameId == game.GameId
 					local safeScriptsOnly = details.scriptsOnly == true and not hasBinding
+					local shouldAuto = Config:get("AutoConnect")
+						or (Config:get("AutoConnectBound") and (placeMatch or gameMatch or safeScriptsOnly))
 
-					if placeMatch or gameMatch or safeScriptsOnly then
+					if shouldAuto then
 						Log.info("Auto-connecting to Polaris project:", details.name)
-						self:connect()
+						self.statusMessage:set(`Connecting to '{details.name}' on {target}...`)
+						self:connect(true)
+					else
+						self.statusMessage:set(`Server found on {target} ({details.name}) — click Connect`)
 					end
+				elseif not self.core then
+					self.statusMessage:set(`Waiting for polaris serve on {target}...`)
 				end
 			end
 
@@ -411,7 +432,7 @@ function App:awaitConsent(kind: string, message: string, signal: any, acceptValu
 	return choice
 end
 
-function App:connect()
+function App:connect(silent: boolean?)
 	local project = Value({})
 	local canceled = false
 	local loading = true
@@ -421,15 +442,17 @@ function App:connect()
 	self.syncState:set("Syncing")
 	self.syncError:set("")
 
-	task.spawn(function()
-		task.wait(0.2)
+	if not silent then
+		task.spawn(function()
+			task.wait(0.2)
 
-		if not self:isConnected() and loading then
-			self:setPage(Connecting {
-				App = self,
-			})
-		end
-	end)
+			if not self:isConnected() and loading then
+				self:setPage(Connecting {
+					App = self,
+				})
+			end
+		end)
+	end
 
 	self.onCanceled:Once(function()
 		canceled = true
@@ -554,6 +577,21 @@ function App:connect()
 			return
 		end
 
+		local target = `{self.host}:{self.port}`
+
+		-- When the local daemon is down or timed out, never freeze the window on
+		-- a blocking Error/Connecting screen: return to passive wait mode while
+		-- startBoundProbe() silently auto-connects the moment polaris serve starts.
+		if isTransientConnectionError(err) then
+			self.syncState:set("Error")
+			self.syncError:set(`Server not detected on {target}`)
+			self.statusMessage:set(`Server not detected on {target}. Waiting for polaris serve...`)
+			self:disconnect()
+			self:home()
+			self:setIcon("Warn")
+			return
+		end
+
 		self:setPage(Error {
 			App = self,
 			Message = err.message or tostring(err),
@@ -576,7 +614,7 @@ function App:connect()
 			if self.core == nil and not canceled then
 				Log.info("Reconnecting to the Polaris server..")
 
-				self:connect()
+				self:connect(true)
 			end
 		end
 	end)
@@ -601,10 +639,16 @@ end
 
 function App:setHost(host: string)
 	self.host = host
+	if not self.core then
+		self.statusMessage:set(`Waiting for polaris serve on {self.host}:{self.port}...`)
+	end
 end
 
 function App:setPort(port: number)
 	self.port = port
+	if not self.core then
+		self.statusMessage:set(`Waiting for polaris serve on {self.host}:{self.port}...`)
+	end
 end
 
 return App

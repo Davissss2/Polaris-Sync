@@ -139,6 +139,21 @@ return function(props: Props): { Instance }
 				},
 			},
 		},
+		Text {
+			AutomaticSize = Enum.AutomaticSize.XY,
+			Size = UDim2.fromScale(1, 0),
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Text = Computed(function(use)
+				local msg = use(props.App.statusMessage)
+				if type(msg) == "string" and msg ~= "" then
+					return msg
+				end
+				return `Waiting for polaris serve on {props.App.host}:{props.App.port}...`
+			end),
+			TextSize = Theme.TextSize.Small,
+			Color = Theme.Colors.TextDimmed,
+		},
 		Container {
 			Size = UDim2.fromScale(1, 0),
 			[Children] = {

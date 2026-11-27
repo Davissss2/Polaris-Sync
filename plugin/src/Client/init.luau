@@ -34,12 +34,12 @@ function Client:getUrl(endpoint: string?): string
 	return `{protocol}://{self.host}:{self.port}/{endpoint or ""}`
 end
 
-function Client:fetchDetails(): Promise.TypedPromise<Types.Project>
+function Client:fetchDetails(timeoutSeconds: number?): Promise.TypedPromise<Types.Project>
 	Log.trace("Client request: details")
 
 	local url = self:getUrl(`details?placeId={game.PlaceId}&gameId={game.GameId}`)
 
-	return Http.get(url):andThen(function(response)
+	return Http.get(url, timeoutSeconds or 2.5):andThen(function(response)
 		return response:decode()
 	end)
 end
@@ -58,7 +58,7 @@ function Client:subscribe(role: string?, teamCreate: boolean?): Promise.Promise
 		gameId = game.GameId,
 		role = role or "edit",
 		teamCreate = teamCreate == true,
-	})
+	}, 4)
 		:andThen(function()
 			self.isSubscribed = true
 		end)

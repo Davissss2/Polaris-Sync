@@ -10,6 +10,15 @@ use std::{
 
 use crate::{argon_error, config::Config, ext::WriteStyleExt, logger, util};
 
+#[cfg(target_os = "windows")]
+fn quote_windows_arg(arg: &str) -> String {
+	if arg.is_empty() || arg.contains(|c: char| c.is_whitespace() || c == '"') {
+		format!("\"{}\"", arg.replace('"', "\\\""))
+	} else {
+		arg.to_owned()
+	}
+}
+
 #[derive(PartialEq)]
 pub enum ProgramName {
 	Polaris,
@@ -84,10 +93,9 @@ impl Program {
 
 			#[cfg(target_os = "windows")]
 			{
-				use std::os::windows::process::CommandExt;
-				// DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-				const DETACHED_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
-				cmd.creation_flags(DETACHED_FLAGS);
+				if self.spawn_windows_detached()? {
+					return Ok(None);
+				}
 			}
 		}
 
@@ -97,6 +105,72 @@ impl Program {
 			Ok(child) => Ok(Some(child)),
 			Err(err) => self.handle_error(err),
 		}
+	}
+
+	/// On Windows, AI agent subshells and IDE terminals wrap child processes in
+	/// a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. First try native
+	/// `CREATE_BREAKAWAY_FROM_JOB`; if the parent Job forbids breakaway (error 5),
+	/// spawn via WMI `Win32_Process.Create` so `WmiPrvSE.exe` creates the daemon
+	/// completely outside the caller's Job Object with no visible window.
+	#[cfg(target_os = "windows")]
+	fn spawn_windows_detached(&self) -> Result<bool> {
+		use std::os::windows::process::CommandExt;
+
+		// DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+		const BREAKAWAY_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000 | 0x0100_0000;
+
+		let mut direct = self.get_command();
+		direct
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.creation_flags(BREAKAWAY_FLAGS);
+
+		if direct.spawn().is_ok() {
+			return Ok(true);
+		}
+
+		let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("polaris"));
+		let mut parts = vec![quote_windows_arg(&exe.to_string_lossy())];
+		for arg in &self.args {
+			parts.push(quote_windows_arg(arg));
+		}
+		if util::env_yes() && !self.args.iter().any(|a| a == "-y" || a == "--yes") {
+			parts.push(String::from("-y"));
+		}
+		parts.push(String::from("--polaris-spawn"));
+
+		let cmd_line = parts.join(" ");
+		let ps_cmd_line = cmd_line.replace('\'', "''");
+		let ps_cwd = self.current_dir.to_string_lossy().replace('\'', "''");
+		let script = format!(
+			"$s = New-CimInstance -ClassName Win32_ProcessStartup -Property @{{ ShowWindow = [uint16]0 }} -ClientOnly; \
+			 $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{ps_cmd_line}'; CurrentDirectory = '{ps_cwd}'; ProcessStartupInformation = $s }}; \
+			 if ($r.ReturnValue -ne 0) {{ exit $r.ReturnValue }}"
+		);
+
+		let output = Command::new("powershell.exe")
+			.args([
+				"-NoProfile",
+				"-NonInteractive",
+				"-WindowStyle",
+				"Hidden",
+				"-Command",
+				&script,
+			])
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.creation_flags(0x0800_0000)
+			.status();
+
+		if let Ok(status) = output {
+			if status.success() {
+				return Ok(true);
+			}
+		}
+
+		Ok(false)
 	}
 
 	pub fn output(&mut self) -> Result<Option<Output>> {

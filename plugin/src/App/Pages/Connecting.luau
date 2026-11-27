@@ -8,6 +8,8 @@ local Theme = require(App.Theme)
 
 local TextButton = require(Components.TextButton)
 local Spinner = require(Components.Spinner)
+local Padding = require(Components.Padding)
+local Text = require(Components.Text)
 local List = require(Components.List)
 local Box = require(Components.Box)
 
@@ -18,16 +20,30 @@ type Props = {
 }
 
 return function(props: Props): { Instance }
+	local target = `{props.App.host}:{props.App.port}`
+
 	return {
 		List {
 			HorizontalAlignment = Enum.HorizontalAlignment.Right,
 		},
 		Box {
-			Size = UDim2.new(1, 0, 0, Theme.CompSizeY.Large * 1.5),
+			Size = UDim2.new(1, 0, 0, Theme.CompSizeY.Large * 1.9),
 			[Children] = {
-				Spinner {
-					AnchorPoint = Vector2.new(0.5, 0.5),
-					Position = UDim2.fromScale(0.5, 0.5),
+				List {
+					HorizontalAlignment = Enum.HorizontalAlignment.Center,
+					VerticalAlignment = Enum.VerticalAlignment.Center,
+					Spacing = 6,
+				},
+				Padding {
+					Padding = 8,
+				},
+				Spinner {},
+				Text {
+					AutomaticSize = Enum.AutomaticSize.XY,
+					Text = `Connecting to {target}...`,
+					Font = Theme.Fonts.Mono,
+					TextSize = Theme.TextSize.Small,
+					Color = Theme.Colors.TextDimmed,
 				},
 			},
 		},

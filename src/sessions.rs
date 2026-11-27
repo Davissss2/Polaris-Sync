@@ -148,6 +148,7 @@ pub fn add_with_projects(
 }
 
 pub fn get(id: Option<String>, host: Option<String>, port: Option<u16>) -> Result<Option<Session>> {
+	let _ = purge_dead();
 	let sessions = get_sessions()?;
 
 	if id.is_none() && host.is_none() && port.is_none() {
@@ -169,17 +170,11 @@ pub fn get(id: Option<String>, host: Option<String>, port: Option<u16>) -> Resul
 
 /// Finds a running session serving `project_path`, preferring alive processes.
 pub fn find_for_project(project_path: &Path) -> Result<Option<(String, Session)>> {
-	let sessions = get_sessions()?;
+	let active = purge_dead()?;
 
-	let mut candidates: Vec<(String, Session)> = sessions
-		.active_sessions
-		.into_iter()
-		.filter(|(_, s)| s.serves_project(project_path))
-		.collect();
+	let candidates = active.into_iter().find(|(_, s)| s.serves_project(project_path));
 
-	// Prefer alive processes
-	candidates.sort_by_key(|(_, s)| !util::process_exists(s.pid));
-	Ok(candidates.into_iter().next())
+	Ok(candidates)
 }
 
 pub fn get_multiple(ids: &Vec<String>) -> Result<HashMap<String, Session>> {
@@ -196,8 +191,26 @@ pub fn get_multiple(ids: &Vec<String>) -> Result<HashMap<String, Session>> {
 	Ok(result)
 }
 
+/// Synchronously purges dead/zombie session entries from `sessions.toml` and
+/// returns the cleaned active sessions map.
+pub fn purge_dead() -> Result<HashMap<String, Session>> {
+	let mut sessions = get_sessions()?;
+	let before = sessions.active_sessions.len();
+
+	sessions.active_sessions.retain(|_, s| util::process_exists(s.pid));
+	if !sessions.active_sessions.contains_key(&sessions.last_session) {
+		sessions.last_session = sessions.active_sessions.keys().next().cloned().unwrap_or_default();
+	}
+
+	if sessions.active_sessions.len() != before {
+		set_sessions(&sessions)?;
+	}
+
+	Ok(sessions.active_sessions)
+}
+
 pub fn get_all() -> Result<HashMap<String, Session>> {
-	Ok(get_sessions()?.active_sessions)
+	purge_dead()
 }
 
 pub fn remove(session: &Session) -> Result<()> {

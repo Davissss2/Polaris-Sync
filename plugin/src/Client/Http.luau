@@ -45,26 +45,53 @@ local function getHeaders(): { [string]: string }
 	return headers
 end
 
-local function request(method: string, url: string, body: { [string]: any }?): Promise.TypedPromise<Response>
+local function request(
+	method: string,
+	url: string,
+	body: { [string]: any }?,
+	timeoutSeconds: number?
+): Promise.TypedPromise<Response>
 	return Promise.new(function(resolve, reject)
-		local success, response = pcall(function()
-			return HttpService:RequestAsync({
-				Url = url,
-				Method = method,
-				Headers = getHeaders(),
-				Body = body and MsgPack.encode(body) or nil,
-			})
-		end)
+		local settled = false
+		local timerThread: thread? = nil
 
-		if success then
-			if response.Success then
-				resolve(methodify(response))
-			else
-				reject(Error.fromResponse(response))
-			end
-		else
-			reject(Error.fromMessage(response))
+		if timeoutSeconds and timeoutSeconds > 0 then
+			timerThread = task.delay(timeoutSeconds, function()
+				if not settled then
+					settled = true
+					reject(Error.new(Error.Timedout))
+				end
+			end)
 		end
+
+		task.spawn(function()
+			local success, response = pcall(function()
+				return HttpService:RequestAsync({
+					Url = url,
+					Method = method,
+					Headers = getHeaders(),
+					Body = body and MsgPack.encode(body) or nil,
+				})
+			end)
+
+			if settled then
+				return
+			end
+			settled = true
+			if timerThread then
+				pcall(task.cancel, timerThread)
+			end
+
+			if success then
+				if response.Success then
+					resolve(methodify(response))
+				else
+					reject(Error.fromResponse(response))
+				end
+			else
+				reject(Error.fromMessage(response))
+			end
+		end)
 	end)
 end
 
@@ -96,12 +123,12 @@ end
 
 local Http = {}
 
-function Http.get(url: string)
-	return request("GET", url)
+function Http.get(url: string, timeoutSeconds: number?)
+	return request("GET", url, nil, timeoutSeconds)
 end
 
-function Http.post(url: string, body: { [string]: any }?)
-	return request("POST", url, body)
+function Http.post(url: string, body: { [string]: any }?, timeoutSeconds: number?)
+	return request("POST", url, body, timeoutSeconds)
 end
 
 function Http.postJson(url: string, body: { [string]: any }?)

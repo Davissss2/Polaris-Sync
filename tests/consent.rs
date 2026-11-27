@@ -87,3 +87,12 @@ fn another_client_cannot_clear_it() {
 	assert!(!consent.clear(9));
 	assert!(consent.get().is_some());
 }
+
+#[test]
+fn auto_accept_immediately_approves_announced_prompts() {
+	let consent = Consent::new();
+	consent.set_auto_accept(true);
+	consent.announce(prompt(7));
+
+	assert_eq!(consent.decision_for(7).as_deref(), Some("accept"));
+}

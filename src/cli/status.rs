@@ -218,14 +218,22 @@ pub fn collect_status(
 		&& pending_consent.is_none()
 		&& validation_errors.is_empty();
 
-	let studio_mode = daemon_status
-		.as_ref()
-		.map(|s| s.studio_mode.clone())
-		.unwrap_or_else(|| String::from("unknown"));
-	let mode = match studio_mode.as_str() {
-		"edit" => String::from("Edit"),
-		"play" => String::from("Play"),
-		_ => String::from("Unknown"),
+	let studio_mode = if studio_connected {
+		daemon_status
+			.as_ref()
+			.map(|s| s.studio_mode.clone())
+			.unwrap_or_else(|| String::from("unknown"))
+	} else {
+		String::from("unknown")
+	};
+	let mode = if !studio_connected {
+		String::from("Unknown")
+	} else {
+		match studio_mode.as_str() {
+			"edit" => String::from("Edit"),
+			"play" => String::from("Play"),
+			_ => String::from("Unknown"),
+		}
 	};
 	let unsynced_changes = daemon_status.as_ref().map_or(0, |s| s.unsynced_changes);
 	let place_id_mismatch = place_match == "mismatch";

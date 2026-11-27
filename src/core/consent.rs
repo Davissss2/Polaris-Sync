@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{
+	atomic::{AtomicBool, Ordering},
+	Mutex,
+};
 
 use crate::lock;
 
@@ -21,6 +24,7 @@ pub struct Pending {
 #[derive(Debug, Default)]
 pub struct Consent {
 	inner: Mutex<Option<Pending>>,
+	auto_accept: AtomicBool,
 }
 
 impl Consent {
@@ -28,9 +32,18 @@ impl Consent {
 		Self::default()
 	}
 
+	/// When enabled (e.g. via `polaris serve -y`), any announced consent prompt
+	/// is accepted immediately so unattended sessions never stall waiting on a click.
+	pub fn set_auto_accept(&self, enabled: bool) {
+		self.auto_accept.store(enabled, Ordering::Relaxed);
+	}
+
 	/// Registers a prompt the plugin is waiting on. The interface shows one at
 	/// a time, so a new one replaces whatever was there
-	pub fn announce(&self, pending: Pending) {
+	pub fn announce(&self, mut pending: Pending) {
+		if self.auto_accept.load(Ordering::Relaxed) && pending.decision.is_none() {
+			pending.decision = Some(String::from("accept"));
+		}
 		*lock!(self.inner) = Some(pending);
 	}
 

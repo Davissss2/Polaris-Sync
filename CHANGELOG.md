@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-11-27
+
+### Fixed
+
+- Studio plugin no longer freezes indefinitely on the `...` Connecting screen
+  when `polaris serve` is down: handshake requests (`details`/`subscribe`) now
+  use a short 2.5s-4s timeout, display the target `host:port`, and drop back to
+  passive waiting (`Waiting for polaris serve on <host>:<port>...`) with silent
+  background auto-connect every 3s
+- `polaris serve -A` on Windows now truly survives parent shell / AI agent
+  subshell exit by trying `CREATE_BREAKAWAY_FROM_JOB` and falling back to WMI
+  `Win32_Process.Create` (hidden window, outside the caller's Job Object), and
+  now works with `--multi` too
+- Dead/zombie `stopped` sessions are automatically purged from `sessions.toml`
+  whenever `polaris list`, `status`, or session lookup runs
+- `polaris status --json` and `/status` now report `mode: "Unknown"` whenever
+  `studioConnected: false` instead of stale `"Edit"`
+- `polaris serve -y` now auto-accepts Studio consent prompts on the server so
+  unattended runs never stall waiting on `polaris consent --accept`
+
 ## [0.1.5] - 2026-11-26
 
 ### Added

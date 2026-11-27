@@ -132,6 +132,9 @@ impl Serve {
 		let validate_luau = !self.no_validate && config.validate_luau;
 
 		let core = Core::new_with_options(project, true, scripts_only, validate_luau)?;
+		if util::env_yes() {
+			core.consent().set_auto_accept(true);
+		}
 		let host = self.host.unwrap_or(core.host().unwrap_or(config.host.clone()));
 		let requested_port = self.port.unwrap_or(core.port().unwrap_or(config.port));
 		let port = resolve_port(&host, requested_port, config.scan_ports)?;
@@ -201,8 +204,14 @@ impl Serve {
 
 	fn serve_multi(self) -> Result<()> {
 		let config = Config::new();
+
+		if !self.polaris_spawn && (self.run_async || config.run_async) {
+			return self.spawn();
+		}
+
 		let scripts_only = self.scripts_only || config.scripts_only;
 		let validate_luau = !self.no_validate && config.validate_luau;
+		let auto_accept = util::env_yes();
 
 		let mut paths = Vec::new();
 		if let Some(first) = self.project {
@@ -223,6 +232,9 @@ impl Serve {
 				bail!("Cannot serve non-place project: {}", resolved.to_string().bold());
 			}
 			let core = Core::new_with_options(project, true, scripts_only, validate_luau)?;
+			if auto_accept {
+				core.consent().set_auto_accept(true);
+			}
 			resolved_paths.push(resolved);
 			cores.push(Arc::new(core));
 		}
@@ -283,6 +295,13 @@ impl Serve {
 
 		if let Some(session) = self.session {
 			args.push(session);
+		}
+
+		if !self.multi.is_empty() {
+			args.push("--multi".into());
+			for m in self.multi {
+				args.push(m.to_string());
+			}
 		}
 
 		if let Some(host) = self.host {

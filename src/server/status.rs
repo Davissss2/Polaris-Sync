@@ -65,8 +65,13 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 	let pending = core.consent().get();
 	let place_id = core.place();
 	let game_id = core.game_id();
-	let studio_mode = core.studio_mode();
-	let team_create = core.team_create();
+	// Only report an active Studio mode while at least one Studio editor is attached
+	let studio_mode = if clients.is_empty() {
+		String::from("unknown")
+	} else {
+		core.studio_mode()
+	};
+	let team_create = !clients.is_empty() && core.team_create();
 	let scripts_only = core.scripts_only();
 	let validate_luau = core.validate_luau();
 	let unsynced_changes = queue.unsynced_count();
