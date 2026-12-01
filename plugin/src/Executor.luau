@@ -1,4 +1,6 @@
 --!strict
+local RunService = game:GetService("RunService")
+
 local Polaris = script:FindFirstAncestor("Polaris")
 
 local Log = require(Polaris.Log)
@@ -89,6 +91,26 @@ end
 
 function Executor:execute(code, requestId, mode, client)
 	local execMode = mode or "edit"
+
+	-- Second line of defense inside Studio: block `edit` execution while Playtest runs
+	if execMode == "edit" and RunService:IsRunning() then
+		if requestId and client then
+			client
+				:sendExecResult({
+					requestId = requestId,
+					ok = false,
+					errorCode = "IN_PLAY_MODE",
+					result = nil,
+					logs = {},
+					error = "Cannot execute 'edit' mode code while Studio is in Playtest",
+					traceback = nil,
+					mode = execMode,
+					durationMs = 0,
+				})
+				:catch(function() end)
+		end
+		return
+	end
 
 	self.thread = task.spawn(function()
 		local started = os.clock()

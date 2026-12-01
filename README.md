@@ -171,9 +171,9 @@ polaris workspace expand
 | Command | What it does |
 | --- | --- |
 | `polaris init [path]` | Create a project from a template (`game`, `place`, `model`, `plugin`, `package`, `quick`, `empty`) |
-| `polaris serve [path]` | Start the local server (`--scripts-only`, `--multi <projects...>`, `--port 0`, `--secure`, `--no-validate`) |
-| `polaris status [path]` | Verify real Studio connection, `placeId`/`gameId` binding match, Team Create state, pending prompts and syntax errors |
-| `polaris push [path]` | One-shot push of local disk changes to Studio with Luau pre-validation and Studio ACK (`--studio`, `--scripts-only`, `--dry-run`) |
+| `polaris serve [path]` | Start the local server (`--scripts-only`, `--multi <projects...>`, `--port 0`, `--secure`, `--no-validate`), or stop only `serve` daemons safely with `polaris serve stop [--all\|--port <P>]` |
+| `polaris status [path]` | Verify real Studio connection, `placeId`/`gameId` binding match, Team Create state, queued Playtest writes, pending prompts and syntax errors |
+| `polaris push [path]` | One-shot push to Studio with real Studio `loadstring` compile check (`compileErrors`), live SHA-256 sync verification (`inSync`, `mismatched`), and `IN_PLAY_MODE` guard (`--mode edit\|server\|client`, `--scripts-only`, `--dry-run`) |
 | `polaris pull [path]` | One-shot pull of changes from Roblox Studio back to disk (`--studio`, `--scripts-only`, `--dry-run`) |
 | `polaris pull-instance <path> -o <file>` | Extract a specific Studio subtree (e.g. `game.StarterGui.HUD`) directly to `.rbxmx` or `.rbxm` |
 | `polaris save [--notes "..."]` | Commit Team Create script drafts and trigger native Roblox Studio save |
@@ -182,7 +182,7 @@ polaris workspace expand
 | `polaris check [target]` | Offline Luau syntax pre-validator for a single script or entire project |
 | `polaris audit-assets [path]` | Audit `SoundId`, `MeshId`, `ColorMap`, `TextureId`, `Image` and script asset URIs (add `--studio` to verify permissions live) |
 | `polaris exec <code>` | Execute Luau in Studio (`--mode edit\|server\|client`) returning structured `{ ok, result, logs, error, traceback }` |
-| `polaris mcp` | Built-in Model Context Protocol (MCP) server over stdio JSON-RPC 2.0 for AI agents |
+| `polaris mcp` | Built-in Model Context Protocol (MCP) server over stdio JSON-RPC 2.0 for AI agents (including `polaris_switch_project` to start/switch/multiplex projects without touching MCP) |
 | `polaris build [path]` | Build a `.rbxl` / `.rbxlx` (or `.rbxm` / `.rbxmx`) |
 | `polaris sourcemap` | Emit a JSON sourcemap of the instance tree |
 | `polaris list` | Every session with its project, address, port, PID and status |

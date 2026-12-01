@@ -1,12 +1,17 @@
 use anyhow::{bail, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use colored::Colorize;
 use log::{debug, info};
-use std::{path::PathBuf, process, sync::Arc, thread};
+use std::{
+	path::{Path, PathBuf},
+	process,
+	sync::Arc,
+	thread,
+};
 
 use crate::{
 	argon_error, argon_info, argon_warn,
-	cli::Cli,
+	cli::{stop, Cli},
 	config::Config,
 	core::Core,
 	ext::PathExt,
@@ -17,9 +22,139 @@ use crate::{
 	sessions, util,
 };
 
+#[derive(Subcommand)]
+pub enum ServeSubcommand {
+	/// Stop running `polaris serve` daemon(s) safely without touching `polaris mcp`
+	Stop(ServeStop),
+}
+
+#[derive(Parser)]
+pub struct ServeStop {
+	/// Project path whose serve daemon should be stopped
+	#[arg()]
+	project: Option<PathBuf>,
+
+	/// Session identifier
+	#[arg(short = 's', long)]
+	session: Option<String>,
+
+	/// Server host name
+	#[arg(short = 'H', long)]
+	host: Option<String>,
+
+	/// Server port
+	#[arg(short = 'P', long)]
+	port: Option<u16>,
+
+	/// Stop all running `polaris serve` daemons (never touches `polaris mcp`)
+	#[arg(short, long)]
+	all: bool,
+}
+
+impl ServeStop {
+	pub fn main(self) -> Result<()> {
+		let mut stopped = Vec::new();
+		let all_sessions = sessions::get_all()?;
+
+		let targets: Vec<(String, sessions::Session)> = if self.all {
+			all_sessions.into_iter().collect()
+		} else if let Some(ref sid) = self.session {
+			all_sessions
+				.into_iter()
+				.filter(|(id, _)| id == sid)
+				.collect()
+		} else if self.host.is_some() || self.port.is_some() {
+			all_sessions
+				.into_iter()
+				.filter(|(_, s)| {
+					let host_ok = self.host.is_none() || s.host == self.host;
+					let port_ok = self.port.is_none() || s.port == self.port;
+					host_ok && port_ok
+				})
+				.collect()
+		} else if let Some(ref proj) = self.project {
+			let resolved = project::resolve(proj.clone())?;
+			all_sessions
+				.into_iter()
+				.filter(|(_, s)| s.serves_project(&resolved))
+				.collect()
+		} else if let Some(session) = sessions::get(None, None, None)? {
+			all_sessions
+				.into_iter()
+				.filter(|(_, s)| s == &session)
+				.collect()
+		} else {
+			Vec::new()
+		};
+
+		let mut stopped_pids = Vec::new();
+
+		for (id, session) in targets {
+			if stop::stop_session_safe(&session) {
+				stopped_pids.push(session.pid);
+				let _ = sessions::remove(&session);
+				stopped.push(serde_json::json!({
+					"id": id,
+					"pid": session.pid,
+					"address": session.get_address(),
+					"project": session.project,
+				}));
+			}
+		}
+
+		// Sweep any orphaned serve PIDs recorded in polaris-serve.pid when stopping all
+		// or when no sessions.toml entry matched. Never touches `polaris mcp`.
+		if self.all || (stopped.is_empty() && self.session.is_none() && self.port.is_none() && self.project.is_none()) {
+			for pid in sessions::read_serve_pids()? {
+				if !stopped_pids.contains(&pid) && util::kill_serve_process(pid) {
+					stopped_pids.push(pid);
+					stopped.push(serde_json::json!({
+						"id": serde_json::Value::Null,
+						"pid": pid,
+						"address": serde_json::Value::Null,
+						"project": serde_json::Value::Null,
+					}));
+				}
+			}
+			if self.all {
+				let _ = sessions::remove_all();
+			}
+		}
+
+		let pid_file = sessions::serve_pid_file().ok().map(|p| p.to_string_lossy().to_string());
+
+		if Cli::json() {
+			println!(
+				"{}",
+				serde_json::to_string_pretty(&serde_json::json!({
+					"ok": true,
+					"stoppedCount": stopped.len(),
+					"stopped": stopped,
+					"pidFile": pid_file,
+				}))?
+			);
+			return Ok(());
+		}
+
+		if stopped.is_empty() {
+			argon_warn!("No matching `polaris serve` daemon found (MCP processes untouched)");
+		} else {
+			argon_info!(
+				"Stopped {} `polaris serve` daemon(s) without touching `polaris mcp`",
+				stopped.len().to_string().bold()
+			);
+		}
+
+		Ok(())
+	}
+}
+
 /// Start local server and listen for file changes
 #[derive(Parser)]
 pub struct Serve {
+	#[command(subcommand)]
+	command: Option<ServeSubcommand>,
+
 	/// Project path
 	#[arg()]
 	project: Option<PathBuf>,
@@ -71,6 +206,12 @@ pub struct Serve {
 
 impl Serve {
 	pub fn main(self) -> Result<()> {
+		if let Some(sub) = self.command {
+			return match sub {
+				ServeSubcommand::Stop(cmd) => cmd.main(),
+			};
+		}
+
 		if !self.multi.is_empty() {
 			return self.serve_multi();
 		}
@@ -387,4 +528,39 @@ fn resolve_token(secure: bool) -> Result<Option<String>> {
 
 		Ok(None)
 	}
+}
+
+/// Spawns a detached `polaris serve` daemon for `project` (used by MCP `polaris_switch_project`).
+pub fn spawn_detached_serve(
+	project_path: &Path,
+	host: Option<&str>,
+	port: Option<u16>,
+	scripts_only: bool,
+	no_validate: bool,
+) -> Result<()> {
+	let mut args = vec![String::from("serve"), project_path.to_string_lossy().to_string()];
+
+	if let Some(host) = host {
+		args.push("--host".into());
+		args.push(host.to_owned());
+	}
+
+	if let Some(port) = port {
+		args.push("--port".into());
+		args.push(port.to_string());
+	}
+
+	if scripts_only {
+		args.push("--scripts-only".into());
+	}
+
+	if no_validate {
+		args.push("--no-validate".into());
+	}
+
+	args.push("-y".into());
+
+	let mut prog = Program::new(ProgramName::Polaris);
+	prog.current_dir(project_path.get_parent()).args(args).spawn()?;
+	Ok(())
 }

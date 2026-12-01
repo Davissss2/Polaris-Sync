@@ -14,6 +14,7 @@ local Executor = require(Polaris.Executor)
 local SemVer = require(Polaris.SemVer)
 local manifest = require(Polaris.manifest)
 local equals = require(Polaris.Helpers.equals)
+local Sha256 = require(Polaris.Lib.Sha256)
 
 local Processor = require(script.Processor)
 local Changes = require(script.Changes)
@@ -22,6 +23,18 @@ local Error = require(script.Error)
 
 local SYNCBACK_RATE = 0.5
 local SYNCBACK_DEBOUNCE = 0.1
+
+local function parseCompileError(file: string, rawErr: any): { file: string, line: number, msg: string }
+	local errStr = tostring(rawErr or "Luau compile error")
+	local lineStr, cleanMsg = string.match(errStr, ":(%d+):%s*(.+)$")
+	local lineNum = tonumber(lineStr) or 0
+	local msg = cleanMsg or errStr
+	return {
+		file = file,
+		line = lineNum,
+		msg = msg,
+	}
+end
 
 local Core = {
 	Status = {
@@ -61,6 +74,7 @@ function Core.new(host: string?, port: string?)
 	end
 	self.__ready = function(_project: Types.Project) end
 	self.__sync = function(_kind: Types.MessageKind, _data: any) end
+	self.__syncLog = function(_dir: string, _items: { string }) end
 	self.__progress = function(_state: "Synced" | "Syncing" | "Error", _detail: any) end
 
 	self:__handleOpenInEditor(Config:get("OpenInEditor"))
@@ -144,9 +158,10 @@ function Core:run(): Promise.Promise
 		Log.trace("Starting sync loops..")
 
 		-- Periodic heartbeat keeps Playtest / Team Create state fresh on the daemon
+		-- and triggers flushing of Playtest-queued disk edits when returning to Edit.
 		task.spawn(function()
 			while self.status == Core.Status.Connected do
-				task.wait(10)
+				task.wait(5)
 				if self.status ~= Core.Status.Connected then
 					break
 				end
@@ -211,6 +226,16 @@ function Core:onSync(callback: (kind: Types.MessageKind, data: any) -> ())
 		end
 
 		return callback(kind, data)
+	end
+end
+
+function Core:onSyncLog(callback: (dir: string, items: { string }) -> ())
+	self.__syncLog = function(dir, items)
+		if self.status == Core.Status.Disconnecting then
+			return
+		end
+
+		return callback(dir, items)
 	end
 end
 
@@ -332,10 +357,54 @@ function Core:__verifyChanges(changes: Types.Changes, initial: boolean?): Promis
 	return Promise.resolve()
 end
 
+function Core:__extractChangeNames(changes: Types.Changes): { string }
+	local names = {}
+	local seen = {}
+
+	local function pushName(label: string?)
+		if label and label ~= "" and not seen[label] and #names < 6 then
+			seen[label] = true
+			table.insert(names, label)
+		end
+	end
+
+	if changes.additions then
+		for _, snap in changes.additions do
+			pushName(`+{snap.name}`)
+		end
+	end
+	if changes.updates then
+		for _, snap in changes.updates do
+			local inst = self.tree:getInstance(snap.id)
+			pushName(snap.name or (inst and inst.Name))
+		end
+	end
+	if changes.removals then
+		for _, obj in changes.removals do
+			local inst = if typeof(obj) == "Instance" then obj else self.tree:getInstance(obj)
+			if inst then
+				pushName(`-{inst.Name}`)
+			end
+		end
+	end
+
+	return names
+end
+
 function Core:__startSyncLoop()
 	return Promise.new(function(resolve, reject)
+		local lastTick = os.clock()
+
 		while self.status == Core.Status.Connected do
 			local message = self.client:read():expect() :: Types.Message?
+			local now = os.clock()
+
+			-- Detect wake-up after Playtest pause and notify daemon immediately so
+			-- queued Playtest disk writes flush cleanly on return to Edit.
+			if now - lastTick > 4 then
+				self.client:sendHeartbeat("edit", false, self.teamCreate):catch(function() end)
+			end
+			lastTick = now
 
 			if not message then
 				continue
@@ -360,6 +429,11 @@ function Core:__startSyncLoop()
 				end
 
 				self.lastSync = os.clock()
+
+				local names = self:__extractChangeNames(data)
+				if #names > 0 then
+					self.__syncLog("↓", names)
+				end
 
 				self.__progress("Synced", data)
 				self.__sync(kind, data)
@@ -392,6 +466,10 @@ function Core:__startSyncLoop()
 				self:__handleSavePlaceRequest(data)
 			elseif kind == "InspectFileRequest" then
 				self:__handleInspectFileRequest(data)
+			elseif kind == "CompileCheckRequest" then
+				self:__handleCompileCheckRequest(data)
+			elseif kind == "VerifySyncRequest" then
+				self:__handleVerifySyncRequest(data)
 			elseif kind == "SyncAckRequest" then
 				if data.requestId then
 					self.client:sendRpcResult(data.requestId, {
@@ -650,6 +728,102 @@ function Core:__handleSavePlaceRequest(data: Types.SavePlaceRequest)
 	end)
 end
 
+-- Compiles candidate Luau scripts using Roblox Studio's real VM compiler (`loadstring`)
+-- before pushing changes so limits like >200 local registers are caught immediately.
+function Core:__handleCompileCheckRequest(data: Types.CompileCheckRequest)
+	task.spawn(function()
+		local compileErrors = {}
+		local scripts = data.scripts or {}
+
+		for _, item in scripts do
+			local file = item.file or "<script>"
+			local source = item.source or ""
+			local fn, compileErr = loadstring(source, "@" .. file)
+			if not fn then
+				table.insert(compileErrors, parseCompileError(file, compileErr))
+			end
+		end
+
+		self.client
+			:sendRpcResult(data.requestId, {
+				ok = #compileErrors == 0,
+				compileErrors = compileErrors,
+			})
+			:catch(function() end)
+	end)
+end
+
+-- Verifies live SHA-256 of every synced script in Studio against disk hashes and
+-- optionally compiles each script with Studio's real `loadstring`.
+function Core:__handleVerifySyncRequest(data: Types.VerifySyncRequest)
+	task.spawn(function()
+		local Dom = require(Polaris.Lib.Dom)
+		local mismatched = {}
+		local compileErrors = {}
+		local checked = 0
+		local scripts = data.scripts or {}
+		local shouldValidate = data.validate == true
+
+		for _, entry in scripts do
+			checked += 1
+			local inst = self.tree:getInstance(entry.id)
+			if not inst and entry.path and entry.path ~= "" then
+				inst = resolveInstancePath(entry.path)
+			end
+
+			if not inst or not inst:IsA("LuaSourceContainer") then
+				table.insert(mismatched, {
+					file = entry.file,
+					path = entry.path,
+					reason = "missing_in_studio",
+					diskHash = entry.diskHash,
+				})
+				continue
+			end
+
+			local readOk, sourceVal = Dom.readProperty(inst, "Source")
+			if not readOk or type(sourceVal) ~= "string" then
+				table.insert(mismatched, {
+					file = entry.file,
+					path = entry.path,
+					reason = "unreadable_source",
+					diskHash = entry.diskHash,
+				})
+				continue
+			end
+
+			local studioHash = Sha256.source(sourceVal)
+			if studioHash ~= entry.diskHash then
+				table.insert(mismatched, {
+					file = entry.file,
+					path = entry.path,
+					reason = "hash_mismatch",
+					diskHash = entry.diskHash,
+					studioHash = studioHash,
+				})
+			end
+
+			if shouldValidate then
+				local fn, compileErr = loadstring(sourceVal, "@" .. entry.file)
+				if not fn then
+					table.insert(compileErrors, parseCompileError(entry.file, compileErr))
+				end
+			end
+		end
+
+		self.client
+			:sendRpcResult(data.requestId, {
+				ok = #compileErrors == 0,
+				acknowledged = true,
+				inSync = #mismatched == 0,
+				checkedScripts = checked,
+				mismatched = mismatched,
+				compileErrors = compileErrors,
+			})
+			:catch(function() end)
+	end)
+end
+
 function Core:__startSyncbackLoop()
 	local aggregateChanges = Changes.new()
 
@@ -690,6 +864,11 @@ function Core:__startSyncbackLoop()
 
 						Log.warn("Failed to write changes to the server:", err)
 					end)
+
+				local names = self:__extractChangeNames(changes)
+				if #names > 0 then
+					self.__syncLog("↑", names)
+				end
 
 				self.__sync("SyncbackChanges", changes)
 			end

@@ -29,6 +29,7 @@ local Theme = require(script.Theme)
 local Toolbar = require(Components.Plugin.Toolbar)
 local ToolbarButton = require(Components.Plugin.ToolbarButton)
 local Widget = require(Components.Plugin.Widget)
+local ScrollingContainer = require(Components.ScrollingContainer)
 local Container = require(Components.Container)
 local Padding = require(Components.Padding)
 local Image = require(Components.Image)
@@ -59,7 +60,10 @@ local peek = Fusion.peek
 
 local RECONNECT_INITIAL = 1
 local RECONNECT_MAX = 5
-local BOUND_PROBE_INTERVAL = 3
+local AUTO_CONNECT_INTERVAL = 2
+local PORT_SCAN_START = 8000
+local PORT_SCAN_END = 8010
+local MAX_SYNC_LOG = 8
 
 local ClientError = require(Polaris.Client.Error)
 
@@ -85,6 +89,7 @@ function App.new()
 	self.lastUpdate = os.clock()
 	self.reconnectDelay = RECONNECT_INITIAL
 	self.onCanceled = Signal.new()
+	self.userDisconnected = false
 
 	self.host = Config:get("Host")
 	self.port = Config:get("Port")
@@ -96,8 +101,20 @@ function App.new()
 	self.syncState = Value("Synced")
 	self.syncError = Value("")
 	self.statusMessage = Value(`Waiting for polaris serve on {self.host}:{self.port}...`)
+	self.discoveredServers = Value({})
+	self.selectedPort = Value(self.port)
+	self.isScanning = Value(false)
+	self.syncLog = Value({})
+	self.autoConnect = Value(Config:get("AutoConnect"))
 
-	self.rootSize = Value(Vector2.new(300, 200))
+	Config:onChanged("AutoConnect", function(val)
+		self.autoConnect:set(val == true)
+		if val == true then
+			self.userDisconnected = false
+		end
+	end)
+
+	self.rootSize = Value(Vector2.new(280, 340))
 	self.icon = Value(Assets.Polaris.Logo)
 	self.pages = Value({})
 
@@ -112,7 +129,7 @@ function App.new()
 			Name = "Dervex Tools",
 		},
 		Name = "Polaris",
-		ToolTip = "Open Polaris UI",
+		ToolTip = "Open Polaris Dock Panel",
 		Image = self.icon,
 		[OnEvent "Click"] = function()
 			isOpen:set(not peek(isOpen))
@@ -121,7 +138,9 @@ function App.new()
 
 	Widget {
 		Name = "Polaris",
-		MinimumSize = peek(self.rootSize),
+		InitialDockTo = Enum.InitialDockState.Right,
+		FloatingSize = Vector2.new(300, 380),
+		MinimumSize = Vector2.new(250, 220),
 		Enabled = isOpen,
 		[OnChange "Enabled"] = function(isEnabled)
 			isOpen:set(isEnabled)
@@ -141,10 +160,6 @@ function App.new()
 	if RunService:IsEdit() then
 		self:home()
 		self:startBoundProbe()
-
-		if Config:get("AutoConnect") then
-			self:connect(true)
-		end
 	else
 		self:setPage(Unavailable())
 	end
@@ -152,49 +167,252 @@ function App.new()
 	return self
 end
 
--- Silently polls /details when disconnected (with a short 2s timeout) and
--- auto-connects without freezing the window when:
--- 1. AutoConnect is enabled, OR
--- 2. The served project explicitly binds this PlaceId or GameId, OR
--- 3. The server runs in safe `--scripts-only` mode with an unbound project.
-function App:startBoundProbe()
-	local Client = require(Polaris.Client)
+function App:appendSyncLog(dir: string, items: { string })
+	local current = peek(self.syncLog)
+	local nextList = {}
+	local stamp = os.date("%H:%M:%S")
 
+	for i = #items, 1, -1 do
+		table.insert(nextList, {
+			time = stamp,
+			dir = dir,
+			text = items[i],
+		})
+	end
+
+	for _, existing in current do
+		if #nextList >= MAX_SYNC_LOG then
+			break
+		end
+		table.insert(nextList, existing)
+	end
+
+	self.syncLog:set(nextList)
+end
+
+function App:setAutoConnect(enabled: boolean)
+	Config:set("AutoConnect", enabled, "Global")
+	self.autoConnect:set(enabled)
+	if enabled then
+		self.userDisconnected = false
+	end
+end
+
+-- Scans ports 8000..8010 (plus configured port if outside that range) in parallel
+-- so the user sees all active Polaris projects (e.g. SharkMarket :8003, Overgrown :8002)
+-- instead of hanging blindly on localhost:8000.
+function App:scanPorts(manual: boolean?): { Types.DiscoveredServer }
+	if peek(self.isScanning) and not manual then
+		return peek(self.discoveredServers)
+	end
+
+	self.isScanning:set(true)
+
+	local Client = require(Polaris.Client)
+	local https = Config:get("Https")
+	local host = self.host
+	local ports = {}
+	local seenPort = {}
+
+	for p = PORT_SCAN_START, PORT_SCAN_END do
+		table.insert(ports, p)
+		seenPort[p] = true
+	end
+	if type(self.port) == "number" and not seenPort[self.port] then
+		table.insert(ports, self.port)
+	end
+
+	local results: { Types.DiscoveredServer } = {}
+	local remaining = #ports
+	local doneSignal = Signal.new()
+
+	for _, port in ports do
+		task.spawn(function()
+			local probe = Client.new(host, port, https)
+			local ok, details = pcall(function()
+				return probe:fetchDetails(1.0):expect()
+			end)
+
+			if ok and details and type(details.name) == "string" then
+				local placeMatch = details.placeIds ~= nil
+					and game.PlaceId ~= 0
+					and table.find(details.placeIds, game.PlaceId) ~= nil
+				local gameMatch = details.gameId ~= nil
+					and game.GameId ~= 0
+					and details.gameId == game.GameId
+
+				table.insert(results, {
+					port = port,
+					name = details.name,
+					placeIds = details.placeIds or {},
+					gameId = details.gameId,
+					scriptsOnly = details.scriptsOnly == true,
+					isBoundMatch = placeMatch or gameMatch,
+					label = `{details.name} :{port}`,
+				})
+			end
+
+			remaining -= 1
+			if remaining <= 0 then
+				doneSignal:Fire()
+			end
+		end)
+	end
+
+	if remaining > 0 then
+		doneSignal:Wait()
+	end
+
+	table.sort(results, function(a, b)
+		if a.isBoundMatch ~= b.isBoundMatch then
+			return a.isBoundMatch
+		end
+		return a.port < b.port
+	end)
+
+	self.discoveredServers:set(results)
+
+	-- Keep selectedPort pointing to a valid discovered server when available
+	local currentSel = peek(self.selectedPort)
+	local selFound = false
+	for _, srv in results do
+		if srv.port == currentSel then
+			selFound = true
+			break
+		end
+	end
+	if not selFound and #results > 0 then
+		self.selectedPort:set(results[1].port)
+	end
+
+	self.isScanning:set(false)
+	return results
+end
+
+function App:switchServer(port: number)
+	self.userDisconnected = false
+	self:disconnect(true)
+	self.port = port
+	self.selectedPort:set(port)
+	Config:set("Port", port, "Place")
+	self:appendSyncLog("->", { `Switch to :{port}` })
+	self:connect(false)
+end
+
+function App:forcePush()
+	if not self.core or self.core.status ~= Core.Status.Connected then
+		return
+	end
+
+	self.syncState:set("Syncing")
+	self.syncError:set("")
+
+	self.core.client
+		:forcePush(true)
+		:andThen(function(res)
+			if type(res) == "table" and res.ok then
+				self.syncState:set("Synced")
+				self.syncError:set("")
+				self.lastSync:set(os.time())
+				self.lastSyncKind:set("Server")
+				local checked = res.checkedScripts or 0
+				local updates = res.updates or 0
+				local label = if res.inSync
+					then `Force Push OK ({checked} scripts in sync)`
+					else `Force Push ({updates} updated, mismatch)`
+				self:appendSyncLog("✓", { label })
+			else
+				local errMsg = (type(res) == "table" and res.error) or "Force Push failed"
+				if type(res) == "table" and type(res.compileErrors) == "table" and #res.compileErrors > 0 then
+					local first = res.compileErrors[1]
+					errMsg = `{first.file}:{first.line}: {first.msg}`
+				end
+				self.syncState:set("Error")
+				self.syncError:set(tostring(errMsg))
+				self:appendSyncLog("!", { tostring(errMsg) })
+			end
+		end)
+		:catch(function(err)
+			local msg = if type(err) == "table" and err.message then err.message else tostring(err)
+			self.syncState:set("Error")
+			self.syncError:set(msg)
+			self:appendSyncLog("!", { `Force Push: {msg}` })
+		end)
+end
+
+-- Silently polls/scans ports 8000..8010 every 2s when disconnected and
+-- auto-connects without freezing or popping up modals when:
+-- 1. A discovered server matches this PlaceId/GameId (auto-switches port!), OR
+-- 2. AutoConnect is enabled and configured port or single active server is up.
+function App:startBoundProbe()
 	task.spawn(function()
+		local connectedTicks = 0
+
 		while true do
 			if not self.core then
+				connectedTicks = 0
+				local servers = self:scanPorts(false)
 				local target = `{self.host}:{self.port}`
-				local probe = Client.new(self.host, self.port, Config:get("Https"))
-				local ok, details = pcall(function()
-					return probe:fetchDetails(2):expect()
-				end)
 
-				if ok and details and not self.core then
-					local hasBinding = (details.gameId ~= nil)
-						or (details.placeIds ~= nil and #details.placeIds > 0)
-					local placeMatch = details.placeIds ~= nil
-						and game.PlaceId ~= 0
-						and table.find(details.placeIds, game.PlaceId) ~= nil
-					local gameMatch = details.gameId ~= nil
-						and game.GameId ~= 0
-						and details.gameId == game.GameId
-					local safeScriptsOnly = details.scriptsOnly == true and not hasBinding
-					local shouldAuto = Config:get("AutoConnect")
-						or (Config:get("AutoConnectBound") and (placeMatch or gameMatch or safeScriptsOnly))
+				if #servers == 0 then
+					self.statusMessage:set(`Waiting for polaris serve on {target}...`)
+				elseif not self.core then
+					-- Prefer a server explicitly bound to this PlaceId/GameId
+					local boundMatch: Types.DiscoveredServer? = nil
+					local portMatch: Types.DiscoveredServer? = nil
+					for _, srv in servers do
+						if srv.isBoundMatch and not boundMatch then
+							boundMatch = srv
+						end
+						if srv.port == self.port then
+							portMatch = srv
+						end
+					end
 
-					if shouldAuto then
-						Log.info("Auto-connecting to Polaris project:", details.name)
-						self.statusMessage:set(`Connecting to '{details.name}' on {target}...`)
+					local autoEnabled = Config:get("AutoConnect") and not self.userDisconnected
+					local boundAutoEnabled = Config:get("AutoConnectBound") and not self.userDisconnected
+					local chosen: Types.DiscoveredServer? = nil
+
+					if boundMatch and (boundAutoEnabled or autoEnabled) then
+						chosen = boundMatch
+					elseif portMatch and autoEnabled then
+						chosen = portMatch
+					elseif #servers == 1 and autoEnabled then
+						chosen = servers[1]
+					end
+
+					if chosen then
+						if chosen.port ~= self.port then
+							self.port = chosen.port
+							self.selectedPort:set(chosen.port)
+							Config:set("Port", chosen.port, "Place")
+						end
+						Log.info("Auto-connecting to Polaris project:", chosen.label)
+						self.statusMessage:set(`Connecting to {chosen.label}...`)
 						self:connect(true)
 					else
-						self.statusMessage:set(`Server found on {target} ({details.name}) — click Connect`)
+						local labels = {}
+						for _, srv in servers do
+							table.insert(labels, srv.label)
+						end
+						if portMatch then
+							self.statusMessage:set(`Server ready: {portMatch.label} — click Connect`)
+						else
+							self.statusMessage:set(
+								`No server on :{self.port}. Active: {table.concat(labels, ", ")}`
+							)
+						end
 					end
-				elseif not self.core then
-					self.statusMessage:set(`Waiting for polaris serve on {target}...`)
+				end
+			else
+				connectedTicks += 1
+				if connectedTicks >= 4 then
+					connectedTicks = 0
+					self:scanPorts(false)
 				end
 			end
 
-			task.wait(BOUND_PROBE_INTERVAL)
+			task.wait(AUTO_CONNECT_INTERVAL)
 		end
 	end)
 end
@@ -251,33 +469,40 @@ function App:setPage(page)
 						return ColorSequence.new(Color3.fromRGB(246, 249, 255))
 					end),
 				},
-				List {
-					VerticalAlignment = Enum.VerticalAlignment.Center,
-					HorizontalAlignment = Enum.HorizontalAlignment.Center,
-					Spacing = 8,
-				},
-				Padding {
-					Padding = Theme.WidgetPadding,
-				},
-				Container {
-					Size = UDim2.fromScale(1, 0),
+				ScrollingContainer {
+					Size = UDim2.fromScale(1, 1),
+					ScrollBar = true,
 					[Children] = {
-						Image {
-							Size = UDim2.fromOffset(155, 35),
-							Image = Assets.Polaris.Banner,
+						List {
+							VerticalAlignment = Enum.VerticalAlignment.Top,
+							HorizontalAlignment = Enum.HorizontalAlignment.Center,
+							Spacing = 8,
 						},
-						Text {
-							AnchorPoint = Vector2.new(1, 1),
-							Position = UDim2.new(1, -3, 1, 0),
-							Text = `v{manifest.package.version}`,
-							Color = Theme.Colors.TextDimmed,
-							TextSize = Theme.TextSize.Small,
+						Padding {
+							Padding = 10,
+						},
+						Container {
+							Size = UDim2.new(1, 0, 0, 24),
+							AutomaticSize = Enum.AutomaticSize.None,
+							[Children] = {
+								Image {
+									Size = UDim2.fromOffset(105, 24),
+									Image = Assets.Polaris.Banner,
+								},
+								Text {
+									AnchorPoint = Vector2.new(1, 0.5),
+									Position = UDim2.new(1, -2, 0.5, 0),
+									Text = `v{manifest.package.version}`,
+									Color = Theme.Colors.TextDimmed,
+									TextSize = Theme.TextSize.Small,
+								},
+							},
+						},
+						Container {
+							Size = UDim2.fromScale(1, 0),
+							[Children] = page,
 						},
 					},
-				},
-				Container {
-					Size = UDim2.fromScale(1, 0),
-					[Children] = page,
 				},
 			},
 		}
@@ -433,6 +658,7 @@ function App:awaitConsent(kind: string, message: string, signal: any, acceptValu
 end
 
 function App:connect(silent: boolean?)
+	self.userDisconnected = false
 	local project = Value({})
 	local canceled = false
 	local loading = true
@@ -531,7 +757,12 @@ function App:connect(silent: boolean?)
 			Project = project,
 		})
 
+		self:appendSyncLog("✓", { `Connected: {projectDetails.name} :{self.port}` })
 		self:setIcon("Ok")
+	end)
+
+	self.core:onSyncLog(function(dir, items)
+		self:appendSyncLog(dir, items)
 	end)
 
 	self.core:onSync(function(kind, data)
@@ -579,13 +810,15 @@ function App:connect(silent: boolean?)
 
 		local target = `{self.host}:{self.port}`
 
-		-- When the local daemon is down or timed out, never freeze the window on
-		-- a blocking Error/Connecting screen: return to passive wait mode while
-		-- startBoundProbe() silently auto-connects the moment polaris serve starts.
-		if isTransientConnectionError(err) then
+		-- Never block the Studio viewport with a full-screen Error popup when a server
+		-- disconnects or restarts: stay inside the compact dock widget while the 2s
+		-- auto-connect loop silently reconnects or lists other active ports.
+		if isTransientConnectionError(err) or Config:get("AutoReconnect") then
+			local errText = if type(err) == "table" and err.message then err.message else tostring(err)
 			self.syncState:set("Error")
-			self.syncError:set(`Server not detected on {target}`)
-			self.statusMessage:set(`Server not detected on {target}. Waiting for polaris serve...`)
+			self.syncError:set(`Disconnected from {target}: {errText}`)
+			self.statusMessage:set(`Reconnecting to {target}...`)
+			self:appendSyncLog("!", { `Disconnected :{self.port}` })
 			self:disconnect()
 			self:home()
 			self:setIcon("Warn")
@@ -603,25 +836,14 @@ function App:connect(silent: boolean?)
 		self:setIcon("Error")
 
 		self:disconnect()
-
-		if Config:get("AutoReconnect") then
-			local delaySeconds = self.reconnectDelay or RECONNECT_INITIAL
-			self.reconnectDelay = math.min(delaySeconds * 2, RECONNECT_MAX)
-			task.wait(delaySeconds)
-
-			-- The user may have reconnected or canceled while this thread waited,
-			-- and the old timestamp check made the retry easy to skip for good
-			if self.core == nil and not canceled then
-				Log.info("Reconnecting to the Polaris server..")
-
-				self:connect(true)
-			end
-		end
 	end)
 end
 
-function App:disconnect(cancel: boolean?)
+function App:disconnect(cancel: boolean?, manual: boolean?)
 	self.lastUpdate = os.clock()
+	if manual then
+		self.userDisconnected = true
+	end
 
 	if self.core then
 		if cancel then

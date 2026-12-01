@@ -128,7 +128,35 @@ impl Stop {
 	}
 
 	fn kill_process(pid: u32) {
-		util::kill_process(pid);
-		argon_info!("Stopped Polaris process with PID: {}", pid.to_string().bold())
+		if util::kill_serve_process(pid) {
+			argon_info!("Stopped Polaris serve process with PID: {}", pid.to_string().bold())
+		} else {
+			argon_warn!(
+				"Skipped PID {} because it is a protected or `polaris mcp` process",
+				pid.to_string().bold()
+			)
+		}
 	}
+}
+
+/// Gracefully stops a single `polaris serve` session via HTTP `/stop` with safe
+/// fallback to `kill_serve_process` (never touches `polaris mcp`).
+pub fn stop_session_safe(session: &sessions::Session) -> bool {
+	if let Some(address) = session.get_address() {
+		let url = format!("{address}/stop");
+		let client = reqwest::blocking::Client::builder()
+			.timeout(std::time::Duration::from_secs(2))
+			.build();
+		if let Ok(client) = client {
+			let req = match util::read_token() {
+				Some(token) => client.post(&url).header(AUTHORIZATION, format!("Bearer {token}")),
+				None => client.post(&url),
+			};
+			if req.send().is_ok() {
+				return true;
+			}
+		}
+	}
+
+	util::kill_serve_process(session.pid)
 }

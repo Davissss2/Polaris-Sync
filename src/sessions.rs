@@ -74,10 +74,60 @@ fn get_sessions() -> Result<Sessions> {
 	Ok(sessions)
 }
 
+/// Path to the dedicated `polaris serve` PID file (`~/.polaris/polaris-serve.pid`).
+/// Only `polaris serve` daemons are tracked here; `polaris mcp` is never listed.
+pub fn serve_pid_file() -> Result<PathBuf> {
+	Ok(util::get_data_dir()?.join("polaris-serve.pid"))
+}
+
+/// Reads live `polaris serve` PIDs from `polaris-serve.pid`.
+pub fn read_serve_pids() -> Result<Vec<u32>> {
+	let path = serve_pid_file()?;
+	if !path.exists() {
+		return Ok(Vec::new());
+	}
+	let raw = fs::read_to_string(&path)?;
+	let mut pids = Vec::new();
+	for line in raw.lines() {
+		if let Ok(pid) = line.trim().parse::<u32>() {
+			if util::process_exists(pid) && !util::is_mcp_process(pid) && !pids.contains(&pid) {
+				pids.push(pid);
+			}
+		}
+	}
+	Ok(pids)
+}
+
+fn sync_serve_pid_file(sessions: &Sessions) {
+	let Ok(path) = serve_pid_file() else {
+		return;
+	};
+	let mut pids: Vec<u32> = sessions
+		.active_sessions
+		.values()
+		.map(|s| s.pid)
+		.filter(|&pid| util::process_exists(pid))
+		.collect();
+	pids.sort_unstable();
+	pids.dedup();
+
+	if pids.is_empty() {
+		let _ = fs::remove_file(path);
+	} else {
+		let content = pids
+			.iter()
+			.map(|p| p.to_string())
+			.collect::<Vec<_>>()
+			.join("\n");
+		let _ = fs::write(path, format!("{content}\n"));
+	}
+}
+
 fn set_sessions(sessions: &Sessions) -> Result<()> {
 	let path = util::get_data_dir()?.join("sessions.toml");
 
 	fs::write(path, toml::to_string(sessions)?)?;
+	sync_serve_pid_file(sessions);
 
 	Ok(())
 }
@@ -175,6 +225,26 @@ pub fn find_for_project(project_path: &Path) -> Result<Option<(String, Session)>
 	let candidates = active.into_iter().find(|(_, s)| s.serves_project(project_path));
 
 	Ok(candidates)
+}
+
+/// Finds a running serve session bound to `port`.
+pub fn find_by_port(port: u16) -> Result<Option<(String, Session)>> {
+	let active = purge_dead()?;
+	Ok(active.into_iter().find(|(_, s)| s.port == Some(port)))
+}
+
+/// Removes any session entries belonging to `pid` (called on clean `/stop` shutdown).
+pub fn remove_by_pid(pid: u32) -> Result<()> {
+	let mut sessions = get_sessions()?;
+	let before = sessions.active_sessions.len();
+	sessions.active_sessions.retain(|_, s| s.pid != pid);
+	if !sessions.active_sessions.contains_key(&sessions.last_session) {
+		sessions.last_session = sessions.active_sessions.keys().next().cloned().unwrap_or_default();
+	}
+	if sessions.active_sessions.len() != before {
+		set_sessions(&sessions)?;
+	}
+	Ok(())
 }
 
 pub fn get_multiple(ids: &Vec<String>) -> Result<HashMap<String, Session>> {

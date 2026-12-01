@@ -12,8 +12,12 @@ local filterPort = require(Util.filterPort)
 
 local TextButton = require(Components.TextButton)
 local IconButton = require(Components.IconButton)
+local Checkbox = require(Components.Checkbox)
+local ServerSelector = require(Components.ServerSelector)
+local SyncLogPanel = require(Components.SyncLogPanel)
 local Container = require(Components.Container)
 local Padding = require(Components.Padding)
+local Corner = require(Components.Corner)
 local Input = require(Components.Input)
 local List = require(Components.List)
 local Text = require(Components.Text)
@@ -59,7 +63,58 @@ return function(props: Props): { Instance }
 	}
 
 	return {
-		List {},
+		List { Spacing = 8 },
+		-- Compact Waiting status card
+		Box {
+			Size = UDim2.fromScale(1, 0),
+			BackgroundColor = Theme.Colors.Surface,
+			[Children] = {
+				Padding { Padding = 8 },
+				List { Spacing = 6 },
+				Container {
+					Size = UDim2.new(1, 0, 0, 22),
+					AutomaticSize = Enum.AutomaticSize.None,
+					[Children] = {
+						New "Frame" {
+							AnchorPoint = Vector2.new(0, 0.5),
+							Position = UDim2.new(0, 0, 0.5, 0),
+							Size = UDim2.fromOffset(8, 8),
+							BackgroundColor3 = Theme.Colors.Warning,
+							BorderSizePixel = 0,
+							[Children] = { Corner { Radius = 4 } },
+						},
+						Text {
+							AnchorPoint = Vector2.new(0, 0.5),
+							Position = UDim2.new(0, 14, 0.5, 0),
+							Text = "Waiting",
+							Font = Theme.Fonts.Bold,
+							TextSize = Theme.TextSize.Small,
+							Color = Theme.Colors.Warning,
+						},
+					},
+				},
+				Text {
+					AutomaticSize = Enum.AutomaticSize.XY,
+					Size = UDim2.fromScale(1, 0),
+					TextWrapped = true,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					Text = Computed(function(use)
+						local msg = use(props.App.statusMessage)
+						if type(msg) == "string" and msg ~= "" then
+							return msg
+						end
+						return `Waiting for polaris serve on {props.App.host}:{props.App.port}...`
+					end),
+					TextSize = 13,
+					Font = Theme.Fonts.Mono,
+					Color = Theme.Colors.TextDimmed,
+				},
+			},
+		},
+		ServerSelector {
+			App = props.App,
+			CurrentPort = nil,
+		},
 		Box {
 			Size = UDim2.new(1, 0, 0, Theme.CompSizeY.Large),
 			AutomaticSize = Enum.AutomaticSize.None,
@@ -139,20 +194,27 @@ return function(props: Props): { Instance }
 				},
 			},
 		},
-		Text {
-			AutomaticSize = Enum.AutomaticSize.XY,
-			Size = UDim2.fromScale(1, 0),
-			TextWrapped = true,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Text = Computed(function(use)
-				local msg = use(props.App.statusMessage)
-				if type(msg) == "string" and msg ~= "" then
-					return msg
-				end
-				return `Waiting for polaris serve on {props.App.host}:{props.App.port}...`
-			end),
-			TextSize = Theme.TextSize.Small,
-			Color = Theme.Colors.TextDimmed,
+		Container {
+			Size = UDim2.new(1, 0, 0, 26),
+			AutomaticSize = Enum.AutomaticSize.None,
+			[Children] = {
+				List {
+					FillDirection = Enum.FillDirection.Horizontal,
+					VerticalAlignment = Enum.VerticalAlignment.Center,
+					Spacing = 8,
+				},
+				Checkbox {
+					Value = props.App.autoConnect,
+					Changed = function(enabled)
+						props.App:setAutoConnect(enabled)
+					end,
+				},
+				Text {
+					Text = "Auto-connect (2s retry)",
+					TextSize = Theme.TextSize.Small,
+					Color = Theme.Colors.TextDimmed,
+				},
+			},
 		},
 		Container {
 			Size = UDim2.fromScale(1, 0),
@@ -189,6 +251,9 @@ return function(props: Props): { Instance }
 					end,
 				},
 			},
+		},
+		SyncLogPanel {
+			App = props.App,
 		},
 	}
 end

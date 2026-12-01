@@ -214,6 +214,7 @@ pub fn run_exec(
 		Ok(ExecResult {
 			request_id: String::new(),
 			ok: true,
+			error_code: None,
 			result: serde_json::Value::String(text),
 			logs: Vec::new(),
 			error: None,
@@ -225,6 +226,7 @@ pub fn run_exec(
 		Ok(ExecResult {
 			request_id: String::new(),
 			ok: false,
+			error_code: None,
 			result: serde_json::Value::Null,
 			logs: Vec::new(),
 			error: Some(format!("HTTP {status}: {text}")),

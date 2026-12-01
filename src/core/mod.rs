@@ -214,7 +214,21 @@ impl Core {
 	}
 
 	pub fn studio_mode(&self) -> String {
-		lock!(self.studio_mode).clone()
+		if self.queue.is_in_playtest() {
+			String::from("play")
+		} else {
+			lock!(self.studio_mode).clone()
+		}
+	}
+
+	/// Returns true when Studio is currently running a Playtest.
+	pub fn is_in_play_mode(&self) -> bool {
+		self.queue.is_in_playtest() || *lock!(self.studio_mode) == "play"
+	}
+
+	/// Number of disk changes queued while Studio is in Playtest.
+	pub fn pending_playtest_changes(&self) -> usize {
+		self.queue.pending_playtest_changes()
 	}
 
 	pub fn team_create(&self) -> bool {
@@ -309,6 +323,185 @@ impl Core {
 		}
 
 		None
+	}
+
+	/// Collects every Luau script in the in-memory tree with its Ref, relative
+	/// disk path, DataModel path, and normalized SHA-256 hash for live Studio verification.
+	pub fn collect_script_hashes(&self) -> Vec<crate::server::VerifySyncEntry> {
+		let workspace_dir = self.project().workspace_dir.clone();
+		let tree = self.tree();
+		let mut out = Vec::new();
+
+		fn walk(
+			tree: &Tree,
+			id: Ref,
+			prefix: &str,
+			workspace_dir: &Path,
+			out: &mut Vec<crate::server::VerifySyncEntry>,
+		) {
+			let Some(inst) = tree.get_instance(id) else {
+				return;
+			};
+
+			let next_prefix = if id == tree.root_ref() {
+				String::new()
+			} else if prefix.is_empty() {
+				inst.name.clone()
+			} else {
+				format!("{prefix}.{}", inst.name)
+			};
+
+			if util::is_script(&inst.class) {
+				if let Some(Variant::String(source)) = inst.properties.get(&ustr("Source")) {
+					let file = tree
+						.get_meta(id)
+						.and_then(|m| {
+							m.source.paths().first().map(|p| {
+								p.strip_prefix(workspace_dir)
+									.unwrap_or(p)
+									.to_string_lossy()
+									.replace('\\', "/")
+							})
+						})
+						.unwrap_or_else(|| next_prefix.clone());
+
+					out.push(crate::server::VerifySyncEntry {
+						id,
+						file,
+						path: next_prefix.clone(),
+						disk_hash: hash::sha256_source(source),
+					});
+				}
+			}
+
+			for &child in inst.children() {
+				walk(tree, child, &next_prefix, workspace_dir, out);
+			}
+		}
+
+		walk(&tree, tree.root_ref(), "", &workspace_dir, &mut out);
+		out
+	}
+
+	/// Collects all Luau script sources present in a `Changes` batch so Studio can
+	/// pre-compile them with real `loadstring` before applying changes.
+	pub fn collect_changes_scripts(&self, changes: &Changes) -> Vec<crate::server::CompileCheckScript> {
+		let workspace_dir = self.project().workspace_dir.clone();
+		let tree = self.tree();
+		let mut out = Vec::new();
+
+		let rel_file = |p: &Path| {
+			p.strip_prefix(&workspace_dir)
+				.unwrap_or(p)
+				.to_string_lossy()
+				.replace('\\', "/")
+		};
+
+		fn walk_snap(
+			snap: &Snapshot,
+			workspace_dir: &Path,
+			out: &mut Vec<crate::server::CompileCheckScript>,
+		) {
+			if util::is_script(&snap.class) {
+				if let Some(Variant::String(source)) = snap.properties.get(&ustr("Source")) {
+					let file = snap
+						.meta
+						.source
+						.paths()
+						.first()
+						.map(|p| {
+							p.strip_prefix(workspace_dir)
+								.unwrap_or(p)
+								.to_string_lossy()
+								.replace('\\', "/")
+						})
+						.unwrap_or_else(|| snap.name.clone());
+					out.push(crate::server::CompileCheckScript {
+						file,
+						source: source.clone(),
+					});
+				}
+			}
+			for child in &snap.children {
+				walk_snap(child, workspace_dir, out);
+			}
+		}
+
+		for added in &changes.additions {
+			if util::is_script(&added.class) {
+				if let Some(Variant::String(source)) = added.properties.get(&ustr("Source")) {
+					let file = added
+						.meta
+						.source
+						.paths()
+						.first()
+						.map(|p| rel_file(p))
+						.unwrap_or_else(|| added.name.clone());
+					out.push(crate::server::CompileCheckScript {
+						file,
+						source: source.clone(),
+					});
+				}
+			}
+			for child in &added.children {
+				walk_snap(child, &workspace_dir, &mut out);
+			}
+		}
+
+		for updated in &changes.updates {
+			if let Some(properties) = &updated.properties {
+				let is_script = updated
+					.class
+					.as_ref()
+					.map(|c| util::is_script(c))
+					.or_else(|| tree.get_instance(updated.id).map(|i| util::is_script(&i.class)))
+					.unwrap_or(false);
+				if is_script {
+					if let Some(Variant::String(source)) = properties.get(&ustr("Source")) {
+						let file = tree
+							.get_meta(updated.id)
+							.and_then(|m| m.source.paths().first().map(|p| rel_file(p)))
+							.or_else(|| tree.get_instance(updated.id).map(|i| i.name.clone()))
+							.unwrap_or_else(|| String::from("<script>"));
+						out.push(crate::server::CompileCheckScript {
+							file,
+							source: source.clone(),
+						});
+					}
+				}
+			}
+		}
+
+		out
+	}
+
+	/// Builds `UpdatedSnapshot`s from disk/tree for a set of drifted script Refs
+	/// so `polaris_push` can reconcile Studio scripts whose SHA-256 mismatched disk.
+	pub fn build_script_reconcile_changes(&self, ids: &[Ref]) -> Changes {
+		let tree = self.tree();
+		let mut changes = Changes::new();
+
+		for &id in ids {
+			let Some(inst) = tree.get_instance(id) else {
+				continue;
+			};
+			if !util::is_script(&inst.class) {
+				continue;
+			}
+			if let Some(source) = inst.properties.get(&ustr("Source")) {
+				let mut props = rbx_dom_weak::UstrMap::default();
+				props.insert(ustr("Source"), source.clone());
+				changes.update(crate::core::snapshot::UpdatedSnapshot {
+					id,
+					name: None,
+					class: None,
+					properties: Some(props),
+					meta: None,
+				});
+			}
+		}
+
+		changes
 	}
 
 	/// Create snapshot of the tree or a subtree

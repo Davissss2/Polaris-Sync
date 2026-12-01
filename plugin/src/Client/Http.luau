@@ -95,29 +95,62 @@ local function request(
 	end)
 end
 
-local function requestJson(method: string, url: string, body: { [string]: any }?): Promise.TypedPromise<Response>
+local function requestJson(
+	method: string,
+	url: string,
+	body: { [string]: any }?,
+	timeoutSeconds: number?
+): Promise.TypedPromise<Response>
 	return Promise.new(function(resolve, reject)
-		local headers = getHeaders()
-		headers["Content-Type"] = "application/json"
+		local settled = false
+		local timerThread: thread? = nil
 
-		local success, response = pcall(function()
-			return HttpService:RequestAsync({
-				Url = url,
-				Method = method,
-				Headers = headers,
-				Body = body and HttpService:JSONEncode(body) or nil,
-			})
-		end)
-
-		if success then
-			if response.Success then
-				resolve(methodify(response))
-			else
-				reject(Error.fromResponse(response))
-			end
-		else
-			reject(Error.fromMessage(response))
+		if timeoutSeconds and timeoutSeconds > 0 then
+			timerThread = task.delay(timeoutSeconds, function()
+				if not settled then
+					settled = true
+					reject(Error.new(Error.Timedout))
+				end
+			end)
 		end
+
+		task.spawn(function()
+			local headers = getHeaders()
+			headers["Content-Type"] = "application/json"
+
+			local success, response = pcall(function()
+				return HttpService:RequestAsync({
+					Url = url,
+					Method = method,
+					Headers = headers,
+					Body = body and HttpService:JSONEncode(body) or nil,
+				})
+			end)
+
+			if settled then
+				return
+			end
+			settled = true
+			if timerThread then
+				pcall(task.cancel, timerThread)
+			end
+
+			if success then
+				if response.Success then
+					resolve(setmetatable(response, {
+						__index = {
+							decode = function(self)
+								return HttpService:JSONDecode(self.Body)
+							end,
+						},
+					}))
+				else
+					reject(Error.fromResponse(response))
+				end
+			else
+				reject(Error.fromMessage(response))
+			end
+		end)
 	end)
 end
 
@@ -127,12 +160,16 @@ function Http.get(url: string, timeoutSeconds: number?)
 	return request("GET", url, nil, timeoutSeconds)
 end
 
+function Http.getJson(url: string, timeoutSeconds: number?)
+	return requestJson("GET", url, nil, timeoutSeconds)
+end
+
 function Http.post(url: string, body: { [string]: any }?, timeoutSeconds: number?)
 	return request("POST", url, body, timeoutSeconds)
 end
 
-function Http.postJson(url: string, body: { [string]: any }?)
-	return requestJson("POST", url, body)
+function Http.postJson(url: string, body: { [string]: any }?, timeoutSeconds: number?)
+	return requestJson("POST", url, body, timeoutSeconds)
 end
 
 return Http

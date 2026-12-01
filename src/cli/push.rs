@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::{
 	argon_error, argon_info,
-	cli::{client_util, Cli},
+	cli::{client_util, exec::ExecMode, Cli},
 };
 
 /// One-shot push of local disk changes to the connected Roblox Studio session
@@ -20,6 +20,10 @@ pub struct Push {
 	#[arg(long)]
 	studio: bool,
 
+	/// Target Studio mode (`edit` required for mutations; `server`/`client` blocked with IN_PLAY_MODE)
+	#[arg(short = 'm', long, value_enum, default_value_t = ExecMode::Edit)]
+	mode: ExecMode,
+
 	/// Only push Luau scripts (never touch Studio UI, PBR models, or Audio)
 	#[arg(long)]
 	scripts_only: bool,
@@ -28,7 +32,7 @@ pub struct Push {
 	#[arg(long)]
 	dry_run: bool,
 
-	/// Skip Luau syntax pre-validation before pushing
+	/// Skip Luau syntax & Studio loadstring compile validation before pushing
 	#[arg(long, alias = "no-check")]
 	no_validate: bool,
 
@@ -61,6 +65,7 @@ struct PushPayload {
 	validate: bool,
 	dry_run: bool,
 	force_full: bool,
+	mode: String,
 	timeout_ms: u64,
 }
 
@@ -77,6 +82,7 @@ impl Push {
 			!self.no_validate,
 			self.dry_run,
 			self.force,
+			self.mode.as_str(),
 			timeout_ms,
 		)?;
 
@@ -95,16 +101,29 @@ impl Push {
 			let updates = value["updates"].as_u64().unwrap_or(0);
 			let removals = value["removals"].as_u64().unwrap_or(0);
 			let ack = value["acknowledged"].as_bool().unwrap_or(false);
+			let in_sync = value["inSync"].as_bool().unwrap_or(false);
+			let checked = value["checkedScripts"].as_u64().unwrap_or(0);
 
 			if self.dry_run {
-				argon_info!("Dry-run push: +{additions} ~{updates} -{removals}");
+				argon_info!("Dry-run push: +{additions} ~{updates} -{removals} (inSync: {in_sync}, checked: {checked})");
 			} else {
-				argon_info!("Pushed changes to Studio: +{additions} ~{updates} -{removals} (acknowledged: {ack})");
+				argon_info!(
+					"Pushed changes to Studio: +{additions} ~{updates} -{removals} (acknowledged: {ack}, inSync: {in_sync}, checked: {checked})"
+				);
 			}
 		} else {
 			let err = value["error"].as_str().unwrap_or("Push failed");
 			argon_error!("Push failed: {err}");
-			if let Some(errors) = value["validationErrors"].as_array() {
+			if let Some(errors) = value["compileErrors"].as_array() {
+				for issue in errors {
+					eprintln!(
+						"  {}:{}: {}",
+						issue["file"].as_str().unwrap_or("<script>"),
+						issue["line"].as_u64().unwrap_or(0),
+						issue["msg"].as_str().unwrap_or(""),
+					);
+				}
+			} else if let Some(errors) = value["validationErrors"].as_array() {
 				for issue in errors {
 					eprintln!(
 						"  {}:{}:{}: {}",
@@ -128,6 +147,7 @@ pub fn run_push(
 	validate: bool,
 	dry_run: bool,
 	force_full: bool,
+	mode: &str,
 	timeout_ms: u64,
 ) -> Result<Value> {
 	let client = client_util::http_client(timeout_ms + 5000)?;
@@ -137,6 +157,7 @@ pub fn run_push(
 			validate,
 			dry_run,
 			force_full,
+			mode: mode.to_owned(),
 			timeout_ms,
 		}),
 		target,

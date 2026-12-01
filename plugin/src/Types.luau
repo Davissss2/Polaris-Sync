@@ -64,6 +64,22 @@ export type Project = {
 	scriptsOnly: boolean?,
 }
 
+export type DiscoveredServer = {
+	port: number,
+	name: string,
+	placeIds: { number },
+	gameId: number?,
+	scriptsOnly: boolean?,
+	isBoundMatch: boolean,
+	label: string,
+}
+
+export type SyncLogEntry = {
+	time: string,
+	dir: string,
+	text: string,
+}
+
 -- Messages
 
 export type Message =
@@ -77,6 +93,8 @@ export type Message =
 	| SavePlaceRequest
 	| InspectFileRequest
 	| SyncAckRequest
+	| CompileCheckRequest
+	| VerifySyncRequest
 export type MessageKind =
 	"SyncChanges"
 	| "SyncDetails"
@@ -88,6 +106,8 @@ export type MessageKind =
 	| "SavePlaceRequest"
 	| "InspectFileRequest"
 	| "SyncAckRequest"
+	| "CompileCheckRequest"
+	| "VerifySyncRequest"
 
 export type SyncChanges = {
 	SyncChanges: Changes,
@@ -131,6 +151,29 @@ export type InspectFileRequest = {
 
 export type SyncAckRequest = {
 	requestId: string,
+}
+
+export type CompileCheckScript = {
+	file: string,
+	source: string,
+}
+
+export type CompileCheckRequest = {
+	requestId: string,
+	scripts: { CompileCheckScript },
+}
+
+export type VerifySyncEntry = {
+	id: Ref,
+	file: string,
+	path: string,
+	diskHash: string,
+}
+
+export type VerifySyncRequest = {
+	requestId: string,
+	scripts: { VerifySyncEntry },
+	validate: boolean?,
 }
 
 export type Disconnect = {

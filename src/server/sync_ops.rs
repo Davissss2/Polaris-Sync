@@ -30,8 +30,8 @@ use crate::{
 	},
 	luau_check::{self, SyntaxIssue},
 	server::{
-		self, Auth, DiffRequest, InspectFileRequest, PullInstanceRequest, PullRequest, Router, SavePlaceRequest,
-		SyncAckRequest, SyncChanges,
+		self, Auth, CompileCheckRequest, DiffRequest, InspectFileRequest, PullInstanceRequest, PullRequest, Router,
+		SavePlaceRequest, SyncAckRequest, SyncChanges, VerifySyncRequest,
 	},
 	util,
 };
@@ -47,8 +47,34 @@ struct PushBody {
 	dry_run: bool,
 	#[serde(default)]
 	force_full: bool,
+	#[serde(default = "default_push_mode")]
+	mode: String,
 	#[serde(default = "default_timeout_ms")]
 	timeout_ms: u64,
+}
+
+fn default_push_mode() -> String {
+	String::from("edit")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileError {
+	pub file: String,
+	pub line: usize,
+	pub msg: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MismatchedScript {
+	pub file: String,
+	pub path: String,
+	pub reason: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub disk_hash: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub studio_hash: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -57,9 +83,13 @@ struct PushResponse {
 	ok: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	error_code: Option<String>,
+	mode: String,
 	dry_run: bool,
 	studio_connected: bool,
 	acknowledged: bool,
+	in_sync: bool,
+	checked_scripts: usize,
+	mismatched: Vec<MismatchedScript>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	place_id: Option<u64>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -72,6 +102,8 @@ struct PushResponse {
 	removals: usize,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	validation_errors: Vec<SyntaxIssue>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	compile_errors: Vec<CompileError>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	error: Option<String>,
 }
@@ -82,6 +114,18 @@ fn default_true() -> bool {
 
 fn default_timeout_ms() -> u64 {
 	15_000
+}
+
+fn parse_compile_errors(val: &Value) -> Vec<CompileError> {
+	val.get("compileErrors")
+		.and_then(|v| serde_json::from_value::<Vec<CompileError>>(v.clone()).ok())
+		.unwrap_or_default()
+}
+
+fn parse_mismatched(val: &Value) -> Vec<MismatchedScript> {
+	val.get("mismatched")
+		.and_then(|v| serde_json::from_value::<Vec<MismatchedScript>>(v.clone()).ok())
+		.unwrap_or_default()
 }
 
 #[post("/push")]
@@ -97,15 +141,19 @@ pub async fn push(
 		return response;
 	}
 
-	let core = match router.resolve(&http_request, None, None, None) {
-		Ok(core) => core,
-		Err(err) => {
-			return HttpResponse::NotFound().json(PushResponse {
+	let mode = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.clone(),
+		other => {
+			return HttpResponse::BadRequest().json(PushResponse {
 				ok: false,
-				error_code: None,
+				error_code: Some(String::from("INVALID_MODE")),
+				mode: other.to_owned(),
 				dry_run: body.dry_run,
 				studio_connected: false,
 				acknowledged: false,
+				in_sync: false,
+				checked_scripts: 0,
+				mismatched: Vec::new(),
 				place_id: None,
 				universe_id: None,
 				project_name: None,
@@ -114,6 +162,36 @@ pub async fn push(
 				updates: 0,
 				removals: 0,
 				validation_errors: Vec::new(),
+				compile_errors: Vec::new(),
+				error: Some(format!(
+					"Invalid push mode '{other}'. Expected one of: edit, server, client"
+				)),
+			});
+		}
+	};
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => {
+			return HttpResponse::NotFound().json(PushResponse {
+				ok: false,
+				error_code: Some(String::from("PROJECT_NOT_FOUND")),
+				mode,
+				dry_run: body.dry_run,
+				studio_connected: false,
+				acknowledged: false,
+				in_sync: false,
+				checked_scripts: 0,
+				mismatched: Vec::new(),
+				place_id: None,
+				universe_id: None,
+				project_name: None,
+				scripts_only: body.scripts_only.unwrap_or(false),
+				additions: 0,
+				updates: 0,
+				removals: 0,
+				validation_errors: Vec::new(),
+				compile_errors: Vec::new(),
 				error: Some(err),
 			});
 		}
@@ -125,98 +203,27 @@ pub async fn push(
 	let project_name = Some(core.name());
 	let effective_scripts_only = body.scripts_only.unwrap_or_else(|| core.scripts_only());
 
-	let (changes, issues) = match core.rescan_disk(body.scripts_only, body.validate) {
-		Ok(res) => res,
-		Err(err) => {
-			return HttpResponse::InternalServerError().json(PushResponse {
-				ok: false,
-				error_code: None,
-				dry_run: body.dry_run,
-				studio_connected,
-				acknowledged: false,
-				place_id,
-				universe_id,
-				project_name,
-				scripts_only: effective_scripts_only,
-				additions: 0,
-				updates: 0,
-				removals: 0,
-				validation_errors: Vec::new(),
-				error: Some(err.to_string()),
-			});
-		}
-	};
-
-	if !issues.is_empty() {
-		return HttpResponse::BadRequest().json(PushResponse {
+	// Explicit Edit vs Play guard: refuse mutating Studio DataModel while in Playtest
+	if !body.dry_run && (mode != "edit" || core.is_in_play_mode()) {
+		let msg = if mode != "edit" {
+			format!(
+				"Cannot push architecture/script changes in '{mode}' mode. Pushing requires Studio Edit mode (mode='edit')."
+			)
+		} else {
+			String::from(
+				"Studio is currently in Playtest mode. Pushing edits during Playtest is blocked to protect the place; stop Playtest first (disk changes remain queued and apply automatically on return to Edit).",
+			)
+		};
+		return HttpResponse::Conflict().json(PushResponse {
 			ok: false,
-			error_code: Some(String::from("LUAU_SYNTAX_ERROR")),
-			dry_run: body.dry_run,
+			error_code: Some(String::from("IN_PLAY_MODE")),
+			mode,
+			dry_run: false,
 			studio_connected,
 			acknowledged: false,
-			place_id,
-			universe_id,
-			project_name,
-			scripts_only: effective_scripts_only,
-			additions: changes.additions.len(),
-			updates: changes.updates.len(),
-			removals: changes.removals.len(),
-			validation_errors: issues,
-			error: Some(String::from("Luau syntax validation failed; push aborted")),
-		});
-	}
-
-	let additions = changes.additions.len();
-	let updates = changes.updates.len();
-	let removals = changes.removals.len();
-
-	if body.dry_run {
-		return HttpResponse::Ok().json(PushResponse {
-			ok: true,
-			error_code: None,
-			dry_run: true,
-			studio_connected,
-			acknowledged: false,
-			place_id,
-			universe_id,
-			project_name,
-			scripts_only: effective_scripts_only,
-			additions,
-			updates,
-			removals,
-			validation_errors: Vec::new(),
-			error: None,
-		});
-	}
-
-	if !studio_connected {
-		return HttpResponse::ServiceUnavailable().json(PushResponse {
-			ok: false,
-			error_code: Some(String::from("STUDIO_NOT_CONNECTED")),
-			dry_run: false,
-			studio_connected: false,
-			acknowledged: false,
-			place_id,
-			universe_id,
-			project_name,
-			scripts_only: effective_scripts_only,
-			additions,
-			updates,
-			removals,
-			validation_errors: Vec::new(),
-			error: Some(String::from(
-				"No Studio editor connected. Open Studio and connect Polaris (or enable AutoConnectBound).",
-			)),
-		});
-	}
-
-	if changes.is_empty() && !body.force_full {
-		return HttpResponse::Ok().json(PushResponse {
-			ok: true,
-			error_code: None,
-			dry_run: false,
-			studio_connected: true,
-			acknowledged: true,
+			in_sync: false,
+			checked_scripts: 0,
+			mismatched: Vec::new(),
 			place_id,
 			universe_id,
 			project_name,
@@ -225,18 +232,87 @@ pub async fn push(
 			updates: 0,
 			removals: 0,
 			validation_errors: Vec::new(),
-			error: None,
+			compile_errors: Vec::new(),
+			error: Some(msg),
 		});
 	}
 
-	if !changes.is_empty() {
-		if let Err(err) = core.queue().push_to_role(SyncChanges(changes), "edit") {
+	let (changes, issues) = match core.rescan_disk(body.scripts_only, body.validate) {
+		Ok(res) => res,
+		Err(err) => {
 			return HttpResponse::InternalServerError().json(PushResponse {
 				ok: false,
 				error_code: None,
-				dry_run: false,
-				studio_connected: true,
+				mode,
+				dry_run: body.dry_run,
+				studio_connected,
 				acknowledged: false,
+				in_sync: false,
+				checked_scripts: 0,
+				mismatched: Vec::new(),
+				place_id,
+				universe_id,
+				project_name,
+				scripts_only: effective_scripts_only,
+				additions: 0,
+				updates: 0,
+				removals: 0,
+				validation_errors: Vec::new(),
+				compile_errors: Vec::new(),
+				error: Some(err.to_string()),
+			});
+		}
+	};
+
+	if !issues.is_empty() {
+		let compile_errors: Vec<CompileError> = issues
+			.iter()
+			.map(|i| CompileError {
+				file: i.file.clone().unwrap_or_else(|| String::from("<script>")),
+				line: i.line,
+				msg: i.message.clone(),
+			})
+			.collect();
+		return HttpResponse::BadRequest().json(PushResponse {
+			ok: false,
+			error_code: Some(String::from("LUAU_SYNTAX_ERROR")),
+			mode,
+			dry_run: body.dry_run,
+			studio_connected,
+			acknowledged: false,
+			in_sync: false,
+			checked_scripts: 0,
+			mismatched: Vec::new(),
+			place_id,
+			universe_id,
+			project_name,
+			scripts_only: effective_scripts_only,
+			additions: changes.additions.len(),
+			updates: changes.updates.len(),
+			removals: changes.removals.len(),
+			validation_errors: issues,
+			compile_errors,
+			error: Some(String::from("Luau syntax validation failed; push aborted")),
+		});
+	}
+
+	let additions = changes.additions.len();
+	let mut updates = changes.updates.len();
+	let removals = changes.removals.len();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 120_000));
+
+	if !studio_connected {
+		if body.dry_run {
+			return HttpResponse::Ok().json(PushResponse {
+				ok: true,
+				error_code: None,
+				mode,
+				dry_run: true,
+				studio_connected: false,
+				acknowledged: false,
+				in_sync: false,
+				checked_scripts: 0,
+				mismatched: Vec::new(),
 				place_id,
 				universe_id,
 				project_name,
@@ -245,36 +321,265 @@ pub async fn push(
 				updates,
 				removals,
 				validation_errors: Vec::new(),
+				compile_errors: Vec::new(),
+				error: None,
+			});
+		}
+
+		return HttpResponse::ServiceUnavailable().json(PushResponse {
+			ok: false,
+			error_code: Some(String::from("STUDIO_NOT_CONNECTED")),
+			mode,
+			dry_run: false,
+			studio_connected: false,
+			acknowledged: false,
+			in_sync: false,
+			checked_scripts: 0,
+			mismatched: Vec::new(),
+			place_id,
+			universe_id,
+			project_name,
+			scripts_only: effective_scripts_only,
+			additions,
+			updates,
+			removals,
+			validation_errors: Vec::new(),
+			compile_errors: Vec::new(),
+			error: Some(String::from(
+				"No Studio editor connected. Open Studio and connect Polaris (or enable AutoConnect).",
+			)),
+		});
+	}
+
+	// Pre-push real Studio `loadstring` compile check on incoming changes before touching DataModel
+	if body.validate && !changes.is_empty() {
+		let scripts = core.collect_changes_scripts(&changes);
+		if !scripts.is_empty() {
+			let (req_id, rx) = core.rpc().register();
+			let _ = core.queue().push_to_role(
+				CompileCheckRequest {
+					request_id: req_id.clone(),
+					scripts,
+				},
+				"edit",
+			);
+			let rpc = core.rpc();
+			let id_clone = req_id.clone();
+			if let Ok(Ok(val)) = web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+				let compile_errors = parse_compile_errors(&val);
+				if !compile_errors.is_empty() {
+					return HttpResponse::BadRequest().json(PushResponse {
+						ok: false,
+						error_code: Some(String::from("LUAU_COMPILE_ERROR")),
+						mode,
+						dry_run: body.dry_run,
+						studio_connected: true,
+						acknowledged: true,
+						in_sync: false,
+						checked_scripts: 0,
+						mismatched: Vec::new(),
+						place_id,
+						universe_id,
+						project_name,
+						scripts_only: effective_scripts_only,
+						additions,
+						updates,
+						removals,
+						validation_errors: Vec::new(),
+						compile_errors,
+						error: Some(String::from(
+							"Luau compilation failed in Studio (loadstring); push aborted",
+						)),
+					});
+				}
+			}
+		}
+	}
+
+	if !body.dry_run && !changes.is_empty() {
+		if let Err(err) = core.queue().push_to_role(SyncChanges(changes), "edit") {
+			return HttpResponse::InternalServerError().json(PushResponse {
+				ok: false,
+				error_code: None,
+				mode,
+				dry_run: false,
+				studio_connected: true,
+				acknowledged: false,
+				in_sync: false,
+				checked_scripts: 0,
+				mismatched: Vec::new(),
+				place_id,
+				universe_id,
+				project_name,
+				scripts_only: effective_scripts_only,
+				additions,
+				updates,
+				removals,
+				validation_errors: Vec::new(),
+				compile_errors: Vec::new(),
 				error: Some(err.to_string()),
 			});
 		}
 	}
 
-	// Send SyncAckRequest immediately after SyncChanges so we wait until Studio
-	// finishes applying the batch on the client side.
-	let (request_id, rx) = core.rpc().register();
-	let _ = core.queue().push_to_role(
-		SyncAckRequest {
-			request_id: request_id.clone(),
-		},
-		"edit",
-	);
+	// Verify real SHA-256 of every synced script against Studio's live `script.Source`
+	// (and compile with Studio's real `loadstring` when validate=true) so `updates: 0`
+	// from the file-watcher is never blind.
+	let script_entries = core.collect_script_hashes();
+	let expected_checked = script_entries.len();
 
-	let rpc = core.rpc();
-	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 120_000));
-	let id_clone = request_id.clone();
-	let acked = web::block(move || rpc.wait_json(&id_clone, rx, timeout))
-		.await
-		.ok()
-		.and_then(Result::ok)
-		.is_some();
+	let run_verify = |entries: Vec<crate::server::VerifySyncEntry>, validate: bool| {
+		let core = core.clone();
+		async move {
+			let (req_id, rx) = core.rpc().register();
+			let _ = core.queue().push_to_role(
+				VerifySyncRequest {
+					request_id: req_id.clone(),
+					scripts: entries,
+					validate,
+				},
+				"edit",
+			);
+			let rpc = core.rpc();
+			let id_clone = req_id.clone();
+			web::block(move || rpc.wait_json(&id_clone, rx, timeout))
+				.await
+				.ok()
+				.and_then(Result::ok)
+		}
+	};
+
+	let verify_reply = run_verify(script_entries.clone(), body.validate).await;
+
+	let (mut acked, mut in_sync, mut checked_scripts, mut mismatched, mut compile_errors) =
+		if let Some(ref val) = verify_reply {
+			let mismatched = parse_mismatched(val);
+			let compile_errors = parse_compile_errors(val);
+			let checked = val
+				.get("checkedScripts")
+				.and_then(Value::as_u64)
+				.map(|n| n as usize)
+				.unwrap_or(expected_checked);
+			let synced = val.get("inSync").and_then(Value::as_bool).unwrap_or(mismatched.is_empty());
+			(true, synced, checked, mismatched, compile_errors)
+		} else {
+			// Fallback to simple SyncAckRequest for older plugins that don't handle VerifySyncRequest yet
+			let (request_id, rx) = core.rpc().register();
+			let _ = core.queue().push_to_role(
+				SyncAckRequest {
+					request_id: request_id.clone(),
+				},
+				"edit",
+			);
+			let rpc = core.rpc();
+			let id_clone = request_id.clone();
+			let fallback_ack = web::block(move || rpc.wait_json(&id_clone, rx, timeout))
+				.await
+				.ok()
+				.and_then(Result::ok)
+				.is_some();
+			(fallback_ack, fallback_ack, 0, Vec::new(), Vec::new())
+		};
+
+	// Auto-reconcile any SHA-256 drifted scripts in Studio when not dry-run.
+	// When `force_full` is set and the connected plugin is older (no VerifySyncRequest reply),
+	// push all tracked scripts unconditionally.
+	let force_push_all = body.force_full && verify_reply.is_none();
+	if !body.dry_run && ((!mismatched.is_empty() && compile_errors.is_empty()) || force_push_all) {
+		let drifted_refs: Vec<rbx_dom_weak::types::Ref> = if force_push_all {
+			script_entries.iter().map(|entry| entry.id).collect()
+		} else {
+			script_entries
+				.iter()
+				.filter(|entry| {
+					mismatched
+						.iter()
+						.any(|m| m.path == entry.path || m.file == entry.file)
+				})
+				.map(|entry| entry.id)
+				.collect()
+		};
+
+		let reconcile = core.build_script_reconcile_changes(&drifted_refs);
+		if !reconcile.is_empty() {
+			let mut compile_blocked = false;
+			if body.validate {
+				let reconcile_scripts = core.collect_changes_scripts(&reconcile);
+				if !reconcile_scripts.is_empty() {
+					let (req_id, rx) = core.rpc().register();
+					let _ = core.queue().push_to_role(
+						CompileCheckRequest {
+							request_id: req_id.clone(),
+							scripts: reconcile_scripts,
+						},
+						"edit",
+					);
+					let rpc = core.rpc();
+					let id_clone = req_id.clone();
+					if let Ok(Ok(val)) = web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+						let errs = parse_compile_errors(&val);
+						if !errs.is_empty() {
+							compile_errors = errs;
+							compile_blocked = true;
+						}
+					}
+				}
+			}
+
+			if !compile_blocked {
+				let reconciled_count = reconcile.updates.len();
+				if core.queue().push_to_role(SyncChanges(reconcile), "edit").is_ok() {
+					updates += reconciled_count;
+					if let Some(ref val) = run_verify(script_entries, body.validate).await {
+						mismatched = parse_mismatched(val);
+						compile_errors = parse_compile_errors(val);
+						checked_scripts = val
+							.get("checkedScripts")
+							.and_then(Value::as_u64)
+							.map(|n| n as usize)
+							.unwrap_or(expected_checked);
+						in_sync = val.get("inSync").and_then(Value::as_bool).unwrap_or(mismatched.is_empty());
+						acked = true;
+					}
+				}
+			}
+		}
+	}
+
+	if body.validate && !compile_errors.is_empty() {
+		return HttpResponse::BadRequest().json(PushResponse {
+			ok: false,
+			error_code: Some(String::from("LUAU_COMPILE_ERROR")),
+			mode,
+			dry_run: body.dry_run,
+			studio_connected: true,
+			acknowledged: acked,
+			in_sync,
+			checked_scripts,
+			mismatched,
+			place_id,
+			universe_id,
+			project_name,
+			scripts_only: effective_scripts_only,
+			additions,
+			updates,
+			removals,
+			validation_errors: Vec::new(),
+			compile_errors,
+			error: Some(String::from("Luau compilation failed in Studio (loadstring)")),
+		});
+	}
 
 	HttpResponse::Ok().json(PushResponse {
 		ok: true,
 		error_code: None,
-		dry_run: false,
+		mode,
+		dry_run: body.dry_run,
 		studio_connected: true,
 		acknowledged: acked,
+		in_sync,
+		checked_scripts,
+		mismatched,
 		place_id,
 		universe_id,
 		project_name,
@@ -283,6 +588,7 @@ pub async fn push(
 		updates,
 		removals,
 		validation_errors: Vec::new(),
+		compile_errors: Vec::new(),
 		error: None,
 	})
 }
@@ -960,6 +1266,11 @@ pub async fn heartbeat(
 	core.queue().touch(body.client_id);
 	if let Some(in_playtest) = body.in_playtest {
 		core.queue().set_playtest(body.client_id, in_playtest);
+		if !in_playtest {
+			core.queue().set_all_edit_playtest(false);
+		}
+	} else if body.mode.as_deref() == Some("edit") {
+		core.queue().set_all_edit_playtest(false);
 	}
 	core.note_studio_info(body.place_id, body.game_id, body.mode.as_deref(), body.team_create);
 

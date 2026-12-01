@@ -26,6 +26,10 @@ async fn main(
 	let unsubscribed = core.queue().unsubscribe(request.client_id);
 	router.unregister_client(request.client_id);
 
+	if !core.queue().is_in_playtest() {
+		core.note_studio_info(None, None, Some("edit"), None);
+	}
+
 	if unsubscribed.is_ok() {
 		HttpResponse::Ok().body("Unsubscribed successfully")
 	} else {

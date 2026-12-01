@@ -1,10 +1,10 @@
 use actix_web::{post, web::Data, HttpRequest, HttpResponse};
 use log::{info, trace};
-use std::process;
+use std::{process, thread, time::Duration};
 
 use crate::{
 	server::{self, Auth},
-	util,
+	sessions, util,
 };
 
 #[post("/stop")]
@@ -17,7 +17,15 @@ async fn main(http_request: HttpRequest, auth: Data<Auth>) -> HttpResponse {
 
 	info!("Stopping Polaris!");
 
-	util::kill_process(process::id());
+	let pid = process::id();
+	let _ = sessions::remove_by_pid(pid);
+
+	// Delay termination briefly so the HTTP 200 acknowledgement flushes cleanly.
+	thread::spawn(move || {
+		thread::sleep(Duration::from_millis(60));
+		util::kill_process(pid);
+		process::exit(0);
+	});
 
 	HttpResponse::Ok().body("Polaris stopped successfully")
 }

@@ -11,6 +11,9 @@ local Theme = require(App.Theme)
 local Project = require(Widgets.Project)
 local TextButton = require(Components.TextButton)
 local IconButton = require(Components.IconButton)
+local Checkbox = require(Components.Checkbox)
+local ServerSelector = require(Components.ServerSelector)
+local SyncLogPanel = require(Components.SyncLogPanel)
 local Container = require(Components.Container)
 local Padding = require(Components.Padding)
 local Text = require(Components.Text)
@@ -49,7 +52,7 @@ local function statusLabel(state: string): string
 		return "Syncing"
 	end
 
-	return "Synced"
+	return "Connected"
 end
 
 return function(props: Props): { Instance }
@@ -212,13 +215,21 @@ return function(props: Props): { Instance }
 				List {
 					FillDirection = Enum.FillDirection.Horizontal,
 					HorizontalAlignment = Enum.HorizontalAlignment.Right,
+					Spacing = 6,
+				},
+				TextButton {
+					Text = "Force Push",
+					LayoutOrder = 1,
+					Solid = true,
+					Activated = function()
+						props.App:forcePush()
+					end,
 				},
 				TextButton {
 					Text = "Disconnect",
 					LayoutOrder = 2,
-					Solid = true,
 					Activated = function()
-						props.App:disconnect()
+						props.App:disconnect(false, true)
 						props.App:home()
 					end,
 				},
@@ -230,7 +241,7 @@ return function(props: Props): { Instance }
 					Activated = function()
 						props.App:settings()
 					end,
-					LayoutOrder = 1,
+					LayoutOrder = 3,
 				},
 				IconButton {
 					Glyph = "Info",
@@ -257,6 +268,7 @@ return function(props: Props): { Instance }
 
 						projectWidget:set(widget)
 					end,
+					LayoutOrder = 4,
 					[Cleanup] = function()
 						local widget = peek(projectWidget)
 
@@ -270,6 +282,36 @@ return function(props: Props): { Instance }
 					end,
 				},
 			},
+		},
+		-- Persistent Auto-connect toggle row
+		Container {
+			Size = UDim2.new(1, 0, 0, 26),
+			AutomaticSize = Enum.AutomaticSize.None,
+			[Children] = {
+				List {
+					FillDirection = Enum.FillDirection.Horizontal,
+					VerticalAlignment = Enum.VerticalAlignment.Center,
+					Spacing = 8,
+				},
+				Checkbox {
+					Value = props.App.autoConnect,
+					Changed = function(enabled)
+						props.App:setAutoConnect(enabled)
+					end,
+				},
+				Text {
+					Text = "Auto-connect (2s retry)",
+					TextSize = Theme.TextSize.Small,
+					Color = Theme.Colors.TextDimmed,
+				},
+			},
+		},
+		ServerSelector {
+			App = props.App,
+			CurrentPort = props.App.port,
+		},
+		SyncLogPanel {
+			App = props.App,
 		},
 	}
 end

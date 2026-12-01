@@ -10,11 +10,19 @@ use serde_json::{json, Value};
 use std::{
 	io::{self, BufRead, Write},
 	path::PathBuf,
+	thread,
+	time::{Duration, Instant},
 };
 
 use crate::{
-	cli::{audit_assets, check, client_util, consent, diff, exec, pull, pull_instance, push, save, status, sync_file},
-	sessions,
+	cli::{
+		audit_assets, check, client_util, consent, diff, exec, pull, pull_instance, push, save, serve, status, stop,
+		sync_file,
+	},
+	config::Config,
+	ext::PathExt,
+	project::{self, Project},
+	server, sessions,
 };
 
 /// Start built-in Model Context Protocol (MCP) server over stdio
@@ -57,6 +65,7 @@ impl Mcp {
 		let stdin = io::stdin();
 		let stdout = io::stdout();
 		let mut out = stdout.lock();
+		let mut active_project = self.project;
 
 		for line in stdin.lock().lines() {
 			let line = match line {
@@ -91,7 +100,7 @@ impl Mcp {
 				continue;
 			};
 
-			let response = handle_rpc_request(id, &req.method, &req.params, self.project.as_ref());
+			let response = handle_rpc_request(id, &req.method, &req.params, &mut active_project);
 			writeln!(out, "{}", serde_json::to_string(&response)?)?;
 			out.flush()?;
 		}
@@ -100,7 +109,12 @@ impl Mcp {
 	}
 }
 
-pub fn handle_rpc_request(id: Value, method: &str, params: &Value, default_project: Option<&PathBuf>) -> RpcResponse {
+pub fn handle_rpc_request(
+	id: Value,
+	method: &str,
+	params: &Value,
+	default_project: &mut Option<PathBuf>,
+) -> RpcResponse {
 	match method {
 		"initialize" => RpcResponse {
 			jsonrpc: "2.0",
@@ -203,8 +217,8 @@ fn opt_timeout_ms(args: &Value, default_secs: u64) -> u64 {
 		.clamp(1000, 120_000)
 }
 
-fn dispatch_tool(name: &str, args: &Value, default_project: Option<&PathBuf>) -> Result<(Value, bool)> {
-	let project = opt_path(args, "project", default_project);
+fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>) -> Result<(Value, bool)> {
+	let project = opt_path(args, "project", default_project.as_ref());
 	let session = opt_str(args, "session");
 	let host = opt_str(args, "host");
 	let port = opt_u16(args, "port");
@@ -235,12 +249,14 @@ fn dispatch_tool(name: &str, args: &Value, default_project: Option<&PathBuf>) ->
 		"polaris_push" => {
 			let project_path = client_util::resolve_optional_project(project);
 			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let mode = opt_str(args, "mode").unwrap_or_else(|| String::from("edit"));
 			let val = push::run_push(
 				&target,
 				opt_bool(args, "scriptsOnly"),
 				opt_bool(args, "validate").unwrap_or(true),
 				opt_bool(args, "dryRun").unwrap_or(false),
 				opt_bool(args, "force").unwrap_or(false),
+				&mode,
 				opt_timeout_ms(args, 15),
 			)?;
 			let ok = val["ok"].as_bool().unwrap_or(false);
@@ -348,8 +364,195 @@ fn dispatch_tool(name: &str, args: &Value, default_project: Option<&PathBuf>) ->
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
 		}
+		"polaris_switch_project" => {
+			let raw_project =
+				opt_str(args, "project").ok_or_else(|| anyhow::anyhow!("Missing required argument 'project'"))?;
+			let val = switch_project(
+				PathBuf::from(raw_project),
+				host,
+				port,
+				opt_bool(args, "scriptsOnly"),
+				opt_bool(args, "multiplex").unwrap_or(false),
+				opt_bool(args, "stopPrevious").unwrap_or(true),
+				opt_bool(args, "restart").unwrap_or(false),
+				opt_timeout_ms(args, 8),
+				default_project,
+			)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
 		unknown => anyhow::bail!("Unknown Polaris MCP tool: {unknown}"),
 	}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_project(
+	raw_project: PathBuf,
+	host_override: Option<String>,
+	port_override: Option<u16>,
+	scripts_only_override: Option<bool>,
+	multiplex: bool,
+	stop_previous: bool,
+	restart: bool,
+	timeout_ms: u64,
+	active_project: &mut Option<PathBuf>,
+) -> Result<Value> {
+	let resolved = project::resolve(raw_project)?;
+	if !resolved.exists() {
+		anyhow::bail!("Project file not found: {}", resolved.display());
+	}
+
+	let proj = Project::load(&resolved)?;
+	if !proj.is_place() {
+		anyhow::bail!("Cannot serve non-place project: {}", resolved.display());
+	}
+
+	Config::load_workspace(resolved.get_parent());
+	let config = Config::new();
+	let host = host_override.unwrap_or_else(|| proj.host.clone().unwrap_or_else(|| config.host.clone()));
+	let port = port_override.unwrap_or_else(|| proj.port.unwrap_or(config.port));
+	let scripts_only = scripts_only_override.unwrap_or(config.scripts_only);
+	let address = server::format_address(&host, port);
+
+	let target = client_util::TargetSession {
+		address: address.clone(),
+		project_header: Some(resolved.to_string_lossy().to_string()),
+		session_id: None,
+		pid: None,
+	};
+
+	// Option A: multiplex onto an already-running daemon on the target port (e.g. shared :8000)
+	if multiplex && !server::is_port_free(&host, port) {
+		let client = client_util::http_client(3000)?;
+		let reg_resp = client_util::with_headers(
+			client.post(format!("{address}/routes/register")).json(&json!({
+				"project": resolved,
+				"scriptsOnly": scripts_only_override,
+			})),
+			&target,
+		)
+		.send();
+
+		if let Ok(resp) = reg_resp {
+			if resp.status().is_success() {
+				*active_project = Some(resolved.clone());
+				let route: Value = resp.json().unwrap_or_else(|_| json!({}));
+				let status = client_util::fetch_daemon_status(&target);
+				return Ok(json!({
+					"ok": true,
+					"action": "mounted",
+					"project": resolved.to_string_lossy(),
+					"projectName": proj.name,
+					"host": host,
+					"port": port,
+					"address": address,
+					"route": route,
+					"studioConnected": status.as_ref().is_some_and(|s| !s.clients.is_empty()),
+					"scriptsOnly": scripts_only,
+				}));
+			}
+		}
+	}
+
+	// Check if already serving this exact project on the target port
+	if !restart {
+		if let Some((sid, existing)) = sessions::find_for_project(&resolved)? {
+			if existing.port == Some(port) {
+				if let Some(status) = client_util::fetch_daemon_status(&target) {
+					*active_project = Some(resolved.clone());
+					return Ok(json!({
+						"ok": true,
+						"action": "already_running",
+						"sessionId": sid,
+						"pid": existing.pid,
+						"project": resolved.to_string_lossy(),
+						"projectName": proj.name,
+						"host": host,
+						"port": port,
+						"address": address,
+						"studioConnected": !status.clients.is_empty(),
+						"placeId": status.place_id,
+						"scriptsOnly": status.scripts_only,
+					}));
+				}
+			}
+		}
+	}
+
+	let mut stopped_previous = false;
+
+	// Stop any serve daemon currently occupying the target port (never touches MCP)
+	if let Some((_, holder)) = sessions::find_by_port(port)? {
+		if stop::stop_session_safe(&holder) {
+			let _ = sessions::remove(&holder);
+			stopped_previous = true;
+		}
+	}
+
+	// Optionally stop the previously active project's serve daemon if switching projects
+	if stop_previous {
+		if let Some(ref prev_path) = *active_project {
+			if prev_path != &resolved {
+				if let Some((_, prev_session)) = sessions::find_for_project(prev_path)? {
+					if stop::stop_session_safe(&prev_session) {
+						let _ = sessions::remove(&prev_session);
+						stopped_previous = true;
+					}
+				}
+			}
+		}
+	}
+
+	// Wait briefly for the port to release after stopping the previous serve daemon
+	if stopped_previous {
+		let wait_deadline = Instant::now() + Duration::from_secs(3);
+		while Instant::now() < wait_deadline && !server::is_port_free(&host, port) {
+			thread::sleep(Duration::from_millis(100));
+		}
+	}
+
+	serve::spawn_detached_serve(&resolved, Some(&host), Some(port), scripts_only, false)?;
+
+	// Poll /status until the newly spawned serve daemon is accepting requests
+	let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(1500, 30_000));
+	let mut ready_status = None;
+	while Instant::now() < deadline {
+		if let Some(status) = client_util::fetch_daemon_status(&target) {
+			ready_status = Some(status);
+			break;
+		}
+		thread::sleep(Duration::from_millis(150));
+	}
+
+	let Some(status) = ready_status else {
+		return Ok(json!({
+			"ok": false,
+			"errorCode": "SERVE_START_TIMEOUT",
+			"project": resolved.to_string_lossy(),
+			"host": host,
+			"port": port,
+			"address": address,
+			"error": format!("Timed out waiting for polaris serve to start on {address}"),
+		}));
+	};
+
+	*active_project = Some(resolved.clone());
+	let session_info = sessions::find_for_project(&resolved)?.or_else(|| sessions::find_by_port(port).ok().flatten());
+
+	Ok(json!({
+		"ok": true,
+		"action": if stopped_previous { "switched" } else { "started" },
+		"sessionId": session_info.as_ref().map(|(id, _)| id.clone()),
+		"pid": session_info.as_ref().map(|(_, s)| s.pid),
+		"project": resolved.to_string_lossy(),
+		"projectName": proj.name,
+		"host": host,
+		"port": port,
+		"address": address,
+		"studioConnected": !status.clients.is_empty(),
+		"placeId": status.place_id,
+		"scriptsOnly": status.scripts_only,
+	}))
 }
 
 pub fn tool_definitions() -> Value {
@@ -374,14 +577,15 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_push",
-			"description": "One-shot push of local disk changes to the connected Roblox Studio session with Luau syntax pre-validation and Studio ACK.",
+			"description": "One-shot push of local disk changes to Studio with real Studio `loadstring` compilation check (catches >200 local register limit), SHA-256 sync verification (`inSync`, `mismatched`), and `IN_PLAY_MODE` safety block.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string" },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit", "description": "Target Studio mode (`edit` required; blocked with IN_PLAY_MODE during Playtest)" },
 					"scriptsOnly": { "type": "boolean", "description": "Only push Luau scripts; leave UI, PBR models and audio untouched" },
 					"dryRun": { "type": "boolean" },
-					"validate": { "type": "boolean", "default": true },
+					"validate": { "type": "boolean", "default": true, "description": "Validate syntax offline AND compile with real Studio loadstring before ACK" },
 					"force": { "type": "boolean" },
 					"timeout": { "type": "integer", "default": 15 }
 				}
@@ -503,6 +707,24 @@ pub fn tool_definitions() -> Value {
 					"timeout": { "type": "integer", "default": 20 }
 				}
 			}
+		},
+		{
+			"name": "polaris_switch_project",
+			"description": "Start, switch, or multiplex `polaris serve` to another project/port without touching `polaris mcp` or needing a manual terminal.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["project"],
+				"properties": {
+					"project": { "type": "string", "description": "Target project directory or default.project.json path" },
+					"port": { "type": "integer", "description": "Optional server port (defaults to project/polaris.toml port)" },
+					"host": { "type": "string", "description": "Optional host (defaults to localhost)" },
+					"scriptsOnly": { "type": "boolean", "description": "Serve in --scripts-only mode" },
+					"multiplex": { "type": "boolean", "default": false, "description": "Mount into an existing daemon on the target port via /routes/register instead of restarting" },
+					"stopPrevious": { "type": "boolean", "default": true, "description": "Safely stop previous serve daemon on port/project without touching polaris mcp" },
+					"restart": { "type": "boolean", "default": false, "description": "Force restart even if already serving this project on the target port" },
+					"timeout": { "type": "integer", "default": 8 }
+				}
+			}
 		}
 	])
 }
@@ -513,13 +735,15 @@ mod tests {
 
 	#[test]
 	fn mcp_initialize_and_tools_list_return_valid_jsonrpc() {
-		let init = handle_rpc_request(json!(1), "initialize", &json!({}), None);
+		let mut default_project = None;
+		let init = handle_rpc_request(json!(1), "initialize", &json!({}), &mut default_project);
 		assert!(init.error.is_none());
 		assert_eq!(init.result.unwrap()["serverInfo"]["name"], "polaris");
 
-		let tools = handle_rpc_request(json!(2), "tools/list", &json!({}), None);
+		let tools = handle_rpc_request(json!(2), "tools/list", &json!({}), &mut default_project);
 		assert!(tools.error.is_none());
 		let arr = tools.result.unwrap()["tools"].as_array().unwrap().clone();
-		assert!(arr.len() >= 10);
+		assert!(arr.len() >= 13);
+		assert!(arr.iter().any(|t| t["name"] == "polaris_switch_project"));
 	}
 }

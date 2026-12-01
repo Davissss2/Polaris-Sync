@@ -140,6 +140,8 @@ pub struct DaemonStatus {
 	#[serde(default)]
 	pub unsynced_changes: usize,
 	#[serde(default)]
+	pub pending_playtest_changes: usize,
+	#[serde(default)]
 	pub validation_errors: Vec<SyntaxIssue>,
 	#[serde(default)]
 	pub multi_project: bool,

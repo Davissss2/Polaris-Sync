@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-01
+
+### Added
+
+- Studio plugin port auto-scanner (`8000..8010`) with active project dropdown
+  (e.g. `SharkMarket :8003`, `Overgrown :8002`), one-click `Switch` button, and
+  automatic `PlaceId`/`GameId` port matching so workspaces using custom ports
+  in `polaris.toml` never hang on `localhost:8000`
+- Real Studio Luau VM compilation validation (`CompileCheckRequest` using
+  `loadstring`) inside `polaris_push(validate=true)` before ACK, catching
+  compiler limits such as `Out of local registers: exceeded limit 200` and
+  returning structured `compileErrors: [{ file, line, msg }]`
+- Live SHA-256 verification (`VerifySyncRequest` + pure-Luau `Sha256.luau`)
+  inside `polaris_push` comparing disk script hashes against live Studio
+  `script.Source`, returning `inSync`, `checkedScripts`, and `mismatched` and
+  auto-reconciling drifted scripts even when the file-watcher already ran
+- Dedicated `serve` PID tracking (`~/.polaris/polaris-serve.pid`), safe
+  `polaris serve stop [--port <P>|--all]` command that never terminates
+  `polaris mcp`, and MCP tool `polaris_switch_project` to start, switch, or
+  multiplex projects without manual terminals
+- Playtest deferred write queue: disk edits made during Playtest are queued on
+  the daemon (`pendingPlaytestChanges`) and flushed automatically to Studio on
+  return to Edit, paired with persistent `Auto-connect` (2s silent retry) and
+  Playtest bridge port auto-discovery
+- Compact dockable Studio `DockWidget` (docked right by default, never a
+  blocking centered viewport popup) with status badge, project/port selector,
+  persistent `Auto-connect` toggle, `Force Push` button, and recent sync log
+- Explicit `mode = "edit" | "server" | "client"` guards on `polaris_exec` and
+  `polaris_push`, blocking architecture/edit mutations during Playtest with
+  structured `errorCode: "IN_PLAY_MODE"` (and `"NOT_IN_PLAY_MODE"` for Playtest
+  exec in Edit mode)
+
 ## [0.1.6] - 2026-11-27
 
 ### Fixed

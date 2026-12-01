@@ -228,3 +228,83 @@ fn asset_audit_detects_broken_temp_legacy_and_merges_studio_checks() {
 	);
 	assert!(report.issues.iter().any(|i| i.kind == "studio_inaccessible"));
 }
+
+#[test]
+fn queue_defers_disk_changes_during_playtest_and_flushes_on_return_to_edit() {
+	let queue = Queue::new();
+	queue.subscribe_with_role(1, "EditDM", "edit").unwrap();
+	assert!(!queue.is_in_playtest());
+
+	// Playtest starts: server bridge subscribes
+	queue.subscribe_with_role(2, "ServerPlaytest", "server").unwrap();
+	assert!(queue.is_in_playtest());
+
+	// Disk edit arrives during Playtest -> must be deferred, not sent to paused Edit DM
+	let mut changes = Changes::new();
+	changes.add(Snapshot::new().with_name("Combat").with_class("ModuleScript"), rbx_dom_weak::types::Ref::new());
+	queue.push(polaris::server::SyncChanges(changes), None).unwrap();
+
+	assert_eq!(queue.pending_playtest_changes(), 1);
+
+	// Playtest ends -> server bridge unsubscribes -> deferred changes flush to Edit DM
+	queue.unsubscribe(2).unwrap();
+	assert!(!queue.is_in_playtest());
+	assert_eq!(queue.pending_playtest_changes(), 0);
+
+	let delivered = queue.get(1).unwrap();
+	assert!(matches!(delivered, Some(polaris::server::Message::SyncChanges(_))));
+}
+
+#[test]
+fn kill_serve_process_never_kills_current_or_mcp_process() {
+	let self_pid = std::process::id();
+	assert!(polaris::util::is_mcp_process(self_pid));
+	assert!(!polaris::util::kill_serve_process(self_pid));
+}
+
+#[test]
+fn compile_check_and_verify_sync_messages_serialize_with_expected_keys() {
+	let compile_msg = polaris::server::Message::CompileCheckRequest(polaris::server::CompileCheckRequest {
+		request_id: String::from("req-compile"),
+		scripts: vec![polaris::server::CompileCheckScript {
+			file: String::from("src/UIController.luau"),
+			source: String::from("local x = 1\nreturn x"),
+		}],
+	});
+	let compile_json = serde_json::to_value(&compile_msg).unwrap();
+	assert_eq!(compile_json["CompileCheckRequest"]["requestId"], "req-compile");
+	assert_eq!(compile_json["CompileCheckRequest"]["scripts"][0]["file"], "src/UIController.luau");
+
+	let verify_msg = polaris::server::Message::VerifySyncRequest(polaris::server::VerifySyncRequest {
+		request_id: String::from("req-verify"),
+		scripts: vec![polaris::server::VerifySyncEntry {
+			id: rbx_dom_weak::types::Ref::new(),
+			file: String::from("src/Main.server.luau"),
+			path: String::from("ServerScriptService.Main"),
+			disk_hash: sha256_source("print('ok')"),
+		}],
+		validate: true,
+	});
+	let verify_json = serde_json::to_value(&verify_msg).unwrap();
+	assert_eq!(verify_json["VerifySyncRequest"]["requestId"], "req-verify");
+	assert_eq!(verify_json["VerifySyncRequest"]["validate"], true);
+	assert_eq!(
+		verify_json["VerifySyncRequest"]["scripts"][0]["diskHash"],
+		sha256_source("print('ok')")
+	);
+}
+
+#[test]
+fn cli_parses_serve_stop_and_push_mode() {
+	use clap::Parser;
+	use polaris::cli::Cli;
+
+	assert!(Cli::try_parse_from(["polaris", "serve"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "serve", "."]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "serve", "default.project.json", "--port", "8003"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "serve", "stop"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "serve", "stop", "--port", "8003"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "serve", "stop", "--all"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "push", "--mode", "edit"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "push", "--mode", "server"]).is_ok());
+}

@@ -235,7 +235,20 @@ function Client:sendHeartbeat(mode: string, inPlaytest: boolean, teamCreate: boo
 		teamCreate = teamCreate,
 		placeId = game.PlaceId,
 		gameId = game.GameId,
-	})
+	}, 4)
+end
+
+function Client:forcePush(validate: boolean?): Promise.TypedPromise<{ [string]: any }>
+	local url = self:getUrl("push")
+
+	return Http.postJson(url, {
+		forceFull = true,
+		validate = validate ~= false,
+		mode = "edit",
+		timeoutMs = 15000,
+	}, 20):andThen(function(response)
+		return response:decode()
+	end)
 end
 
 return Client

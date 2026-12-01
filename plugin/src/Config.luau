@@ -44,9 +44,9 @@ local DEFAULTS = {
 	Host = "localhost",
 	Port = 8000,
 	Token = "",
-	-- Connecting an unbound project stays a conscious decision; bound projects
-	-- whose placeIds/gameId match this place connect automatically via AutoConnectBound
-	AutoConnect = false,
+	-- Auto-connect silently retries every 2s on startup and after Play <-> Edit
+	-- transitions so the developer never needs to click Connect manually.
+	AutoConnect = true,
 	AutoConnectBound = true,
 	AutoReconnect = true,
 	LiveHydrate = true,

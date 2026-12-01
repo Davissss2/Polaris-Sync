@@ -121,6 +121,56 @@ pub fn kill_process(pid: u32) {
 		.ok();
 }
 
+/// Best-effort check to detect whether `pid` is a `polaris mcp` server process.
+/// Used to guarantee `polaris serve stop`, `polaris stop`, and MCP project switching
+/// never accidentally terminate an active MCP server sharing the `polaris` binary.
+pub fn is_mcp_process(pid: u32) -> bool {
+	if pid == std::process::id() {
+		return true;
+	}
+
+	#[cfg(target_os = "windows")]
+	{
+		use std::os::windows::process::CommandExt;
+		let script = format!(
+			"$p = Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\" -ErrorAction SilentlyContinue; \
+			 if ($p -and $p.CommandLine) {{ Write-Output $p.CommandLine }}"
+		);
+		let output = Command::new("powershell.exe")
+			.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+			.creation_flags(0x0800_0000)
+			.output();
+		if let Ok(output) = output {
+			let cmd = String::from_utf8_lossy(&output.stdout).to_lowercase();
+			return cmd.split_whitespace().any(|tok| tok == "mcp");
+		}
+		false
+	}
+
+	#[cfg(not(target_os = "windows"))]
+	{
+		if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+			let cmd = String::from_utf8_lossy(&raw).to_lowercase();
+			return cmd.split('\0').any(|tok| tok == "mcp");
+		}
+		if let Ok(output) = Command::new("ps").args(["-p", &pid.to_string(), "-o", "args="]).output() {
+			let cmd = String::from_utf8_lossy(&output.stdout).to_lowercase();
+			return cmd.split_whitespace().any(|tok| tok == "mcp");
+		}
+		false
+	}
+}
+
+/// Kills a `polaris serve` process while refusing to touch the current process
+/// or any `polaris mcp` server process.
+pub fn kill_serve_process(pid: u32) -> bool {
+	if pid == std::process::id() || is_mcp_process(pid) {
+		return false;
+	}
+	kill_process(pid);
+	true
+}
+
 pub fn process_exists(pid: u32) -> bool {
 	#[cfg(not(target_os = "windows"))]
 	{

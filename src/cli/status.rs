@@ -73,6 +73,7 @@ pub struct StatusReport {
 	pub clients: Vec<String>,
 	pub pending_consent: Option<Pending>,
 	pub unsynced_changes: usize,
+	pub pending_playtest_changes: usize,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub validation_errors: Vec<SyntaxIssue>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -236,6 +237,7 @@ pub fn collect_status(
 		}
 	};
 	let unsynced_changes = daemon_status.as_ref().map_or(0, |s| s.unsynced_changes);
+	let pending_playtest_changes = daemon_status.as_ref().map_or(0, |s| s.pending_playtest_changes);
 	let place_id_mismatch = place_match == "mismatch";
 
 	Ok(StatusReport {
@@ -269,6 +271,7 @@ pub fn collect_status(
 		clients,
 		pending_consent,
 		unsynced_changes,
+		pending_playtest_changes,
 		validation_errors,
 		warnings,
 	})

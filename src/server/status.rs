@@ -39,6 +39,7 @@ struct Status {
 	scripts_only: bool,
 	validate_luau: bool,
 	unsynced_changes: usize,
+	pending_playtest_changes: usize,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	validation_errors: Vec<SyntaxIssue>,
 	multi_project: bool,
@@ -75,6 +76,7 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 	let scripts_only = core.scripts_only();
 	let validate_luau = core.validate_luau();
 	let unsynced_changes = queue.unsynced_count();
+	let pending_playtest_changes = core.pending_playtest_changes();
 	let validation_errors = core.validation_errors();
 
 	let (project_name, project_path, bound_game_id, bound_place_ids) = {
@@ -104,6 +106,7 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 		scripts_only,
 		validate_luau,
 		unsynced_changes,
+		pending_playtest_changes,
 		validation_errors,
 		multi_project: route_count > 1,
 		route_count,

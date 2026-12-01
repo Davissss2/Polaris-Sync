@@ -22,6 +22,8 @@ pub struct ExecLog {
 pub struct ExecResult {
 	pub request_id: String,
 	pub ok: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub error_code: Option<String>,
 	#[serde(default)]
 	pub result: Value,
 	#[serde(default)]

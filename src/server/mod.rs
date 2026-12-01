@@ -45,6 +45,8 @@ pub enum Message {
 	SavePlaceRequest(SavePlaceRequest),
 	InspectFileRequest(InspectFileRequest),
 	SyncAckRequest(SyncAckRequest),
+	CompileCheckRequest(CompileCheckRequest),
+	VerifySyncRequest(VerifySyncRequest),
 }
 
 impl Message {
@@ -118,6 +120,37 @@ pub struct InspectFileRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SyncAckRequest {
 	pub request_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileCheckScript {
+	pub file: String,
+	pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileCheckRequest {
+	pub request_id: String,
+	pub scripts: Vec<CompileCheckScript>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifySyncEntry {
+	pub id: Ref,
+	pub file: String,
+	pub path: String,
+	pub disk_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifySyncRequest {
+	pub request_id: String,
+	pub scripts: Vec<VerifySyncEntry>,
+	pub validate: bool,
 }
 
 #[derive(Deserialize, Debug)]

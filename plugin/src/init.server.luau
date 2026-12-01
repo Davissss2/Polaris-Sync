@@ -15,20 +15,64 @@ if RunService:IsRunning() then
 	local Executor = require(script.Executor)
 
 	local role = if RunService:IsServer() then "server" else "client"
-	local client = Client.new(Config:get("Host"), Config:get("Port"), Config:get("Https"))
+	local host = Config:get("Host")
+	local preferredPort = Config:get("Port")
+	local https = Config:get("Https")
 	local executor = Executor.new()
 	local running = true
+	local activeClient: any = nil
 
 	plugin.Unloading:Connect(function()
 		running = false
-		if client.isSubscribed then
+		if activeClient and activeClient.isSubscribed then
 			pcall(function()
-				client:unsubscribe()
+				activeClient:unsubscribe()
 			end)
 		end
 	end)
 
+	local function resolvePlaytestClient(): any?
+		-- Try configured port first, then scan 8000..8010 so Playtest bridges
+		-- find servers started with workspace polaris.toml ports (e.g. :8003).
+		local candidates = { preferredPort }
+		for p = 8000, 8010 do
+			if p ~= preferredPort then
+				table.insert(candidates, p)
+			end
+		end
+
+		local fallbackClient: any = nil
+		for _, port in candidates do
+			local probe = Client.new(host, port, https)
+			local ok, details = pcall(function()
+				return probe:fetchDetails(1.0):expect()
+			end)
+			if ok and details then
+				local placeMatch = details.placeIds ~= nil
+					and game.PlaceId ~= 0
+					and table.find(details.placeIds, game.PlaceId) ~= nil
+				local gameMatch = details.gameId ~= nil
+					and game.GameId ~= 0
+					and details.gameId == game.GameId
+				if placeMatch or gameMatch or port == preferredPort then
+					return probe
+				end
+				if not fallbackClient then
+					fallbackClient = probe
+				end
+			end
+		end
+
+		return fallbackClient
+	end
+
 	task.spawn(function()
+		local client = resolvePlaytestClient()
+		if not client or not running then
+			return
+		end
+		activeClient = client
+
 		local ok = pcall(function()
 			client:subscribe(role, false):expect()
 		end)

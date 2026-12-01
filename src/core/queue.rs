@@ -14,6 +14,7 @@ use crate::{
 	argon_warn,
 	config::Config,
 	constants::{MAX_QUEUED_MESSAGES, QUEUE_TIMEOUT},
+	core::changes::Changes,
 	server::{self, Message},
 };
 
@@ -65,6 +66,8 @@ pub struct Queue {
 	queues: RwLock<HashMap<u32, Channel>>,
 	listeners: RwLock<Vec<Listener>>,
 	unsynced_changes: RwLock<usize>,
+	/// Disk changes made while Studio is in Playtest; flushed automatically on return to Edit.
+	playtest_deferred: RwLock<Vec<Changes>>,
 }
 
 impl Queue {
@@ -73,6 +76,7 @@ impl Queue {
 			queues: RwLock::new(HashMap::new()),
 			listeners: RwLock::new(Vec::new()),
 			unsynced_changes: RwLock::new(0),
+			playtest_deferred: RwLock::new(Vec::new()),
 		}
 	}
 
@@ -94,13 +98,27 @@ impl Queue {
 		}
 
 		let message: Message = message.into();
-		let mut did_push = false;
+		let defer_for_playtest = matches!(&message, Message::SyncChanges(_)) && self.is_in_playtest();
+
+		if defer_for_playtest {
+			if let Message::SyncChanges(server::SyncChanges(ref changes)) = message {
+				write!(self.playtest_deferred).push(changes.clone());
+			}
+		}
+
+		let mut did_push = defer_for_playtest;
 		let mut failed = Vec::new();
 
 		for listener in read!(self.listeners).iter() {
 			// Playtest server/client bridges only handle ExecuteCode routed by role,
 			// never regular DataModel SyncChanges.
 			if !listener.is_internal && listener.role != "edit" {
+				continue;
+			}
+
+			// While Studio is in Playtest, defer SyncChanges for Edit listeners until
+			// Playtest ends so edits apply cleanly on return to Edit.
+			if defer_for_playtest && !listener.is_internal {
 				continue;
 			}
 
@@ -250,6 +268,11 @@ impl Queue {
 
 		if role == "edit" {
 			*write!(self.unsynced_changes) = 0;
+			if !self.is_in_playtest() {
+				self.flush_playtest_deferred();
+			}
+		} else if role == "server" || role == "client" {
+			self.set_all_edit_playtest(true);
 		}
 
 		Ok(())
@@ -289,8 +312,19 @@ impl Queue {
 			bail!("Not subscribed")
 		}
 
+		let was_play_bridge = {
+			let listeners = self.listeners.read().unwrap();
+			listeners
+				.iter()
+				.any(|l| l.id == id && !l.is_internal && (l.role == "server" || l.role == "client"))
+		};
+
 		write!(self.listeners).retain(|listener| listener.id != id);
 		write!(self.queues).remove(&id);
+
+		if was_play_bridge && !self.has_playtest_bridge_locked() {
+			self.set_all_edit_playtest(false);
+		}
 
 		Ok(())
 	}
@@ -322,6 +356,88 @@ impl Queue {
 				listener.last_seen.store(now_ms(), Ordering::Relaxed);
 			}
 		}
+		drop(listeners);
+
+		if !in_playtest && !self.has_playtest_bridge_locked() {
+			self.flush_playtest_deferred();
+		}
+	}
+
+	/// Marks all attached `"edit"` listeners as in/out of Playtest and flushes
+	/// queued disk edits automatically when returning to Edit mode.
+	pub fn set_all_edit_playtest(&self, in_playtest: bool) {
+		let now = now_ms();
+		{
+			let listeners = self.listeners.read().unwrap();
+			for listener in listeners.iter() {
+				if !listener.is_internal && listener.role == "edit" {
+					listener.in_playtest.store(in_playtest, Ordering::Relaxed);
+					listener.last_seen.store(now, Ordering::Relaxed);
+				}
+			}
+		}
+
+		if !in_playtest {
+			self.flush_playtest_deferred();
+		}
+	}
+
+	fn has_playtest_bridge_locked(&self) -> bool {
+		let listeners = self.listeners.read().unwrap();
+		listeners
+			.iter()
+			.any(|l| !l.is_internal && (l.role == "server" || l.role == "client"))
+	}
+
+	/// Returns true when Studio is currently running a Playtest (either a
+	/// server/client bridge is attached or an edit listener reported playtest).
+	pub fn is_in_playtest(&self) -> bool {
+		self.prune();
+		let listeners = self.listeners.read().unwrap();
+		listeners.iter().any(|l| {
+			!l.is_internal
+				&& (l.role == "server"
+					|| l.role == "client"
+					|| (l.role == "edit" && l.in_playtest.load(Ordering::Relaxed)))
+		})
+	}
+
+	/// Number of individual disk changes currently queued while Studio is in Playtest.
+	pub fn pending_playtest_changes(&self) -> usize {
+		self.playtest_deferred
+			.read()
+			.unwrap()
+			.iter()
+			.map(Changes::total)
+			.sum()
+	}
+
+	/// Flushes all disk changes queued during Playtest to connected `"edit"` listeners.
+	pub fn flush_playtest_deferred(&self) -> usize {
+		let batches: Vec<Changes> = {
+			let mut deferred = write!(self.playtest_deferred);
+			if deferred.is_empty() {
+				return 0;
+			}
+			std::mem::take(&mut *deferred)
+		};
+
+		let mut merged = Changes::new();
+		for batch in batches {
+			merged.extend(batch);
+		}
+		let total = merged.total();
+		if total == 0 {
+			return 0;
+		}
+
+		let delivered = self.push_to_role(server::SyncChanges(merged.clone()), "edit").unwrap_or(false);
+		if !delivered {
+			// No edit client ready yet; keep the merged batch queued for when Edit reconnects.
+			write!(self.playtest_deferred).push(merged);
+			return 0;
+		}
+		total
 	}
 
 	pub fn touch(&self, id: u32) {
@@ -342,6 +458,8 @@ impl Queue {
 		let now = now_ms();
 		let mut dead = Vec::new();
 
+		let mut dropped_play_bridge = false;
+
 		self.listeners.write().unwrap().retain(|listener| {
 			let idle = now.saturating_sub(listener.last_seen.load(Ordering::Relaxed));
 			let limit = if listener.in_playtest.load(Ordering::Relaxed) {
@@ -352,6 +470,9 @@ impl Queue {
 			let alive = listener.is_internal || idle <= limit;
 
 			if !alive {
+				if !listener.is_internal && (listener.role == "server" || listener.role == "client") {
+					dropped_play_bridge = true;
+				}
 				dead.push(listener.id);
 			}
 
@@ -366,6 +487,11 @@ impl Queue {
 
 		for id in dead {
 			queues.remove(&id);
+		}
+		drop(queues);
+
+		if dropped_play_bridge && !self.has_playtest_bridge_locked() {
+			self.set_all_edit_playtest(false);
 		}
 	}
 

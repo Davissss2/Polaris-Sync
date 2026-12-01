@@ -58,6 +58,7 @@ async fn main(
 			return HttpResponse::NotFound().json(ExecResult {
 				request_id: String::new(),
 				ok: false,
+				error_code: Some(String::from("PROJECT_NOT_FOUND")),
 				result: serde_json::Value::Null,
 				logs: Vec::new(),
 				error: Some(err),
@@ -74,6 +75,7 @@ async fn main(
 			return HttpResponse::BadRequest().json(ExecResult {
 				request_id: String::new(),
 				ok: false,
+				error_code: Some(String::from("INVALID_MODE")),
 				result: serde_json::Value::Null,
 				logs: Vec::new(),
 				error: Some(format!(
@@ -97,6 +99,7 @@ async fn main(
 			return HttpResponse::BadRequest().json(ExecResult {
 				request_id: String::new(),
 				ok: false,
+				error_code: Some(String::from("LUAU_SYNTAX_ERROR")),
 				result: serde_json::Value::Null,
 				logs: Vec::new(),
 				error: Some(format!("Luau syntax error before execution: {msg}")),
@@ -108,23 +111,57 @@ async fn main(
 	}
 
 	let queue = core.queue();
+
+	// Explicit Edit vs Play guard: refuse mutating/running `edit` code during Playtest
+	if mode == "edit" && core.is_in_play_mode() {
+		return HttpResponse::Conflict().json(ExecResult {
+			request_id: String::new(),
+			ok: false,
+			error_code: Some(String::from("IN_PLAY_MODE")),
+			result: serde_json::Value::Null,
+			logs: Vec::new(),
+			error: Some(String::from(
+				"Studio is currently in Playtest mode. Refusing to execute 'edit' mode code during Playtest; pass mode='server' or mode='client', or stop Playtest first.",
+			)),
+			traceback: None,
+			mode,
+			duration_ms: 0,
+		});
+	}
+
 	if !queue.has_client_with_role(&mode) {
+		if (mode == "server" || mode == "client") && queue.has_client_with_role("edit") && !core.is_in_play_mode() {
+			return HttpResponse::Conflict().json(ExecResult {
+				request_id: String::new(),
+				ok: false,
+				error_code: Some(String::from("NOT_IN_PLAY_MODE")),
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(format!(
+					"Studio is in Edit mode, not Playtest. Start Playtest before running mode='{mode}', or use mode='edit'."
+				)),
+				traceback: None,
+				mode,
+				duration_ms: 0,
+			});
+		}
+
 		let hint = if mode == "edit" {
 			"No Studio editor connected to this session. Connect the Polaris plugin in Studio first."
 		} else {
 			"No Playtest bridge connected for this mode. Start Playtest in Studio first."
 		};
-		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
-			"requestId": "",
-			"ok": false,
-			"errorCode": "STUDIO_NOT_CONNECTED",
-			"result": null,
-			"logs": [],
-			"error": hint,
-			"traceback": null,
-			"mode": mode,
-			"durationMs": 0
-		}));
+		return HttpResponse::ServiceUnavailable().json(ExecResult {
+			request_id: String::new(),
+			ok: false,
+			error_code: Some(String::from("STUDIO_NOT_CONNECTED")),
+			result: serde_json::Value::Null,
+			logs: Vec::new(),
+			error: Some(hint.to_owned()),
+			traceback: None,
+			mode,
+			duration_ms: 0,
+		});
 	}
 
 	let wait_for_result = request.wait.unwrap_or(true);
@@ -162,6 +199,7 @@ async fn main(
 			return HttpResponse::ServiceUnavailable().json(ExecResult {
 				request_id: String::new(),
 				ok: false,
+				error_code: Some(String::from("STUDIO_NOT_CONNECTED")),
 				result: serde_json::Value::Null,
 				logs: Vec::new(),
 				error: Some(format!("No Studio client available in '{mode}' mode")),
@@ -177,6 +215,7 @@ async fn main(
 			return HttpResponse::InternalServerError().json(ExecResult {
 				request_id: String::new(),
 				ok: false,
+				error_code: None,
 				result: serde_json::Value::Null,
 				logs: Vec::new(),
 				error: Some(err.to_string()),
@@ -202,6 +241,7 @@ async fn main(
 			Ok(Err(err)) => HttpResponse::GatewayTimeout().json(ExecResult {
 				request_id: req_id,
 				ok: false,
+				error_code: Some(String::from("EXEC_TIMEOUT")),
 				result: serde_json::Value::Null,
 				logs: Vec::new(),
 				error: Some(err.to_string()),
@@ -212,6 +252,7 @@ async fn main(
 			Err(err) => HttpResponse::InternalServerError().json(ExecResult {
 				request_id: req_id,
 				ok: false,
+				error_code: None,
 				result: serde_json::Value::Null,
 				logs: Vec::new(),
 				error: Some(err.to_string()),
@@ -224,6 +265,7 @@ async fn main(
 		HttpResponse::Ok().json(ExecResult {
 			request_id: String::new(),
 			ok: true,
+			error_code: None,
 			result: serde_json::Value::Null,
 			logs: Vec::new(),
 			error: None,
