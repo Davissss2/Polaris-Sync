@@ -4,6 +4,7 @@ local Polaris = script:FindFirstAncestor("Polaris")
 
 local Util = require(Polaris.Util)
 local Log = require(Polaris.Log)
+local Place = require(Polaris.Place)
 
 export type Level = "Place" | "Game" | "Global"
 export type Setting =
@@ -67,9 +68,22 @@ local DEFAULTS = {
 	OverridePackages = true,
 }
 
+local function computePlaceConfigKey(): string
+	if game.PlaceId ~= 0 then
+		return "PolarisConfigPlace_" .. game.PlaceId
+	end
+	local raw = tostring(Place.Name or "")
+	local stripped = raw:gsub("%.rbxlx$", ""):gsub("%.rbxl$", "")
+	local clean = stripped:lower():gsub("[^%w_%-]", "_")
+	if clean ~= "" and clean ~= "place1" and clean ~= "baseplate" then
+		return "PolarisConfigLocal_" .. clean
+	end
+	return "PolarisConfigPlace_0"
+end
+
 local CONFIGS_ORDERED = { "Place", "Game", "Global" }
 local CONFIGS = {
-	Place = "PolarisConfigPlace_" .. game.PlaceId,
+	Place = computePlaceConfigKey(),
 	Game = "PolarisConfigGame_" .. game.GameId,
 	Global = "PolarisConfigGlobal",
 }
@@ -155,7 +169,11 @@ function Config:set(setting, value, level)
 	end
 
 	value = Util.cast(value, type(default))
-	config[setting] = if value == default then nil else value
+	-- Only drop a Place/Game override when it equals the value inherited from
+	-- lower scopes; otherwise setting Place Port=8000 when Global Port=8004
+	-- would fall through to Global instead of staying isolated to this Studio.
+	local inherited = if level == "Global" then default else self:get(setting, level)
+	config[setting] = if value == inherited then nil else value
 
 	if self.__callbacks[setting] then
 		for _, callback in self.__callbacks[setting] do

@@ -89,6 +89,10 @@ impl Router {
 		self.routes.read().unwrap().first().map(|r| r.core.clone())
 	}
 
+	pub fn all_cores(&self) -> Vec<Arc<Core>> {
+		self.routes.read().unwrap().iter().map(|r| r.core.clone()).collect()
+	}
+
 	pub fn register_client(&self, client_id: u32, core: &Arc<Core>) {
 		let project_path = core.project().path.clone();
 		let key = route_key(&project_path);

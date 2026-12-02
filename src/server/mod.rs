@@ -26,6 +26,7 @@ mod snapshot;
 mod status;
 mod stop;
 mod subscribe;
+mod switch;
 mod sync_ops;
 mod unsubscribe;
 mod write;
@@ -47,6 +48,7 @@ pub enum Message {
 	SyncAckRequest(SyncAckRequest),
 	CompileCheckRequest(CompileCheckRequest),
 	VerifySyncRequest(VerifySyncRequest),
+	SwitchServer(SwitchServer),
 }
 
 impl Message {
@@ -153,6 +155,24 @@ pub struct VerifySyncRequest {
 	pub validate: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchServer {
+	pub host: String,
+	pub port: u16,
+	pub nonce: u64,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub place_ids: Vec<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub game_id: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub place_name: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub from_port: Option<u16>,
+	#[serde(default)]
+	pub force: bool,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthRequest {
@@ -225,6 +245,7 @@ impl Server {
 				.service(sync_ops::rpc_snapshot_result)
 				.service(sync_ops::heartbeat)
 				.service(open::main)
+				.service(switch::main)
 				.service(stop::main)
 				.service(home::main)
 				.default_service(web::to(Self::default_redirect))
@@ -235,12 +256,13 @@ impl Server {
 
 		// On Windows, Roblox Studio connecting to `localhost` may resolve ::1
 		// (IPv6) even when the project config binds `127.0.0.1` (IPv4), and
-		// vice versa. Bind the complementary loopback socket when available.
-		if self.host == "127.0.0.1" {
+		// vice versa. Always bind both loopback sockets when available.
+		if self.host == "127.0.0.1" || self.host == "localhost" {
 			if let Ok(v6) = TcpListener::bind(("::1", self.port)) {
 				server = server.listen(v6)?;
 			}
-		} else if self.host == "::1" {
+		}
+		if self.host == "::1" || self.host == "localhost" {
 			if let Ok(v4) = TcpListener::bind(("127.0.0.1", self.port)) {
 				server = server.listen(v4)?;
 			}

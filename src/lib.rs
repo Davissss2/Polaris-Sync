@@ -15,6 +15,7 @@ pub mod integration;
 pub mod logger;
 pub mod luau_check;
 pub mod middleware;
+pub mod plugin_target;
 pub mod program;
 pub mod project;
 pub mod resolution;

@@ -14,7 +14,7 @@ use crate::util;
 mod audit_assets;
 mod build;
 mod check;
-mod client_util;
+pub(crate) mod client_util;
 mod config;
 mod consent;
 mod debug;
@@ -35,6 +35,7 @@ mod sourcemap;
 mod status;
 mod stop;
 mod studio;
+mod switch_port;
 mod sync_file;
 mod workspace;
 
@@ -163,6 +164,7 @@ impl Cli {
 			Commands::Sourcemap(command) => command.main(),
 			Commands::Stop(command) => command.main(),
 			Commands::Studio(command) => command.main(),
+			Commands::SwitchPort(command) => command.main(),
 			Commands::Debug(command) => command.main(),
 			Commands::Exec(command) => command.main(),
 			Commands::Consent(command) => command.main(),
@@ -194,6 +196,7 @@ pub enum Commands {
 	Sourcemap(sourcemap::Sourcemap),
 	Stop(stop::Stop),
 	Studio(studio::Studio),
+	SwitchPort(switch_port::SwitchPort),
 	Debug(debug::Debug),
 	Exec(exec::Exec),
 	Consent(consent::Consent),

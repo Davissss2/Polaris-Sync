@@ -1,3 +1,5 @@
+local HttpService = game:GetService("HttpService")
+
 local Polaris = script:FindFirstAncestor("Polaris")
 
 local Promise = require(Polaris.Packages.Promise)
@@ -37,7 +39,8 @@ end
 function Client:fetchDetails(timeoutSeconds: number?): Promise.TypedPromise<Types.Project>
 	Log.trace("Client request: details")
 
-	local url = self:getUrl(`details?placeId={game.PlaceId}&gameId={game.GameId}`)
+	local encodedName = HttpService:UrlEncode(self.placeName or "")
+	local url = self:getUrl(`details?placeId={game.PlaceId}&gameId={game.GameId}&placeName={encodedName}`)
 
 	return Http.get(url, timeoutSeconds or 2.5):andThen(function(response)
 		return response:decode()

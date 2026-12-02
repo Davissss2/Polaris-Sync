@@ -7,6 +7,7 @@ local Promise = require(Polaris.Packages.Promise)
 local Client = require(Polaris.Client)
 local Config = require(Polaris.Config)
 local Log = require(Polaris.Log)
+local Place = require(Polaris.Place)
 local Util = require(Polaris.Util)
 local Types = require(Polaris.Types)
 local Watcher = require(Polaris.Watcher)
@@ -23,6 +24,67 @@ local Error = require(script.Error)
 
 local SYNCBACK_RATE = 0.5
 local SYNCBACK_DEBOUNCE = 0.1
+
+local function normalizePlaceName(name: string?): string
+	if type(name) ~= "string" then
+		return ""
+	end
+	local s = name:match("^%s*(.-)%s*$") or ""
+	s = s:gsub("%.rbxlx$", ""):gsub("%.rbxl$", "")
+	return (s:match("^%s*(.-)%s*$") or ""):lower()
+end
+
+local function matchesTargetPlace(data: Types.SwitchServer, currentPort: number): boolean
+	local hasScope = false
+
+	if data.placeIds and #data.placeIds > 0 then
+		hasScope = true
+		if game.PlaceId == 0 or not table.find(data.placeIds, game.PlaceId) then
+			return false
+		end
+	end
+
+	if data.gameId and data.gameId ~= 0 then
+		hasScope = true
+		if game.GameId == 0 or data.gameId ~= game.GameId then
+			return false
+		end
+	end
+
+	if type(data.placeName) == "string" and data.placeName ~= "" then
+		hasScope = true
+		local expected = normalizePlaceName(data.placeName)
+		local actual = normalizePlaceName(Place.Name)
+		if
+			expected ~= ""
+			and (
+				actual == ""
+				or (
+					actual ~= expected
+					and not string.find(actual, expected, 1, true)
+					and not string.find(expected, actual, 1, true)
+				)
+			)
+		then
+			return false
+		end
+	end
+
+	if type(data.fromPort) == "number" then
+		hasScope = true
+		if data.fromPort ~= currentPort then
+			return false
+		end
+	end
+
+	-- Connected Studio windows never jump on unscoped non-forced broadcasts so
+	-- opening a second Studio project cannot hijack an already-connected window.
+	if not hasScope and data.force ~= true then
+		return false
+	end
+
+	return true
+end
 
 local function parseCompileError(file: string, rawErr: any): { file: string, line: number, msg: string }
 	local errStr = tostring(rawErr or "Luau compile error")
@@ -76,6 +138,7 @@ function Core.new(host: string?, port: string?)
 	self.__sync = function(_kind: Types.MessageKind, _data: any) end
 	self.__syncLog = function(_dir: string, _items: { string }) end
 	self.__progress = function(_state: "Synced" | "Syncing" | "Error", _detail: any) end
+	self.__switchServer = function(_data: Types.SwitchServer) end
 
 	self:__handleOpenInEditor(Config:get("OpenInEditor"))
 
@@ -248,6 +311,16 @@ function Core:onProgress(callback: (state: "Synced" | "Syncing" | "Error", detai
 		end
 
 		return callback(state, detail)
+	end
+end
+
+function Core:onSwitchServer(callback: (data: Types.SwitchServer) -> ())
+	self.__switchServer = function(data)
+		if self.status == Core.Status.Disconnecting then
+			return
+		end
+
+		return callback(data)
 	end
 end
 
@@ -476,6 +549,11 @@ function Core:__startSyncLoop()
 						ok = true,
 						acknowledged = true,
 					}):catch(function() end)
+				end
+			elseif kind == "SwitchServer" then
+				if matchesTargetPlace(data, self.client.port) then
+					self.__switchServer(data)
+					return resolve()
 				end
 			elseif kind == "Disconnect" then
 				reject(Error.new(Error.Disconnected, data.message))

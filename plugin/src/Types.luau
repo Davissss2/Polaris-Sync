@@ -55,6 +55,17 @@ export type Changes = {
 	removals: { Ref | Instance },
 }
 
+export type PluginTarget = {
+	host: string,
+	port: number,
+	nonce: number,
+	placeIds: { number }?,
+	gameId: number?,
+	placeName: string?,
+	fromPort: number?,
+	force: boolean?,
+}
+
 export type Project = {
 	name: string,
 	version: string,
@@ -62,6 +73,10 @@ export type Project = {
 	placeIds: { number },
 	rootRefs: { Ref },
 	scriptsOnly: boolean?,
+	occupied: boolean?,
+	connectedClient: string?,
+	redirectOnly: boolean?,
+	pluginTarget: PluginTarget?,
 }
 
 export type DiscoveredServer = {
@@ -70,7 +85,11 @@ export type DiscoveredServer = {
 	placeIds: { number },
 	gameId: number?,
 	scriptsOnly: boolean?,
+	occupied: boolean?,
+	connectedClient: string?,
 	isBoundMatch: boolean,
+	isBoundMismatch: boolean?,
+	isNameMatch: boolean?,
 	label: string,
 }
 
@@ -95,6 +114,7 @@ export type Message =
 	| SyncAckRequest
 	| CompileCheckRequest
 	| VerifySyncRequest
+	| SwitchServer
 export type MessageKind =
 	"SyncChanges"
 	| "SyncDetails"
@@ -108,6 +128,7 @@ export type MessageKind =
 	| "SyncAckRequest"
 	| "CompileCheckRequest"
 	| "VerifySyncRequest"
+	| "SwitchServer"
 
 export type SyncChanges = {
 	SyncChanges: Changes,
@@ -178,6 +199,17 @@ export type VerifySyncRequest = {
 
 export type Disconnect = {
 	message: string,
+}
+
+export type SwitchServer = {
+	host: string,
+	port: number,
+	nonce: number,
+	placeIds: { number }?,
+	gameId: number?,
+	placeName: string?,
+	fromPort: number?,
+	force: boolean?,
 }
 
 return nil

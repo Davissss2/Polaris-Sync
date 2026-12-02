@@ -115,23 +115,53 @@ pub fn run_save(
 	let needs_shortcut = value["needsShortcut"].as_bool().unwrap_or(false);
 	let ok = value["ok"].as_bool().unwrap_or(false);
 
-	if ok && needs_shortcut && allow_shortcut && send_save_shortcut().is_ok() {
-		if let Some(obj) = value.as_object_mut() {
-			obj.insert(String::from("status"), Value::String(String::from("Saved")));
-			obj.insert(String::from("method"), Value::String(String::from("shortcut")));
+	if ok && needs_shortcut && allow_shortcut {
+		let target_title = client_util::fetch_daemon_status(target)
+			.and_then(|s| s.clients.into_iter().next())
+			.filter(|name| !name.trim().is_empty());
+
+		match send_save_shortcut(target_title) {
+			Ok(()) => {
+				if let Some(obj) = value.as_object_mut() {
+					obj.insert(String::from("status"), Value::String(String::from("Saved")));
+					obj.insert(String::from("method"), Value::String(String::from("shortcut")));
+				}
+			}
+			Err(err) => {
+				if let Some(obj) = value.as_object_mut() {
+					obj.insert(String::from("shortcutError"), Value::String(err.to_string()));
+				}
+			}
 		}
 	}
 
 	Ok(value)
 }
 
-fn send_save_shortcut() -> Result<()> {
+fn send_save_shortcut(target_title: Option<String>) -> Result<()> {
+	let studio_count = studio::count_windows().unwrap_or(1);
+
 	#[cfg(target_os = "windows")]
 	{
 		if !studio::is_running(None)? {
 			anyhow::bail!("Roblox Studio window not found");
 		}
-		studio::focus(None)?;
+		if let Some(title) = target_title {
+			if let Err(err) = studio::focus(Some(title)) {
+				if studio_count > 1 {
+					anyhow::bail!(
+						"Refused to send Ctrl+S with {studio_count} Studio windows open because target window could not be matched uniquely ({err})"
+					);
+				}
+				studio::focus(None)?;
+			}
+		} else if studio_count > 1 {
+			anyhow::bail!(
+				"Refused to send blind Ctrl+S while {studio_count} Roblox Studio windows are open"
+			);
+		} else {
+			studio::focus(None)?;
+		}
 		let mut kb = KeyBondingInstance::new().map_err(|e| anyhow::anyhow!("{e:?}"))?;
 		kb.has_ctrl(true);
 		kb.add_key(KeyboardKey::KeyS);
@@ -144,7 +174,22 @@ fn send_save_shortcut() -> Result<()> {
 		if !studio::is_running(None)? {
 			anyhow::bail!("Roblox Studio window not found");
 		}
-		studio::focus(None)?;
+		if let Some(title) = target_title {
+			if let Err(err) = studio::focus(Some(title)) {
+				if studio_count > 1 {
+					anyhow::bail!(
+						"Refused to send Cmd+S with {studio_count} Studio windows open because target window could not be matched uniquely ({err})"
+					);
+				}
+				studio::focus(None)?;
+			}
+		} else if studio_count > 1 {
+			anyhow::bail!(
+				"Refused to send blind Cmd+S while {studio_count} Roblox Studio windows are open"
+			);
+		} else {
+			studio::focus(None)?;
+		}
 		Command::new("osascript")
 			.args([
 				"-e",
@@ -156,7 +201,7 @@ fn send_save_shortcut() -> Result<()> {
 
 	#[cfg(target_os = "linux")]
 	{
-		let _ = studio::is_running(None);
+		let _ = (studio::is_running(None), target_title, studio_count);
 		anyhow::bail!("Save shortcut fallback is not supported on Linux")
 	}
 }

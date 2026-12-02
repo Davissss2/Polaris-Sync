@@ -199,6 +199,10 @@ pub struct Serve {
 	#[arg(long)]
 	secure: bool,
 
+	/// Do not automatically steer the Roblox Studio plugin to this server's port
+	#[arg(long)]
+	no_switch_plugin: bool,
+
 	/// Spawn the Polaris child process (internal)
 	#[arg(long, hide = true)]
 	polaris_spawn: bool,
@@ -315,7 +319,17 @@ impl Serve {
 		)?;
 
 		let token = resolve_token(self.secure)?;
+		let (bind_place_ids, bind_game_id) = {
+			let p = core.project();
+			(p.place_ids.clone(), p.game_id)
+		};
 		let server = Server::new(core, &host, port, token);
+
+		if !self.no_switch_plugin {
+			if let Ok(target) = crate::plugin_target::write_target(&host, port, bind_place_ids, bind_game_id) {
+				crate::plugin_target::notify_other_sessions_async(target);
+			}
+		}
 
 		if Cli::json() {
 			println!(
@@ -402,6 +416,12 @@ impl Serve {
 		let token = resolve_token(self.secure)?;
 		let server = Server::new_multi(cores, &host, port, token);
 
+		if !self.no_switch_plugin {
+			if let Ok(target) = crate::plugin_target::write_target(&host, port, Vec::new(), None) {
+				crate::plugin_target::notify_other_sessions_async(target);
+			}
+		}
+
 		if Cli::json() {
 			println!(
 				"{}",
@@ -475,6 +495,10 @@ impl Serve {
 			args.push("--secure".into());
 		}
 
+		if self.no_switch_plugin {
+			args.push("--no-switch-plugin".into());
+		}
+
 		// Program::spawn automatically appends `--polaris-spawn`
 		Program::new(ProgramName::Polaris).args(args).spawn()?;
 
@@ -537,6 +561,7 @@ pub fn spawn_detached_serve(
 	port: Option<u16>,
 	scripts_only: bool,
 	no_validate: bool,
+	no_switch_plugin: bool,
 ) -> Result<()> {
 	let mut args = vec![String::from("serve"), project_path.to_string_lossy().to_string()];
 
@@ -556,6 +581,10 @@ pub fn spawn_detached_serve(
 
 	if no_validate {
 		args.push("--no-validate".into());
+	}
+
+	if no_switch_plugin {
+		args.push("--no-switch-plugin".into());
 	}
 
 	args.push("-y".into());

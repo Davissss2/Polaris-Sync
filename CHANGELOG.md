@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Remote Roblox Studio plugin port switching for AI agents and CLI:
+  - New MCP tool `polaris_set_port` and CLI command `polaris switch-port <port>` (aliases `set-port`, `plugin-port`) to remotely change the Studio plugin's host/port without manual UI edits
+  - New `POST /switch-server` endpoint and `Message::SwitchServer` protocol message so connected Studio plugins switch ports immediately (<50ms) and persist the new port in Studio Config
+  - Shared target directive (`~/.polaris/plugin-target.json`) advertised on `GET /details` plus a transient `:8000` redirect beacon so even disconnected/scanning plugins or non-`8000..8010` ports switch automatically
+  - `polaris_switch_project` and `polaris serve` now steer the Roblox Studio plugin to the target port automatically (opt-out via `switchPlugin: false` / `--no-switch-plugin`), preserving multi-window `placeIds`/`gameId` isolation
+- Safe concurrent multi-instance Roblox Studio support:
+  - Single-editor lock per project in `/subscribe` (`409 Conflict` if a second Studio window tries to attach as `edit` to an occupied project; Playtest `server`/`client` bridges remain allowed)
+  - Occupancy reporting (`occupied`, `connectedClient`) in `/details`, plugin auto-connect skips occupied/mismatched servers, and `ServerSelector` marks busy ports with `[in use]`
+  - Per-file Studio config isolation (`PolarisConfigLocal_<name>`) for local `.rbxl` files (`PlaceId == 0`) so multiple unsaved/local places never overwrite each other's saved port
+  - Multi-target `~/.polaris/plugin-target.json` store with strict per-window filtering (`placeId`, `gameId`, `placeName`, `fromPort`, `force`) so starting or steering one Studio window never hijacks another connected Studio window
+  - `polaris_switch_project` defaults to `stopPrevious: false` and auto-picks a free port if another Studio is connected on the requested port; `polaris_list` now includes live `studioConnected`, `clients`, `placeId`, and `projectName`
+  - `polaris save` targets the exact matching Studio window title for `Ctrl+S`/`Cmd+S` fallback and refuses blind shortcuts when multiple Studio windows are open ambiguously
+
+### Fixed
+
+- Studio plugin WinInet queue starvation on Windows: scanning 11 ports (`8000..8010`) in parallel every 2s with a 1s timeout piled up closed-port `RequestAsync` calls inside WinInet (each closed `localhost` port stalls ~4s across `::1` + `127.0.0.1`), causing live servers and the `:8000` redirect beacon to time out after 1s (`beaconServed: true`, `Servers (8000-8010): none`). Replaced with a 1-2 request fast-path (`self.port` + `8000`) over `127.0.0.1`, bounded concurrency (max 3), 3s probe timeout with 5s timeout cooldown, dual-stack `127.0.0.1`+`::1` bind for `localhost`, and startup/connection console logs (`[Polaris] Ready ...`)
+
 ## [0.1.7] - 2026-12-01
 
 ### Added

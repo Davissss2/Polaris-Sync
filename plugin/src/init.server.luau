@@ -41,26 +41,42 @@ if RunService:IsRunning() then
 			end
 		end
 
+		local probeHost = if host == "localhost" then "127.0.0.1" else host
 		local fallbackClient: any = nil
+		local remoteTarget: any = nil
 		for _, port in candidates do
-			local probe = Client.new(host, port, https)
+			local probe = Client.new(probeHost, port, https)
 			local ok, details = pcall(function()
-				return probe:fetchDetails(1.0):expect()
+				return probe:fetchDetails(2.5):expect()
 			end)
 			if ok and details then
-				local placeMatch = details.placeIds ~= nil
-					and game.PlaceId ~= 0
-					and table.find(details.placeIds, game.PlaceId) ~= nil
-				local gameMatch = details.gameId ~= nil
-					and game.GameId ~= 0
-					and details.gameId == game.GameId
-				if placeMatch or gameMatch or port == preferredPort then
-					return probe
+				if type(details.pluginTarget) == "table" and type(details.pluginTarget.port) == "number" then
+					if not remoteTarget or (details.pluginTarget.nonce or 0) > (remoteTarget.nonce or 0) then
+						remoteTarget = details.pluginTarget
+					end
 				end
-				if not fallbackClient then
-					fallbackClient = probe
+				if not details.redirectOnly then
+					local placeMatch = details.placeIds ~= nil
+						and game.PlaceId ~= 0
+						and table.find(details.placeIds, game.PlaceId) ~= nil
+					local gameMatch = details.gameId ~= nil
+						and game.GameId ~= 0
+						and details.gameId == game.GameId
+					if placeMatch or gameMatch or port == preferredPort then
+						return probe
+					end
+					if not fallbackClient then
+						fallbackClient = probe
+					end
 				end
 			end
+		end
+
+		if remoteTarget and type(remoteTarget.port) == "number" then
+			local targetHost = if type(remoteTarget.host) == "string" and remoteTarget.host ~= ""
+				then remoteTarget.host
+				else host
+			return Client.new(targetHost, remoteTarget.port, https)
 		end
 
 		return fallbackClient

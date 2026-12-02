@@ -21,6 +21,7 @@ use crate::{
 	},
 	config::Config,
 	ext::PathExt,
+	plugin_target,
 	project::{self, Project},
 	server, sessions,
 };
@@ -205,6 +206,10 @@ fn opt_u16(args: &Value, key: &str) -> Option<u16> {
 		.and_then(|n| u16::try_from(n).ok())
 }
 
+fn opt_u64(args: &Value, key: &str) -> Option<u64> {
+	args.get(key).and_then(Value::as_u64)
+}
+
 fn opt_bool(args: &Value, key: &str) -> Option<bool> {
 	args.get(key).and_then(Value::as_bool)
 }
@@ -234,13 +239,35 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let list: Vec<Value> = all
 				.into_iter()
 				.map(|(id, s)| {
+					let running = crate::util::process_exists(s.pid);
+					let address = s.get_address();
+					let status = if running {
+						address.as_ref().and_then(|addr| {
+							client_util::fetch_daemon_status(&client_util::TargetSession {
+								address: addr.clone(),
+								project_header: None,
+								session_id: Some(id.clone()),
+								pid: Some(s.pid),
+							})
+						})
+					} else {
+						None
+					};
 					json!({
 						"id": id,
 						"pid": s.pid,
-						"address": s.get_address(),
+						"port": s.port,
+						"address": address,
 						"project": s.project,
 						"projects": s.projects,
-						"running": crate::util::process_exists(s.pid),
+						"projectName": status.as_ref().map(|st| st.project_name.clone()),
+						"running": running,
+						"healthy": status.is_some(),
+						"studioConnected": status.as_ref().is_some_and(|st| !st.clients.is_empty()),
+						"clients": status.as_ref().map(|st| st.clients.clone()).unwrap_or_default(),
+						"placeId": status.as_ref().and_then(|st| st.place_id),
+						"gameId": status.as_ref().and_then(|st| st.game_id),
+						"studioMode": status.as_ref().map(|st| st.studio_mode.clone()),
 					})
 				})
 				.collect();
@@ -373,13 +400,44 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				port,
 				opt_bool(args, "scriptsOnly"),
 				opt_bool(args, "multiplex").unwrap_or(false),
-				opt_bool(args, "stopPrevious").unwrap_or(true),
+				opt_bool(args, "stopPrevious").unwrap_or(false),
 				opt_bool(args, "restart").unwrap_or(false),
+				opt_bool(args, "switchPlugin").unwrap_or(true),
+				opt_str(args, "placeName"),
+				opt_u16(args, "fromPort"),
+				opt_bool(args, "force").unwrap_or(false),
 				opt_timeout_ms(args, 8),
 				default_project,
 			)?;
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
+		}
+		"polaris_set_port" => {
+			let target_port = port.ok_or_else(|| anyhow::anyhow!("Missing required argument 'port'"))?;
+			let target_host = host.unwrap_or_else(|| String::from("localhost"));
+			let place_ids = opt_u64(args, "placeId").into_iter().collect();
+			let game_id = opt_u64(args, "gameId");
+			let place_name = opt_str(args, "placeName");
+			let from_port = opt_u16(args, "fromPort");
+			let force = opt_bool(args, "force").unwrap_or(false);
+			let wait_ms = args
+				.get("timeout")
+				.and_then(Value::as_u64)
+				.unwrap_or(5)
+				.saturating_mul(1000)
+				.min(30_000);
+			let report = plugin_target::redirect_studio_plugin_scoped(
+				&target_host,
+				target_port,
+				place_ids,
+				game_id,
+				place_name,
+				from_port,
+				force,
+				wait_ms,
+			)?;
+			let ok = report.ok;
+			Ok((serde_json::to_value(report)?, !ok))
 		}
 		unknown => anyhow::bail!("Unknown Polaris MCP tool: {unknown}"),
 	}
@@ -394,6 +452,10 @@ fn switch_project(
 	multiplex: bool,
 	stop_previous: bool,
 	restart: bool,
+	switch_plugin: bool,
+	place_name: Option<String>,
+	from_port: Option<u16>,
+	force: bool,
 	timeout_ms: u64,
 	active_project: &mut Option<PathBuf>,
 ) -> Result<Value> {
@@ -410,8 +472,32 @@ fn switch_project(
 	Config::load_workspace(resolved.get_parent());
 	let config = Config::new();
 	let host = host_override.unwrap_or_else(|| proj.host.clone().unwrap_or_else(|| config.host.clone()));
-	let port = port_override.unwrap_or_else(|| proj.port.unwrap_or(config.port));
+	let mut port = port_override.unwrap_or_else(|| proj.port.unwrap_or(config.port));
 	let scripts_only = scripts_only_override.unwrap_or(config.scripts_only);
+
+	// In multi-Studio mode, if another DIFFERENT project already holds `port`
+	// and has a live Studio client connected (and neither multiplex nor force
+	// was asked), pick the next free port automatically instead of killing the
+	// other Studio instance's server.
+	if !multiplex && !force && !restart {
+		if let Some((_, holder)) = sessions::find_by_port(port)? {
+			if !holder.serves_project(&resolved) {
+				let holder_busy = holder.get_address().is_some_and(|addr| {
+					client_util::fetch_daemon_status(&client_util::TargetSession {
+						address: addr,
+						project_header: None,
+						session_id: None,
+						pid: Some(holder.pid),
+					})
+					.is_some_and(|st| !st.clients.is_empty())
+				});
+				if holder_busy || !stop_previous {
+					port = server::get_free_port(&host, port.saturating_add(1));
+				}
+			}
+		}
+	}
+
 	let address = server::format_address(&host, port);
 
 	let target = client_util::TargetSession {
@@ -437,6 +523,21 @@ fn switch_project(
 			if resp.status().is_success() {
 				*active_project = Some(resolved.clone());
 				let route: Value = resp.json().unwrap_or_else(|_| json!({}));
+				let plugin_switch = if switch_plugin {
+					plugin_target::redirect_studio_plugin_scoped(
+						&host,
+						port,
+						proj.place_ids.clone(),
+						proj.game_id,
+						place_name.clone(),
+						from_port,
+						force,
+						3500,
+					)
+					.ok()
+				} else {
+					None
+				};
 				let status = client_util::fetch_daemon_status(&target);
 				return Ok(json!({
 					"ok": true,
@@ -448,6 +549,7 @@ fn switch_project(
 					"address": address,
 					"route": route,
 					"studioConnected": status.as_ref().is_some_and(|s| !s.clients.is_empty()),
+					"pluginSwitch": plugin_switch,
 					"scriptsOnly": scripts_only,
 				}));
 			}
@@ -458,8 +560,27 @@ fn switch_project(
 	if !restart {
 		if let Some((sid, existing)) = sessions::find_for_project(&resolved)? {
 			if existing.port == Some(port) {
-				if let Some(status) = client_util::fetch_daemon_status(&target) {
+				if let Some(mut status) = client_util::fetch_daemon_status(&target) {
 					*active_project = Some(resolved.clone());
+					let plugin_switch = if switch_plugin && status.clients.is_empty() {
+						let sw = plugin_target::redirect_studio_plugin_scoped(
+							&host,
+							port,
+							proj.place_ids.clone(),
+							proj.game_id,
+							place_name.clone(),
+							from_port,
+							force,
+							3500,
+						)
+						.ok();
+						if let Some(refreshed) = client_util::fetch_daemon_status(&target) {
+							status = refreshed;
+						}
+						sw
+					} else {
+						None
+					};
 					return Ok(json!({
 						"ok": true,
 						"action": "already_running",
@@ -471,6 +592,7 @@ fn switch_project(
 						"port": port,
 						"address": address,
 						"studioConnected": !status.clients.is_empty(),
+						"pluginSwitch": plugin_switch,
 						"placeId": status.place_id,
 						"scriptsOnly": status.scripts_only,
 					}));
@@ -481,7 +603,7 @@ fn switch_project(
 
 	let mut stopped_previous = false;
 
-	// Stop any serve daemon currently occupying the target port (never touches MCP)
+	// Stop any serve daemon currently occupying the exact target port (never touches MCP)
 	if let Some((_, holder)) = sessions::find_by_port(port)? {
 		if stop::stop_session_safe(&holder) {
 			let _ = sessions::remove(&holder);
@@ -489,21 +611,25 @@ fn switch_project(
 		}
 	}
 
-	// Optionally stop the previously active project's serve daemon if switching projects
-	if stop_previous {
+	// Only stop a previous project on a DIFFERENT port if explicitly requested
+	// AND it doesn't have an active Studio window attached (unless `force`).
+	let prev_session_to_stop = if stop_previous {
 		if let Some(ref prev_path) = *active_project {
 			if prev_path != &resolved {
-				if let Some((_, prev_session)) = sessions::find_for_project(prev_path)? {
-					if stop::stop_session_safe(&prev_session) {
-						let _ = sessions::remove(&prev_session);
-						stopped_previous = true;
-					}
-				}
+				sessions::find_for_project(prev_path)?
+					.map(|(_, s)| s)
+					.filter(|s| s.port != Some(port))
+			} else {
+				None
 			}
+		} else {
+			None
 		}
-	}
+	} else {
+		None
+	};
 
-	// Wait briefly for the port to release after stopping the previous serve daemon
+	// Wait briefly for the port to release after stopping a same-port holder
 	if stopped_previous {
 		let wait_deadline = Instant::now() + Duration::from_secs(3);
 		while Instant::now() < wait_deadline && !server::is_port_free(&host, port) {
@@ -511,7 +637,7 @@ fn switch_project(
 		}
 	}
 
-	serve::spawn_detached_serve(&resolved, Some(&host), Some(port), scripts_only, false)?;
+	serve::spawn_detached_serve(&resolved, Some(&host), Some(port), scripts_only, false, true)?;
 
 	// Poll /status until the newly spawned serve daemon is accepting requests
 	let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(1500, 30_000));
@@ -524,7 +650,7 @@ fn switch_project(
 		thread::sleep(Duration::from_millis(150));
 	}
 
-	let Some(status) = ready_status else {
+	let Some(mut status) = ready_status else {
 		return Ok(json!({
 			"ok": false,
 			"errorCode": "SERVE_START_TIMEOUT",
@@ -535,6 +661,44 @@ fn switch_project(
 			"error": format!("Timed out waiting for polaris serve to start on {address}"),
 		}));
 	};
+
+	// Push remote port switch to matching Studio BEFORE optionally stopping previous daemon
+	let plugin_switch = if switch_plugin {
+		let sw = plugin_target::redirect_studio_plugin_scoped(
+			&host,
+			port,
+			proj.place_ids.clone(),
+			proj.game_id,
+			place_name,
+			from_port,
+			force,
+			4000,
+		)
+		.ok();
+		if let Some(refreshed) = client_util::fetch_daemon_status(&target) {
+			status = refreshed;
+		}
+		sw
+	} else {
+		None
+	};
+
+	if let Some(prev_session) = prev_session_to_stop {
+		let prev_still_connected = !force
+			&& prev_session.get_address().is_some_and(|addr| {
+				client_util::fetch_daemon_status(&client_util::TargetSession {
+					address: addr,
+					project_header: None,
+					session_id: None,
+					pid: Some(prev_session.pid),
+				})
+				.is_some_and(|st| !st.clients.is_empty())
+			});
+		if !prev_still_connected && stop::stop_session_safe(&prev_session) {
+			let _ = sessions::remove(&prev_session);
+			stopped_previous = true;
+		}
+	}
 
 	*active_project = Some(resolved.clone());
 	let session_info = sessions::find_for_project(&resolved)?.or_else(|| sessions::find_by_port(port).ok().flatten());
@@ -550,6 +714,7 @@ fn switch_project(
 		"port": port,
 		"address": address,
 		"studioConnected": !status.clients.is_empty(),
+		"pluginSwitch": plugin_switch,
 		"placeId": status.place_id,
 		"scriptsOnly": status.scripts_only,
 	}))
@@ -710,19 +875,41 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_switch_project",
-			"description": "Start, switch, or multiplex `polaris serve` to another project/port without touching `polaris mcp` or needing a manual terminal.",
+			"description": "Start, switch, or multiplex `polaris serve` for a project/port safely alongside other running Roblox Studio instances (auto-picks a free port if another Studio is already using the requested port, and never kills or hijacks other connected Studio windows unless forced).",
 			"inputSchema": {
 				"type": "object",
 				"required": ["project"],
 				"properties": {
 					"project": { "type": "string", "description": "Target project directory or default.project.json path" },
-					"port": { "type": "integer", "description": "Optional server port (defaults to project/polaris.toml port)" },
+					"port": { "type": "integer", "description": "Optional server port (defaults to project/polaris.toml port; auto-picks next free port if another Studio is connected there)" },
 					"host": { "type": "string", "description": "Optional host (defaults to localhost)" },
 					"scriptsOnly": { "type": "boolean", "description": "Serve in --scripts-only mode" },
-					"multiplex": { "type": "boolean", "default": false, "description": "Mount into an existing daemon on the target port via /routes/register instead of restarting" },
-					"stopPrevious": { "type": "boolean", "default": true, "description": "Safely stop previous serve daemon on port/project without touching polaris mcp" },
+					"multiplex": { "type": "boolean", "default": false, "description": "Mount into an existing daemon on the target port via /routes/register instead of spawning a new daemon" },
+					"stopPrevious": { "type": "boolean", "default": false, "description": "Stop previous project's daemon if no other Studio window is still attached (default false for safe multi-Studio coexistence)" },
 					"restart": { "type": "boolean", "default": false, "description": "Force restart even if already serving this project on the target port" },
+					"switchPlugin": { "type": "boolean", "default": true, "description": "Automatically redirect the matching Roblox Studio plugin to the target host/port" },
+					"placeName": { "type": "string", "description": "Optional place/file name filter (ideal when targeting one of several local .rbxl Studio windows)" },
+					"fromPort": { "type": "integer", "description": "Optional current port filter to switch only the Studio window currently on that port" },
+					"force": { "type": "boolean", "default": false, "description": "Force port takeover / plugin switch even if another Studio window is already connected" },
 					"timeout": { "type": "integer", "default": 8 }
+				}
+			}
+		},
+		{
+			"name": "polaris_set_port",
+			"description": "Remotely change the port (and optional host) of a Roblox Studio plugin safely in multi-Studio setups. By default never hijacks Studio windows already connected to another project unless matched by placeId/gameId/placeName/fromPort or force=true.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["port"],
+				"properties": {
+					"port": { "type": "integer", "description": "Target Polaris server port (1-65535), e.g. 8003" },
+					"host": { "type": "string", "default": "localhost", "description": "Optional target host (defaults to localhost)" },
+					"placeId": { "type": "integer", "description": "Optional PlaceId filter when multiple Studio windows are open" },
+					"gameId": { "type": "integer", "description": "Optional GameId/UniverseId filter when multiple Studio windows are open" },
+					"placeName": { "type": "string", "description": "Optional place or .rbxl file name filter when multiple local Studio windows are open" },
+					"fromPort": { "type": "integer", "description": "Optional filter to switch only the Studio window currently connected to this port" },
+					"force": { "type": "boolean", "default": false, "description": "Force switch even on Studio windows already connected to another project" },
+					"timeout": { "type": "integer", "default": 5, "description": "Seconds to wait for Studio to switch and connect (0 = fire-and-forget)" }
 				}
 			}
 		}

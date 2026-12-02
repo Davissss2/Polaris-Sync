@@ -168,7 +168,7 @@ return function(props: Props): Frame
 							TextTruncate = Enum.TextTruncate.AtEnd,
 							Text = (if server.isBoundMatch then "* " else "")
 								.. server.label
-								.. (if isCurrent then " (current)" else ""),
+								.. (if isCurrent then " (current)" elseif server.occupied then " [in use]" else ""),
 							[OnEvent "Activated"] = function()
 								props.App.selectedPort:set(server.port)
 								isExpanded:set(false)

@@ -307,4 +307,125 @@ fn cli_parses_serve_stop_and_push_mode() {
 	assert!(Cli::try_parse_from(["polaris", "serve", "stop", "--all"]).is_ok());
 	assert!(Cli::try_parse_from(["polaris", "push", "--mode", "edit"]).is_ok());
 	assert!(Cli::try_parse_from(["polaris", "push", "--mode", "server"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "switch-port", "8003"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "set-port", "8003", "--host", "localhost", "--wait", "2"]).is_ok());
+	assert!(Cli::try_parse_from(["polaris", "serve", "--port", "8003", "--no-switch-plugin"]).is_ok());
+}
+
+#[test]
+fn switch_server_message_and_queue_delivery() {
+	let queue = Queue::new();
+	queue.subscribe_with_role(10, "EditStudio", "edit").unwrap();
+	queue.subscribe_with_role(11, "PlayServer", "server").unwrap();
+
+	let msg = polaris::server::SwitchServer {
+		host: polaris::plugin_target::normalize_host("127.0.0.1"),
+		port: 8003,
+		nonce: 42,
+		place_ids: vec![12345],
+		game_id: Some(999),
+		place_name: Some(String::from("Overgrown")),
+		from_port: Some(8000),
+		force: false,
+	};
+
+	let encoded = serde_json::to_value(&polaris::server::Message::SwitchServer(msg.clone())).unwrap();
+	assert_eq!(encoded["SwitchServer"]["host"], "localhost");
+	assert_eq!(encoded["SwitchServer"]["port"], 8003);
+	assert_eq!(encoded["SwitchServer"]["nonce"], 42);
+	assert_eq!(encoded["SwitchServer"]["placeIds"][0], 12345);
+	assert_eq!(encoded["SwitchServer"]["gameId"], 999);
+	assert_eq!(encoded["SwitchServer"]["placeName"], "Overgrown");
+	assert_eq!(encoded["SwitchServer"]["fromPort"], 8000);
+	assert_eq!(encoded["SwitchServer"]["force"], false);
+
+	let count = queue.push_to_role_count(msg, "edit").unwrap();
+	assert_eq!(count, 1);
+
+	let received = queue.get(10).unwrap();
+	assert!(matches!(received, Some(polaris::server::Message::SwitchServer(_))));
+
+	// Playtest server bridge should not receive Edit SwitchServer
+	let exec_msg = ExecuteCode {
+		code: String::from("return 1"),
+		request_id: Some(String::from("r-srv")),
+		mode: Some(String::from("server")),
+	};
+	assert!(queue.push_to_role(exec_msg, "server").unwrap());
+	let srv_received = queue.get(11).unwrap();
+	assert!(matches!(srv_received, Some(polaris::server::Message::ExecuteCode(_))));
+
+	assert_eq!(polaris::plugin_target::normalize_host("0.0.0.0"), "localhost");
+	assert_eq!(polaris::plugin_target::normalize_host("::1"), "localhost");
+	assert_eq!(polaris::plugin_target::normalize_host("192.168.1.50"), "192.168.1.50");
+}
+
+#[test]
+fn multi_studio_isolation_editor_lock_and_target_routing() {
+	use polaris::plugin_target::{select_best_target, PluginTarget};
+
+	// 1. Queue single-editor lock allows Playtest bridges but detects a 2nd Edit Studio
+	let queue = Queue::new();
+	queue.subscribe_with_role(101, "GameA", "edit").unwrap();
+	queue.subscribe_with_role(102, "GameA_Server", "server").unwrap();
+	assert!(queue.has_other_edit_client(101).is_none());
+	assert_eq!(
+		queue.has_other_edit_client(202),
+		Some((101, String::from("GameA")))
+	);
+
+	// 2. Concurrent directives for multiple Studio windows resolve strictly per window
+	let targets = vec![
+		PluginTarget {
+			host: String::from("localhost"),
+			port: 8001,
+			nonce: 100,
+			place_ids: vec![111],
+			game_id: None,
+			place_name: None,
+			from_port: None,
+			force: false,
+		},
+		PluginTarget {
+			host: String::from("localhost"),
+			port: 8002,
+			nonce: 101,
+			place_ids: vec![222],
+			game_id: None,
+			place_name: None,
+			from_port: None,
+			force: false,
+		},
+		PluginTarget {
+			host: String::from("localhost"),
+			port: 8003,
+			nonce: 102,
+			place_ids: vec![],
+			game_id: None,
+			place_name: Some(String::from("SandboxLocal")),
+			from_port: None,
+			force: false,
+		},
+	];
+
+	// Studio 1 (PlaceId 111) gets :8001
+	assert_eq!(
+		select_best_target(&targets, Some(111), Some(1), Some("GameA")).map(|t| t.port),
+		Some(8001)
+	);
+	// Studio 2 (PlaceId 222) gets :8002
+	assert_eq!(
+		select_best_target(&targets, Some(222), Some(2), Some("GameB")).map(|t| t.port),
+		Some(8002)
+	);
+	// Studio 3 (local .rbxl PlaceId=0 named SandboxLocal.rbxl) gets :8003, NEVER hijacked by 111/222
+	assert_eq!(
+		select_best_target(&targets, Some(0), Some(0), Some("SandboxLocal.rbxl")).map(|t| t.port),
+		Some(8003)
+	);
+	// Unrelated local .rbxl (PlaceId=0 named OtherLocal.rbxl) matches NONE
+	assert_eq!(
+		select_best_target(&targets, Some(0), Some(0), Some("OtherLocal.rbxl")),
+		None
+	);
 }

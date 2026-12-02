@@ -164,10 +164,19 @@ impl Queue {
 	where
 		M: Into<Message>,
 	{
+		Ok(self.push_to_role_count(message, role)? > 0)
+	}
+
+	/// Sends a message to all non-internal listeners matching `role` and
+	/// returns how many listeners received it.
+	pub fn push_to_role_count<M>(&self, message: M, role: &str) -> Result<usize>
+	where
+		M: Into<Message>,
+	{
 		self.prune();
 
 		let message: Message = message.into();
-		let mut delivered = false;
+		let mut delivered = 0usize;
 		let mut failed = Vec::new();
 
 		for listener in read!(self.listeners).iter() {
@@ -180,7 +189,7 @@ impl Queue {
 				if channel.sender.try_send(message.clone()).is_err() {
 					failed.push(listener.id);
 				} else {
-					delivered = true;
+					delivered += 1;
 				}
 			}
 		}
@@ -535,5 +544,24 @@ impl Queue {
 			.filter(|listener| !listener.is_internal)
 			.map(|listener| listener.name.to_owned())
 			.collect()
+	}
+
+	/// Returns `(client_id, place_name)` for all live non-internal `"edit"` Studio clients.
+	pub fn active_edit_clients(&self) -> Vec<(u32, String)> {
+		self.prune();
+
+		read!(self.listeners)
+			.iter()
+			.filter(|listener| !listener.is_internal && listener.role == "edit")
+			.map(|listener| (listener.id, listener.name.to_owned()))
+			.collect()
+	}
+
+	/// Returns another live `"edit"` client if one (with a different `client_id`)
+	/// is already attached to this project.
+	pub fn has_other_edit_client(&self, client_id: u32) -> Option<(u32, String)> {
+		self.active_edit_clients()
+			.into_iter()
+			.find(|(id, _)| *id != client_id)
 	}
 }

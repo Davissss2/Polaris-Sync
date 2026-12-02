@@ -17,6 +17,7 @@ local Signal = require(Packages.Signal)
 local manifest = require(Polaris.manifest)
 local Config = require(Polaris.Config)
 local Log = require(Polaris.Log)
+local Place = require(Polaris.Place)
 local Types = require(Polaris.Types)
 local Util = require(Polaris.Util)
 local Core = require(Polaris.Core)
@@ -61,6 +62,9 @@ local peek = Fusion.peek
 local RECONNECT_INITIAL = 1
 local RECONNECT_MAX = 5
 local AUTO_CONNECT_INTERVAL = 2
+local FULL_SCAN_EVERY_TICKS = 4
+local PROBE_TIMEOUT_SECONDS = 3.0
+local PROBE_MAX_CONCURRENCY = 3
 local PORT_SCAN_START = 8000
 local PORT_SCAN_END = 8010
 local MAX_SYNC_LOG = 8
@@ -77,6 +81,82 @@ local function isTransientConnectionError(err: any): boolean
 		or err == ClientError.DnsResolve
 end
 
+local function isLoopbackHost(host: string): boolean
+	return host == "localhost" or host == "127.0.0.1" or host == "::1"
+end
+
+local function sameTargetHost(a: string, b: string): boolean
+	if a == b then
+		return true
+	end
+	return isLoopbackHost(a) and isLoopbackHost(b)
+end
+
+local function normalizePlaceName(name: string?): string
+	if type(name) ~= "string" then
+		return ""
+	end
+	local s = name:match("^%s*(.-)%s*$") or ""
+	s = s:gsub("%.rbxlx$", ""):gsub("%.rbxl$", "")
+	return (s:match("^%s*(.-)%s*$") or ""):lower()
+end
+
+local function matchesRemoteTarget(target: Types.PluginTarget, currentPort: number, isConnected: boolean): boolean
+	local hasScope = false
+
+	if target.placeIds and #target.placeIds > 0 then
+		hasScope = true
+		if game.PlaceId == 0 or not table.find(target.placeIds, game.PlaceId) then
+			return false
+		end
+	end
+
+	if target.gameId and target.gameId ~= 0 then
+		hasScope = true
+		if game.GameId == 0 or target.gameId ~= game.GameId then
+			return false
+		end
+	end
+
+	if type(target.placeName) == "string" and target.placeName ~= "" then
+		hasScope = true
+		local expected = normalizePlaceName(target.placeName)
+		local actual = normalizePlaceName(Place.Name)
+		if
+			expected ~= ""
+			and (
+				actual == ""
+				or (
+					actual ~= expected
+					and not string.find(actual, expected, 1, true)
+					and not string.find(expected, actual, 1, true)
+				)
+			)
+		then
+			return false
+		end
+	end
+
+	if type(target.fromPort) == "number" then
+		hasScope = true
+		if target.fromPort ~= currentPort then
+			return false
+		end
+	end
+
+	-- Never hijack an already-connected Studio window on an unscoped, non-forced broadcast
+	if isConnected and not hasScope and target.force ~= true then
+		return false
+	end
+
+	return true
+end
+
+local function persistSetting(setting: Config.Setting, value: any)
+	-- Config:set now preserves Place-level overrides cleanly without touching Global
+	Config:set(setting, value, "Place")
+end
+
 local App = {}
 App.__index = App
 
@@ -90,6 +170,10 @@ function App.new()
 	self.reconnectDelay = RECONNECT_INITIAL
 	self.onCanceled = Signal.new()
 	self.userDisconnected = false
+	self.lastAppliedTargetNonce = 0
+	self.lastSeenTargetNonce = 0
+	self.pendingRemoteTarget = nil :: Types.PluginTarget?
+	self.portCooldownUntil = {} :: { [number]: number }
 
 	self.host = Config:get("Host")
 	self.port = Config:get("Port")
@@ -158,6 +242,9 @@ function App.new()
 	toolbarButton:SetActive(peek(isOpen))
 
 	if RunService:IsEdit() then
+		print(
+			`[Polaris] Ready v{manifest.package.version} (target={self.host}:{self.port}, autoConnect={Config:get("AutoConnect")})`
+		)
 		self:home()
 		self:startBoundProbe()
 	else
@@ -198,9 +285,175 @@ function App:setAutoConnect(enabled: boolean)
 	end
 end
 
--- Scans ports 8000..8010 (plus configured port if outside that range) in parallel
--- so the user sees all active Polaris projects (e.g. SharkMarket :8003, Overgrown :8002)
--- instead of hanging blindly on localhost:8000.
+-- Probes a specific list of ports with bounded concurrency so Windows WinInet
+-- never piles up stale closed-port connections (which previously starved live
+-- ports like :8004 and the :8000 redirect beacon past a 1s timeout).
+function App:probePorts(ports: { number }, manual: boolean?): { Types.DiscoveredServer }
+	local Client = require(Polaris.Client)
+	local https = Config:get("Https")
+	-- Direct IPv4 loopback avoids WinInet's ::1 -> 127.0.0.1 double-timeout on closed ports
+	local probeHost = if self.host == "localhost" then "127.0.0.1" else self.host
+
+	local now = os.clock()
+	local filtered = {}
+	for _, port in ports do
+		local cooldown = self.portCooldownUntil[port]
+		if manual or not cooldown or now >= cooldown then
+			table.insert(filtered, port)
+		end
+	end
+
+	if #filtered == 0 then
+		return {}
+	end
+
+	local results: { Types.DiscoveredServer } = {}
+	local newestTarget: Types.PluginTarget? = nil
+	local nextIndex = 1
+	local active = 0
+	local total = #filtered
+	local completed = 0
+	local doneSignal = Signal.new()
+
+	local function launchNext()
+		while active < PROBE_MAX_CONCURRENCY and nextIndex <= total do
+			local port = filtered[nextIndex]
+			nextIndex += 1
+			active += 1
+
+			task.spawn(function()
+				local probe = Client.new(probeHost, port, https)
+				local ok, details = pcall(function()
+					return probe:fetchDetails(PROBE_TIMEOUT_SECONDS):expect()
+				end)
+
+				if ok and details then
+					self.portCooldownUntil[port] = nil
+					local target = details.pluginTarget
+					if
+						type(target) == "table"
+						and type(target.port) == "number"
+						and type(target.nonce) == "number"
+						and matchesRemoteTarget(target, self.port, self.core ~= nil)
+					then
+						if not newestTarget or target.nonce > newestTarget.nonce then
+							newestTarget = target
+						end
+					end
+
+					if not details.redirectOnly and type(details.name) == "string" and details.name ~= "" then
+						local hasPlaceBinding = details.placeIds ~= nil and #details.placeIds > 0
+						local hasGameBinding = details.gameId ~= nil and details.gameId ~= 0
+						local placeMatch = hasPlaceBinding
+							and game.PlaceId ~= 0
+							and table.find(details.placeIds, game.PlaceId) ~= nil
+						local gameMatch = hasGameBinding
+							and game.GameId ~= 0
+							and details.gameId == game.GameId
+						local isBoundMismatch = (hasPlaceBinding and not placeMatch)
+							or (hasGameBinding and not gameMatch)
+
+						local localName = normalizePlaceName(Place.Name)
+						local projName = normalizePlaceName(details.name)
+						local isNameMatch = localName ~= ""
+							and projName ~= ""
+							and localName ~= "place1"
+							and localName ~= "baseplate"
+							and (localName == projName)
+
+						local isOccupiedByOther = details.occupied == true
+							and not (self.core ~= nil and self.port == port)
+
+						table.insert(results, {
+							port = port,
+							name = details.name,
+							placeIds = details.placeIds or {},
+							gameId = details.gameId,
+							scriptsOnly = details.scriptsOnly == true,
+							occupied = isOccupiedByOther,
+							connectedClient = details.connectedClient,
+							isBoundMatch = placeMatch or gameMatch,
+							isBoundMismatch = isBoundMismatch,
+							isNameMatch = isNameMatch,
+							label = `{details.name} :{port}`,
+						})
+					end
+				elseif details == ClientError.Timedout then
+					-- Avoid stacking another WinInet request onto a port that is still timing out
+					self.portCooldownUntil[port] = os.clock() + 5.0
+				end
+
+				active -= 1
+				completed += 1
+				if completed >= total then
+					doneSignal:Fire()
+				else
+					launchNext()
+				end
+			end)
+		end
+	end
+
+	launchNext()
+	if completed < total then
+		doneSignal:Wait()
+	end
+
+	if newestTarget then
+		self.lastSeenTargetNonce = math.max(self.lastSeenTargetNonce, newestTarget.nonce)
+		self.pendingRemoteTarget = newestTarget
+	end
+
+	table.sort(results, function(a, b)
+		if a.isBoundMatch ~= b.isBoundMatch then
+			return a.isBoundMatch
+		end
+		if (a.occupied == true) ~= (b.occupied == true) then
+			return a.occupied ~= true
+		end
+		if (a.isNameMatch == true) ~= (b.isNameMatch == true) then
+			return a.isNameMatch == true
+		end
+		return a.port < b.port
+	end)
+
+	return results
+end
+
+-- Fast-path probe of only the configured port and control rendezvous port 8000
+-- (1-2 requests total) so live servers and remote port-switch beacons respond
+-- in milliseconds without ever being queued behind closed ports.
+function App:fastProbe(): { Types.DiscoveredServer }
+	local ports = {}
+	if type(self.port) == "number" then
+		table.insert(ports, self.port)
+	end
+	if self.port ~= PORT_SCAN_START then
+		table.insert(ports, PORT_SCAN_START)
+	end
+
+	local results = self:probePorts(ports, true)
+	if #results > 0 then
+		self.discoveredServers:set(results)
+		local currentSel = peek(self.selectedPort)
+		local selFound = false
+		for _, srv in results do
+			if srv.port == currentSel then
+				selFound = true
+				break
+			end
+		end
+		if not selFound then
+			self.selectedPort:set(results[1].port)
+		end
+	end
+
+	return results
+end
+
+-- Scans ports 8000..8010 (plus configured port if outside that range) with
+-- bounded concurrency so the user sees all active Polaris projects without
+-- saturating Studio's WinInet connection pool.
 function App:scanPorts(manual: boolean?): { Types.DiscoveredServer }
 	if peek(self.isScanning) and not manual then
 		return peek(self.discoveredServers)
@@ -208,68 +461,22 @@ function App:scanPorts(manual: boolean?): { Types.DiscoveredServer }
 
 	self.isScanning:set(true)
 
-	local Client = require(Polaris.Client)
-	local https = Config:get("Https")
-	local host = self.host
 	local ports = {}
 	local seenPort = {}
 
-	for p = PORT_SCAN_START, PORT_SCAN_END do
-		table.insert(ports, p)
-		seenPort[p] = true
-	end
-	if type(self.port) == "number" and not seenPort[self.port] then
+	-- Prioritize configured port and port 8000 first
+	if type(self.port) == "number" then
 		table.insert(ports, self.port)
+		seenPort[self.port] = true
 	end
-
-	local results: { Types.DiscoveredServer } = {}
-	local remaining = #ports
-	local doneSignal = Signal.new()
-
-	for _, port in ports do
-		task.spawn(function()
-			local probe = Client.new(host, port, https)
-			local ok, details = pcall(function()
-				return probe:fetchDetails(1.0):expect()
-			end)
-
-			if ok and details and type(details.name) == "string" then
-				local placeMatch = details.placeIds ~= nil
-					and game.PlaceId ~= 0
-					and table.find(details.placeIds, game.PlaceId) ~= nil
-				local gameMatch = details.gameId ~= nil
-					and game.GameId ~= 0
-					and details.gameId == game.GameId
-
-				table.insert(results, {
-					port = port,
-					name = details.name,
-					placeIds = details.placeIds or {},
-					gameId = details.gameId,
-					scriptsOnly = details.scriptsOnly == true,
-					isBoundMatch = placeMatch or gameMatch,
-					label = `{details.name} :{port}`,
-				})
-			end
-
-			remaining -= 1
-			if remaining <= 0 then
-				doneSignal:Fire()
-			end
-		end)
-	end
-
-	if remaining > 0 then
-		doneSignal:Wait()
-	end
-
-	table.sort(results, function(a, b)
-		if a.isBoundMatch ~= b.isBoundMatch then
-			return a.isBoundMatch
+	for p = PORT_SCAN_START, PORT_SCAN_END do
+		if not seenPort[p] then
+			table.insert(ports, p)
+			seenPort[p] = true
 		end
-		return a.port < b.port
-	end)
+	end
 
+	local results = self:probePorts(ports, manual)
 	self.discoveredServers:set(results)
 
 	-- Keep selectedPort pointing to a valid discovered server when available
@@ -289,13 +496,53 @@ function App:scanPorts(manual: boolean?): { Types.DiscoveredServer }
 	return results
 end
 
-function App:switchServer(port: number)
+function App:applyRemoteTarget(target: Types.PluginTarget): boolean
+	if type(target) ~= "table" or type(target.port) ~= "number" or target.port < 1 or target.port > 65535 then
+		return false
+	end
+
+	local nonce = if type(target.nonce) == "number" then target.nonce else 0
+	if nonce <= self.lastAppliedTargetNonce then
+		return false
+	end
+
+	if not matchesRemoteTarget(target, self.port, self.core ~= nil) then
+		return false
+	end
+
+	self.lastAppliedTargetNonce = nonce
+	self.lastSeenTargetNonce = math.max(self.lastSeenTargetNonce, nonce)
+
+	local targetHost = if type(target.host) == "string" and target.host ~= "" then target.host else self.host
+	if self.core and sameTargetHost(self.host, targetHost) and self.port == target.port then
+		return false
+	end
+
+	self:switchServer(target.port, targetHost, true)
+	return true
+end
+
+function App:switchServer(port: number, host: string?, remote: boolean?)
+	if not remote then
+		self.lastAppliedTargetNonce = math.max(self.lastAppliedTargetNonce, self.lastSeenTargetNonce)
+	end
+
 	self.userDisconnected = false
 	self:disconnect(true)
+
+	if type(host) == "string" and host ~= "" then
+		self.host = host
+		persistSetting("Host", host)
+	end
+
 	self.port = port
 	self.selectedPort:set(port)
-	Config:set("Port", port, "Place")
-	self:appendSyncLog("->", { `Switch to :{port}` })
+	persistSetting("Port", port)
+	self.statusMessage:set(`Switching to {self.host}:{port}...`)
+	self:appendSyncLog("->", { if remote then `Remote switch :{port}` else `Switch to :{port}` })
+	if remote then
+		print(`[Polaris] Remote switch -> {self.host}:{port}`)
+	end
 	self:connect(false)
 end
 
@@ -347,68 +594,119 @@ end
 function App:startBoundProbe()
 	task.spawn(function()
 		local connectedTicks = 0
+		-- Run a full 8000..8010 discovery once on startup if fast-path finds nothing,
+		-- then throttle full scans to every FULL_SCAN_EVERY_TICKS ticks.
+		local disconnectedTicks = FULL_SCAN_EVERY_TICKS - 1
 
 		while true do
 			if not self.core then
 				connectedTicks = 0
-				local servers = self:scanPorts(false)
-				local target = `{self.host}:{self.port}`
+				-- Always check configured port + port 8000 first (fast path, 1-2 requests)
+				-- so live servers and remote switch beacons respond immediately.
+				local servers = self:fastProbe()
 
-				if #servers == 0 then
-					self.statusMessage:set(`Waiting for polaris serve on {target}...`)
-				elseif not self.core then
-					-- Prefer a server explicitly bound to this PlaceId/GameId
-					local boundMatch: Types.DiscoveredServer? = nil
-					local portMatch: Types.DiscoveredServer? = nil
+				if self.pendingRemoteTarget and self:applyRemoteTarget(self.pendingRemoteTarget) then
+					disconnectedTicks = 0
+				else
+					local hasFreeCandidate = false
 					for _, srv in servers do
-						if srv.isBoundMatch and not boundMatch then
-							boundMatch = srv
-						end
-						if srv.port == self.port then
-							portMatch = srv
+						if not srv.occupied and not srv.isBoundMismatch then
+							hasFreeCandidate = true
+							break
 						end
 					end
 
-					local autoEnabled = Config:get("AutoConnect") and not self.userDisconnected
-					local boundAutoEnabled = Config:get("AutoConnectBound") and not self.userDisconnected
-					local chosen: Types.DiscoveredServer? = nil
-
-					if boundMatch and (boundAutoEnabled or autoEnabled) then
-						chosen = boundMatch
-					elseif portMatch and autoEnabled then
-						chosen = portMatch
-					elseif #servers == 1 and autoEnabled then
-						chosen = servers[1]
-					end
-
-					if chosen then
-						if chosen.port ~= self.port then
-							self.port = chosen.port
-							self.selectedPort:set(chosen.port)
-							Config:set("Port", chosen.port, "Place")
+					-- Run the wider 8000..8010 scan when fast-path found no free matching
+					-- server (e.g. :8000 is occupied by another Studio window), throttled
+					-- so WinInet never gets saturated.
+					if not hasFreeCandidate then
+						disconnectedTicks += 1
+						if disconnectedTicks >= FULL_SCAN_EVERY_TICKS then
+							disconnectedTicks = 0
+							servers = self:scanPorts(false)
 						end
-						Log.info("Auto-connecting to Polaris project:", chosen.label)
-						self.statusMessage:set(`Connecting to {chosen.label}...`)
-						self:connect(true)
 					else
-						local labels = {}
+						disconnectedTicks = 0
+					end
+
+					local target = `{self.host}:{self.port}`
+
+					if self.pendingRemoteTarget and self:applyRemoteTarget(self.pendingRemoteTarget) then
+						-- Remote switch directive applied immediately
+					elseif #servers == 0 then
+						self.statusMessage:set(`Waiting for polaris serve on {target}...`)
+					elseif not self.core then
+						-- Never auto-connect to a server already occupied by another Studio
+						-- window or bound to a different PlaceId/GameId.
+						local freeServers: { Types.DiscoveredServer } = {}
+						local boundMatch: Types.DiscoveredServer? = nil
+						local nameMatch: Types.DiscoveredServer? = nil
+						local portMatch: Types.DiscoveredServer? = nil
 						for _, srv in servers do
-							table.insert(labels, srv.label)
+							if srv.occupied or srv.isBoundMismatch then
+								continue
+							end
+							table.insert(freeServers, srv)
+							if srv.isBoundMatch and not boundMatch then
+								boundMatch = srv
+							end
+							if srv.isNameMatch and not nameMatch then
+								nameMatch = srv
+							end
+							if srv.port == self.port then
+								portMatch = srv
+							end
 						end
-						if portMatch then
-							self.statusMessage:set(`Server ready: {portMatch.label} — click Connect`)
+
+						local autoEnabled = Config:get("AutoConnect") and not self.userDisconnected
+						local boundAutoEnabled = Config:get("AutoConnectBound") and not self.userDisconnected
+						local chosen: Types.DiscoveredServer? = nil
+
+						if boundMatch and (boundAutoEnabled or autoEnabled) then
+							chosen = boundMatch
+						elseif nameMatch and autoEnabled then
+							chosen = nameMatch
+						elseif portMatch and autoEnabled then
+							chosen = portMatch
+						elseif #freeServers == 1 and autoEnabled then
+							chosen = freeServers[1]
+						end
+
+						if chosen then
+							if chosen.port ~= self.port then
+								self.port = chosen.port
+								self.selectedPort:set(chosen.port)
+								persistSetting("Port", chosen.port)
+							end
+							Log.info("Auto-connecting to Polaris project:", chosen.label)
+							self.statusMessage:set(`Connecting to {chosen.label}...`)
+							self:connect(true)
+						elseif #freeServers == 0 then
+							self.statusMessage:set(`Active servers are in use by other Studio windows or places`)
 						else
-							self.statusMessage:set(
-								`No server on :{self.port}. Active: {table.concat(labels, ", ")}`
-							)
+							local labels = {}
+							for _, srv in freeServers do
+								table.insert(labels, srv.label)
+							end
+							if portMatch then
+								self.statusMessage:set(`Server ready: {portMatch.label} — click Connect`)
+							else
+								self.statusMessage:set(
+									`No server on :{self.port}. Free: {table.concat(labels, ", ")}`
+								)
+							end
 						end
 					end
 				end
 			else
+				disconnectedTicks = 0
 				connectedTicks += 1
 				if connectedTicks >= 4 then
 					connectedTicks = 0
-					self:scanPorts(false)
+					self:fastProbe()
+					if self.pendingRemoteTarget then
+						self:applyRemoteTarget(self.pendingRemoteTarget)
+					end
 				end
 			end
 
@@ -758,11 +1056,35 @@ function App:connect(silent: boolean?)
 		})
 
 		self:appendSyncLog("✓", { `Connected: {projectDetails.name} :{self.port}` })
+		print(`[Polaris] Connected: {projectDetails.name} ({self.host}:{self.port})`)
 		self:setIcon("Ok")
 	end)
 
 	self.core:onSyncLog(function(dir, items)
 		self:appendSyncLog(dir, items)
+	end)
+
+	self.core:onSwitchServer(function(data)
+		local port = data.port
+		if type(port) ~= "number" or port < 1 or port > 65535 then
+			return
+		end
+		if type(data.nonce) == "number" and data.nonce > 0 then
+			if data.nonce <= self.lastAppliedTargetNonce then
+				return
+			end
+			self.lastAppliedTargetNonce = data.nonce
+			self.lastSeenTargetNonce = math.max(self.lastSeenTargetNonce, data.nonce)
+		end
+
+		local targetHost = if type(data.host) == "string" and data.host ~= "" then data.host else self.host
+		if sameTargetHost(self.host, targetHost) and self.port == port then
+			return
+		end
+
+		task.defer(function()
+			self:switchServer(port, targetHost, true)
+		end)
 	end)
 
 	self.core:onSync(function(kind, data)
@@ -815,6 +1137,7 @@ function App:connect(silent: boolean?)
 		-- auto-connect loop silently reconnects or lists other active ports.
 		if isTransientConnectionError(err) or Config:get("AutoReconnect") then
 			local errText = if type(err) == "table" and err.message then err.message else tostring(err)
+			Log.warn(`Connection to {target} failed: {errText}`)
 			self.syncState:set("Error")
 			self.syncError:set(`Disconnected from {target}: {errText}`)
 			self.statusMessage:set(`Reconnecting to {target}...`)
@@ -860,6 +1183,7 @@ function App:isConnected()
 end
 
 function App:setHost(host: string)
+	self.lastAppliedTargetNonce = math.max(self.lastAppliedTargetNonce, self.lastSeenTargetNonce)
 	self.host = host
 	if not self.core then
 		self.statusMessage:set(`Waiting for polaris serve on {self.host}:{self.port}...`)
@@ -867,6 +1191,7 @@ function App:setHost(host: string)
 end
 
 function App:setPort(port: number)
+	self.lastAppliedTargetNonce = math.max(self.lastAppliedTargetNonce, self.lastSeenTargetNonce)
 	self.port = port
 	if not self.core then
 		self.statusMessage:set(`Waiting for polaris serve on {self.host}:{self.port}...`)

@@ -58,6 +58,24 @@ async fn main(
 		}
 	}
 
+	// Prevent two different Roblox Studio windows from editing the same project
+	// simultaneously (which would corrupt disk/Studio via competing syncback).
+	// Playtest server/client bridges are always allowed alongside the Edit client.
+	if request.role == "edit" {
+		if let Some((other_id, other_name)) = core.queue().has_other_edit_client(request.client_id) {
+			trace!(
+				"Rejected duplicate edit subscription from {} (client {}); already attached: {} (client {})",
+				request.name,
+				request.client_id,
+				other_name,
+				other_id
+			);
+			return HttpResponse::Conflict().body(format!(
+				"Another Roblox Studio instance ('{other_name}') is already connected to this project. Disconnect it first or serve on a separate project/port."
+			));
+		}
+	}
+
 	let mode = if request.role == "edit" { "edit" } else { "play" };
 	core.note_studio_info(request.place_id, request.game_id, Some(mode), request.team_create);
 

@@ -16,6 +16,7 @@ use crate::{
 	},
 	ext::{PathExt, ResultExt},
 	glob::Glob,
+	plugin_target::PluginTarget,
 	resolution::UnresolvedValue,
 	util::serialize_json,
 };
@@ -253,6 +254,12 @@ pub struct ProjectDetails {
 	root_refs: Vec<Ref>,
 	#[serde(default)]
 	scripts_only: bool,
+	#[serde(default)]
+	occupied: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	connected_client: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	plugin_target: Option<PluginTarget>,
 }
 
 /// Compares what a project says it belongs to with what the editor reports.
@@ -304,11 +311,25 @@ impl ProjectDetails {
 				vec![tree.root_ref()]
 			},
 			scripts_only: false,
+			occupied: false,
+			connected_client: None,
+			plugin_target: None,
 		}
 	}
 
 	pub fn with_scripts_only(mut self, scripts_only: bool) -> Self {
 		self.scripts_only = scripts_only;
+		self
+	}
+
+	pub fn with_occupancy(mut self, occupied: bool, connected_client: Option<String>) -> Self {
+		self.occupied = occupied;
+		self.connected_client = connected_client;
+		self
+	}
+
+	pub fn with_plugin_target(mut self, plugin_target: Option<PluginTarget>) -> Self {
+		self.plugin_target = plugin_target;
 		self
 	}
 }
