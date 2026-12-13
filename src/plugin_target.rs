@@ -247,11 +247,7 @@ pub fn read_active() -> Option<PluginTarget> {
 
 /// Resolves the best matching active directive for a specific Roblox Studio
 /// instance identified by `(place_id, game_id, place_name)`.
-pub fn read_active_for(
-	place_id: Option<u64>,
-	game_id: Option<u64>,
-	place_name: Option<&str>,
-) -> Option<PluginTarget> {
+pub fn read_active_for(place_id: Option<u64>, game_id: Option<u64>, place_name: Option<&str>) -> Option<PluginTarget> {
 	let active = read_all_active();
 	select_best_target(&active, place_id, game_id, place_name).cloned()
 }
@@ -271,12 +267,7 @@ pub fn select_best_target<'a>(
 
 /// Persists a new monotonic plugin target directive to `~/.polaris/plugin-target.json`
 /// without overwriting active directives targeting other Studio windows/places.
-pub fn write_target(
-	host: &str,
-	port: u16,
-	place_ids: Vec<u64>,
-	game_id: Option<u64>,
-) -> Result<PluginTarget> {
+pub fn write_target(host: &str, port: u16, place_ids: Vec<u64>, game_id: Option<u64>) -> Result<PluginTarget> {
 	write_target_scoped(host, port, place_ids, game_id, None, None, false)
 }
 
@@ -304,9 +295,7 @@ pub fn write_target_scoped(
 		.max(store.last_nonce);
 	let nonce = now.max(max_existing.saturating_add(1));
 
-	let cleaned_name = place_name
-		.map(|s| s.trim().to_owned())
-		.filter(|s| !s.is_empty());
+	let cleaned_name = place_name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
 
 	let target = PluginTarget {
 		host: normalize_host(host),
@@ -360,10 +349,7 @@ fn post_switch_to_session(address: &str, target: &PluginTarget) -> Option<usize>
 		return None;
 	}
 	let body: Value = resp.json().unwrap_or_else(|_| json!({}));
-	let clients = body
-		.get("clientsNotified")
-		.and_then(|v| v.as_u64())
-		.unwrap_or(0) as usize;
+	let clients = body.get("clientsNotified").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
 	Some(clients)
 }
 

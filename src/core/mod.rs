@@ -509,7 +509,11 @@ impl Core {
 								.chars()
 								.take_while(|c| c.is_ascii_digit())
 								.collect();
-							if digits.is_empty() { None } else { Some(format!(":{digits}")) }
+							if digits.is_empty() {
+								None
+							} else {
+								Some(format!(":{digits}"))
+							}
 						})
 						.unwrap_or_default();
 					return Some(format!("{local}{line_suffix}"));
@@ -537,7 +541,11 @@ impl Core {
 					let after = &rest[end..];
 					let line_suffix = if let Some(after_colon) = after.strip_prefix(':') {
 						let digits: String = after_colon.chars().take_while(|c| c.is_ascii_digit()).collect();
-						if digits.is_empty() { String::new() } else { format!(":{digits}") }
+						if digits.is_empty() {
+							String::new()
+						} else {
+							format!(":{digits}")
+						}
 					} else {
 						String::new()
 					};
@@ -614,7 +622,7 @@ impl Core {
 		let workspace_dir = self.project().workspace_dir.clone();
 		let tree = self.tree();
 		let mut warnings = Vec::new();
-		let mut req_graph: HashMap<Ref, Vec<(Ref, usize, Option<String>)>> = HashMap::new();
+		let mut req_graph: RequireGraph = HashMap::new();
 		lint_tree_walk(&tree, tree.root_ref(), &workspace_dir, &mut warnings, &mut req_graph);
 		detect_require_cycles(&tree, &req_graph, &workspace_dir, &mut warnings);
 		warnings
@@ -907,11 +915,7 @@ impl Core {
 				.replace('\\', "/")
 		};
 
-		fn walk_snap(
-			snap: &Snapshot,
-			workspace_dir: &Path,
-			out: &mut Vec<crate::server::CompileCheckScript>,
-		) {
+		fn walk_snap(snap: &Snapshot, workspace_dir: &Path, out: &mut Vec<crate::server::CompileCheckScript>) {
 			if util::is_script(&snap.class) {
 				if let Some(Variant::String(source)) = snap.properties.get(&ustr("Source")) {
 					let file = snap
@@ -1189,12 +1193,14 @@ fn validate_tree_walk(tree: &Tree, id: Ref, issues: &mut Vec<SyntaxIssue>) {
 	}
 }
 
+type RequireGraph = HashMap<Ref, Vec<(Ref, usize, Option<String>)>>;
+
 fn lint_tree_walk(
 	tree: &Tree,
 	id: Ref,
 	workspace_dir: &Path,
 	warnings: &mut Vec<crate::luau_check::LintWarning>,
-	req_graph: &mut HashMap<Ref, Vec<(Ref, usize, Option<String>)>>,
+	req_graph: &mut RequireGraph,
 ) {
 	let Some(inst) = tree.get_instance(id) else {
 		return;
@@ -1245,17 +1251,16 @@ fn lint_tree_walk(
 						resolved_ok = false;
 						break;
 					};
-					let found = cur_inst.children().iter().copied().find(|&child_id| {
-						tree.get_instance(child_id)
-							.is_some_and(|c| c.name == *seg)
-					});
+					let found = cur_inst
+						.children()
+						.iter()
+						.copied()
+						.find(|&child_id| tree.get_instance(child_id).is_some_and(|c| c.name == *seg));
 					if let Some(next_id) = found {
 						cur = next_id;
 					} else {
 						resolved_ok = false;
-						let is_disk_managed = tree
-							.get_meta(cur)
-							.is_some_and(|m| !m.source.paths().is_empty());
+						let is_disk_managed = tree.get_meta(cur).is_some_and(|m| !m.source.paths().is_empty());
 						if is_disk_managed {
 							missing_seg = Some(seg.as_str());
 						}
@@ -1287,7 +1292,7 @@ fn lint_tree_walk(
 
 fn detect_require_cycles(
 	tree: &Tree,
-	graph: &HashMap<Ref, Vec<(Ref, usize, Option<String>)>>,
+	graph: &RequireGraph,
 	workspace_dir: &Path,
 	warnings: &mut Vec<crate::luau_check::LintWarning>,
 ) {
@@ -1299,7 +1304,7 @@ fn detect_require_cycles(
 	fn dfs(
 		u: Ref,
 		tree: &Tree,
-		graph: &HashMap<Ref, Vec<(Ref, usize, Option<String>)>>,
+		graph: &RequireGraph,
 		workspace_dir: &Path,
 		state: &mut HashMap<Ref, u8>,
 		stack: &mut Vec<Ref>,
@@ -1312,35 +1317,33 @@ fn detect_require_cycles(
 			for (v, line, file) in edges {
 				match state.get(v).copied().unwrap_or(0) {
 					0 => dfs(*v, tree, graph, workspace_dir, state, stack, reported, warnings),
-					1 => {
-						if reported.insert((u, *v)) {
-							let cycle_names: Vec<String> = stack
-								.iter()
-								.skip_while(|&&node| node != *v)
-								.chain(std::iter::once(v))
-								.map(|&node| {
-									tree.get_instance(node)
-										.map(|i| i.name.clone())
-										.unwrap_or_else(|| String::from("?"))
+					1 if reported.insert((u, *v)) => {
+						let cycle_names: Vec<String> = stack
+							.iter()
+							.skip_while(|&&node| node != *v)
+							.chain(std::iter::once(v))
+							.map(|&node| {
+								tree.get_instance(node)
+									.map(|i| i.name.clone())
+									.unwrap_or_else(|| String::from("?"))
+							})
+							.collect();
+						let file_hint = file.clone().or_else(|| {
+							tree.get_meta(u).and_then(|m| {
+								m.source.paths().first().map(|p| {
+									p.strip_prefix(workspace_dir)
+										.unwrap_or(p)
+										.to_string_lossy()
+										.replace('\\', "/")
 								})
-								.collect();
-							let file_hint = file.clone().or_else(|| {
-								tree.get_meta(u).and_then(|m| {
-									m.source.paths().first().map(|p| {
-										p.strip_prefix(workspace_dir)
-											.unwrap_or(p)
-											.to_string_lossy()
-											.replace('\\', "/")
-									})
-								})
-							});
-							warnings.push(crate::luau_check::LintWarning {
-								file: file_hint,
-								line: *line,
-								rule: String::from("require-cycle"),
-								message: format!("Circular require detected: {}", cycle_names.join(" -> ")),
-							});
-						}
+							})
+						});
+						warnings.push(crate::luau_check::LintWarning {
+							file: file_hint,
+							line: *line,
+							rule: String::from("require-cycle"),
+							message: format!("Circular require detected: {}", cycle_names.join(" -> ")),
+						});
 					}
 					_ => {}
 				}
@@ -1354,7 +1357,16 @@ fn detect_require_cycles(
 	roots.sort_by_key(|r| tree.get_instance(*r).map(|i| i.name.clone()).unwrap_or_default());
 	for node in roots {
 		if state.get(&node).copied().unwrap_or(0) == 0 {
-			dfs(node, tree, graph, workspace_dir, &mut state, &mut stack, &mut reported, warnings);
+			dfs(
+				node,
+				tree,
+				graph,
+				workspace_dir,
+				&mut state,
+				&mut stack,
+				&mut reported,
+				warnings,
+			);
 		}
 	}
 }

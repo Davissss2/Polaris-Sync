@@ -243,7 +243,10 @@ fn queue_defers_disk_changes_during_playtest_and_flushes_on_return_to_edit() {
 
 	// Disk edit arrives during Playtest -> must be deferred, not sent to paused Edit DM
 	let mut changes = Changes::new();
-	changes.add(Snapshot::new().with_name("Combat").with_class("ModuleScript"), rbx_dom_weak::types::Ref::new());
+	changes.add(
+		Snapshot::new().with_name("Combat").with_class("ModuleScript"),
+		rbx_dom_weak::types::Ref::new(),
+	);
 	queue.push(polaris::server::SyncChanges(changes), None).unwrap();
 
 	assert_eq!(queue.pending_playtest_changes(), 1);
@@ -275,7 +278,10 @@ fn compile_check_and_verify_sync_messages_serialize_with_expected_keys() {
 	});
 	let compile_json = serde_json::to_value(&compile_msg).unwrap();
 	assert_eq!(compile_json["CompileCheckRequest"]["requestId"], "req-compile");
-	assert_eq!(compile_json["CompileCheckRequest"]["scripts"][0]["file"], "src/UIController.luau");
+	assert_eq!(
+		compile_json["CompileCheckRequest"]["scripts"][0]["file"],
+		"src/UIController.luau"
+	);
 
 	let verify_msg = polaris::server::Message::VerifySyncRequest(polaris::server::VerifySyncRequest {
 		request_id: String::from("req-verify"),
@@ -331,7 +337,7 @@ fn switch_server_message_and_queue_delivery() {
 		force: false,
 	};
 
-	let encoded = serde_json::to_value(&polaris::server::Message::SwitchServer(msg.clone())).unwrap();
+	let encoded = serde_json::to_value(polaris::server::Message::SwitchServer(msg.clone())).unwrap();
 	assert_eq!(encoded["SwitchServer"]["host"], "localhost");
 	assert_eq!(encoded["SwitchServer"]["port"], 8003);
 	assert_eq!(encoded["SwitchServer"]["nonce"], 42);
@@ -373,10 +379,7 @@ fn multi_studio_isolation_editor_lock_and_target_routing() {
 	queue.subscribe_with_role(101, "GameA", "edit").unwrap();
 	queue.subscribe_with_role(102, "GameA_Server", "server").unwrap();
 	assert!(queue.has_other_edit_client(101).is_none());
-	assert_eq!(
-		queue.has_other_edit_client(202),
-		Some((101, String::from("GameA")))
-	);
+	assert_eq!(queue.has_other_edit_client(202), Some((101, String::from("GameA"))));
 
 	// 2. Concurrent directives for multiple Studio windows resolve strictly per window
 	let targets = vec![

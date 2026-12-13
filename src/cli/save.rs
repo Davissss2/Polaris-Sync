@@ -157,9 +157,7 @@ fn send_save_shortcut(target_title: Option<String>) -> Result<()> {
 				studio::focus(None)?;
 			}
 		} else if studio_count > 1 {
-			anyhow::bail!(
-				"Refused to send blind Ctrl+S while {studio_count} Roblox Studio windows are open"
-			);
+			anyhow::bail!("Refused to send blind Ctrl+S while {studio_count} Roblox Studio windows are open");
 		} else {
 			studio::focus(None)?;
 		}
@@ -185,9 +183,7 @@ fn send_save_shortcut(target_title: Option<String>) -> Result<()> {
 				studio::focus(None)?;
 			}
 		} else if studio_count > 1 {
-			anyhow::bail!(
-				"Refused to send blind Cmd+S while {studio_count} Roblox Studio windows are open"
-			);
+			anyhow::bail!("Refused to send blind Cmd+S while {studio_count} Roblox Studio windows are open");
 		} else {
 			studio::focus(None)?;
 		}

@@ -62,15 +62,9 @@ impl SwitchPort {
 		}
 
 		if report.already_connected {
-			argon_info!(
-				"Roblox Studio is already connected to {}",
-				report.address.bold()
-			);
+			argon_info!("Roblox Studio is already connected to {}", report.address.bold());
 		} else if report.studio_connected {
-			argon_info!(
-				"Switched Roblox Studio plugin to {} (connected)",
-				report.address.bold()
-			);
+			argon_info!("Switched Roblox Studio plugin to {} (connected)", report.address.bold());
 		} else if report.clients_notified > 0 || report.beacon_served {
 			argon_info!(
 				"Sent switch directive for {} to Roblox Studio ({} client(s) notified)",

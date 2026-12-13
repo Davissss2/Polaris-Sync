@@ -137,7 +137,14 @@ pub fn is_mcp_process(pid: u32) -> bool {
 			 if ($p -and $p.CommandLine) {{ Write-Output $p.CommandLine }}"
 		);
 		let output = Command::new("powershell.exe")
-			.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+			.args([
+				"-NoProfile",
+				"-NonInteractive",
+				"-WindowStyle",
+				"Hidden",
+				"-Command",
+				&script,
+			])
 			.creation_flags(0x0800_0000)
 			.output();
 		if let Ok(output) = output {
@@ -153,7 +160,10 @@ pub fn is_mcp_process(pid: u32) -> bool {
 			let cmd = String::from_utf8_lossy(&raw).to_lowercase();
 			return cmd.split('\0').any(|tok| tok == "mcp");
 		}
-		if let Ok(output) = Command::new("ps").args(["-p", &pid.to_string(), "-o", "args="]).output() {
+		if let Ok(output) = Command::new("ps")
+			.args(["-p", &pid.to_string(), "-o", "args="])
+			.output()
+		{
 			let cmd = String::from_utf8_lossy(&output.stdout).to_lowercase();
 			return cmd.split_whitespace().any(|tok| tok == "mcp");
 		}

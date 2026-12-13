@@ -1224,7 +1224,15 @@ fn check_local_register_limit(tokens: &[Token], file: Option<&str>, issues: &mut
 										if count > 0
 											&& matches!(
 												name.as_str(),
-												"local" | "if" | "for" | "while" | "repeat" | "return" | "end" | "function" | "do"
+												"local"
+													| "if"
+													| "for"
+													| "while"
+													| "repeat"
+													| "return"
+													| "end"
+													| "function"
+													| "do"
 											) {
 											break;
 										}
@@ -1310,7 +1318,8 @@ fn check_local_register_limit(tokens: &[Token], file: Option<&str>, issues: &mut
 								|| matches!(
 									&p.kind,
 									TokenKind::Symbol(s) if s == ";"
-								) || matches!(
+								)
+								|| matches!(
 									&p.kind,
 									TokenKind::Ident(s) if matches!(s.as_str(), "then" | "else" | "do" | "repeat")
 								)
@@ -1440,7 +1449,10 @@ pub fn lint_luau_source_with_role(
 				("LocalPlayer", "Players.LocalPlayer is always nil on the server"),
 				("UserInputService", "UserInputService only works on the client"),
 				("ContextActionService", "ContextActionService only works on the client"),
-				("RenderStepped", "RunService.RenderStepped only fires on the client (use Heartbeat)"),
+				(
+					"RenderStepped",
+					"RunService.RenderStepped only fires on the client (use Heartbeat)",
+				),
 			] {
 				if code_part.contains(pattern) {
 					warnings.push(LintWarning {
@@ -1454,11 +1466,7 @@ pub fn lint_luau_source_with_role(
 		}
 
 		if deprecated_reported < 5 {
-			for (legacy, modern) in [
-				("wait", "task.wait"),
-				("spawn", "task.spawn"),
-				("delay", "task.delay"),
-			] {
+			for (legacy, modern) in [("wait", "task.wait"), ("spawn", "task.spawn"), ("delay", "task.delay")] {
 				if has_bare_call(code_part, legacy) {
 					deprecated_reported += 1;
 					warnings.push(LintWarning {
@@ -1470,7 +1478,14 @@ pub fn lint_luau_source_with_role(
 					break;
 				}
 			}
-			for legacy_mover in ["\"BodyVelocity\"", "'BodyVelocity'", "\"BodyPosition\"", "'BodyPosition'", "\"BodyGyro\"", "'BodyGyro'"] {
+			for legacy_mover in [
+				"\"BodyVelocity\"",
+				"'BodyVelocity'",
+				"\"BodyPosition\"",
+				"'BodyPosition'",
+				"\"BodyGyro\"",
+				"'BodyGyro'",
+			] {
 				if code_part.contains(legacy_mover) {
 					deprecated_reported += 1;
 					warnings.push(LintWarning {
@@ -1606,9 +1621,7 @@ fn parse_static_require_expr(expr: &str, line: usize) -> Option<StaticRequire> {
 	}
 
 	let is_ident = |s: &str| {
-		!s.is_empty()
-			&& s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-			&& !s.as_bytes()[0].is_ascii_digit()
+		!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !s.as_bytes()[0].is_ascii_digit()
 	};
 
 	if let Some(rest) = expr.strip_prefix("script.") {
@@ -1772,9 +1785,15 @@ while true do
 end
 "#;
 		let warnings = lint_luau_source(src, Some("src/Server/Bad.server.luau"), false);
-		assert!(warnings.iter().any(|w| w.rule == "server-client-only" && w.message.contains("UserInputService")));
-		assert!(warnings.iter().any(|w| w.rule == "server-client-only" && w.message.contains("LocalPlayer")));
-		assert!(warnings.iter().any(|w| w.rule == "deprecated-api" && w.message.contains("wait()")));
+		assert!(warnings
+			.iter()
+			.any(|w| w.rule == "server-client-only" && w.message.contains("UserInputService")));
+		assert!(warnings
+			.iter()
+			.any(|w| w.rule == "server-client-only" && w.message.contains("LocalPlayer")));
+		assert!(warnings
+			.iter()
+			.any(|w| w.rule == "deprecated-api" && w.message.contains("wait()")));
 		assert!(warnings.iter().any(|w| w.rule == "unbounded-loop"));
 
 		// Safe loop with task.wait must NOT trigger unbounded-loop or deprecated-api

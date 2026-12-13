@@ -114,11 +114,7 @@ fn sync_serve_pid_file(sessions: &Sessions) {
 	if pids.is_empty() {
 		let _ = fs::remove_file(path);
 	} else {
-		let content = pids
-			.iter()
-			.map(|p| p.to_string())
-			.collect::<Vec<_>>()
-			.join("\n");
+		let content = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("\n");
 		let _ = fs::write(path, format!("{content}\n"));
 	}
 }

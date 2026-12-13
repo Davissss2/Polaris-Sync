@@ -111,7 +111,9 @@ impl Push {
 			let checked = value["checkedScripts"].as_u64().unwrap_or(0);
 
 			if self.dry_run {
-				argon_info!("Dry-run push: +{additions} ~{updates} -{removals} (inSync: {in_sync}, checked: {checked})");
+				argon_info!(
+					"Dry-run push: +{additions} ~{updates} -{removals} (inSync: {in_sync}, checked: {checked})"
+				);
 			} else {
 				argon_info!(
 					"Pushed changes to Studio: +{additions} ~{updates} -{removals} (acknowledged: {ack}, inSync: {in_sync}, checked: {checked})"
@@ -157,7 +159,16 @@ pub fn run_push(
 	mode: &str,
 	timeout_ms: u64,
 ) -> Result<Value> {
-	run_push_with_scope(target, scripts_only, validate, dry_run, force_full, mode, "auto", timeout_ms)
+	run_push_with_scope(
+		target,
+		scripts_only,
+		validate,
+		dry_run,
+		force_full,
+		mode,
+		"auto",
+		timeout_ms,
+	)
 }
 
 #[allow(clippy::too_many_arguments)]

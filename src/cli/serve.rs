@@ -59,10 +59,7 @@ impl ServeStop {
 		let targets: Vec<(String, sessions::Session)> = if self.all {
 			all_sessions.into_iter().collect()
 		} else if let Some(ref sid) = self.session {
-			all_sessions
-				.into_iter()
-				.filter(|(id, _)| id == sid)
-				.collect()
+			all_sessions.into_iter().filter(|(id, _)| id == sid).collect()
 		} else if self.host.is_some() || self.port.is_some() {
 			all_sessions
 				.into_iter()
@@ -79,10 +76,7 @@ impl ServeStop {
 				.filter(|(_, s)| s.serves_project(&resolved))
 				.collect()
 		} else if let Some(session) = sessions::get(None, None, None)? {
-			all_sessions
-				.into_iter()
-				.filter(|(_, s)| s == &session)
-				.collect()
+			all_sessions.into_iter().filter(|(_, s)| s == &session).collect()
 		} else {
 			Vec::new()
 		};

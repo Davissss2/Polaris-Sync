@@ -548,7 +548,10 @@ pub async fn push(
 				.and_then(Value::as_u64)
 				.map(|n| n as usize)
 				.unwrap_or(expected_checked);
-			let synced = val.get("inSync").and_then(Value::as_bool).unwrap_or(mismatched.is_empty());
+			let synced = val
+				.get("inSync")
+				.and_then(Value::as_bool)
+				.unwrap_or(mismatched.is_empty());
 			(true, synced, checked, mismatched, compile_errors, recent)
 		} else {
 			// Lightweight SyncAckRequest (used for verifyScope="none", non-script pushes, or older plugins)
@@ -580,11 +583,7 @@ pub async fn push(
 		} else {
 			script_entries
 				.iter()
-				.filter(|entry| {
-					mismatched
-						.iter()
-						.any(|m| m.path == entry.path || m.file == entry.file)
-				})
+				.filter(|entry| mismatched.iter().any(|m| m.path == entry.path || m.file == entry.file))
 				.map(|entry| entry.id)
 				.collect()
 		};
@@ -631,7 +630,10 @@ pub async fn push(
 							.and_then(Value::as_u64)
 							.map(|n| n as usize)
 							.unwrap_or(expected_checked);
-						in_sync = val.get("inSync").and_then(Value::as_bool).unwrap_or(mismatched.is_empty());
+						in_sync = val
+							.get("inSync")
+							.and_then(Value::as_bool)
+							.unwrap_or(mismatched.is_empty());
 						acked = true;
 					}
 				}
@@ -2260,7 +2262,10 @@ pub async fn studio_sync_files(
 				Ok(Ok(val)) => {
 					if let Some(src) = val.get("source").and_then(Value::as_str) {
 						let tmp = full_path.with_extension("polaris-tmp");
-						if fs::write(&tmp, src.as_bytes()).and_then(|_| fs::rename(&tmp, &full_path)).is_ok() {
+						if fs::write(&tmp, src.as_bytes())
+							.and_then(|_| fs::rename(&tmp, &full_path))
+							.is_ok()
+						{
 							{
 								let mut tree = core.tree();
 								if let Some(inst) = tree.get_instance_mut(id) {
@@ -2969,7 +2974,10 @@ pub async fn studio_batch(
 			let limit = q.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
 			let contains = q.get("contains").and_then(Value::as_str);
 			let clear = q.get("clear").and_then(Value::as_bool).unwrap_or(false);
-			slots.push((kind, Slot::Immediate(core.query_playtest_logs(level, limit, contains, None, clear))));
+			slots.push((
+				kind,
+				Slot::Immediate(core.query_playtest_logs(level, limit, contains, None, clear)),
+			));
 			continue;
 		}
 
@@ -2992,9 +3000,10 @@ pub async fn studio_batch(
 					request_id: req_id.clone(),
 					path: q.get("path").and_then(Value::as_str).unwrap_or("game").to_owned(),
 					depth: (q.get("depth").and_then(Value::as_u64).unwrap_or(2) as usize).clamp(0, 6),
-					class_filter: q.get("classFilter").and_then(Value::as_array).map(|a| {
-						a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-					}),
+					class_filter: q
+						.get("classFilter")
+						.and_then(Value::as_array)
+						.map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
 					max_nodes: (q.get("maxNodes").and_then(Value::as_u64).unwrap_or(120) as usize).clamp(1, 500),
 					scripts_only: q.get("scriptsOnly").and_then(Value::as_bool).unwrap_or(false),
 				},
@@ -3004,12 +3013,14 @@ pub async fn studio_batch(
 				InspectInstanceRequest {
 					request_id: req_id.clone(),
 					path: q.get("path").and_then(Value::as_str).unwrap_or("").to_owned(),
-					paths: q.get("paths").and_then(Value::as_array).map(|a| {
-						a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-					}),
-					properties: q.get("properties").and_then(Value::as_array).map(|a| {
-						a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-					}),
+					paths: q
+						.get("paths")
+						.and_then(Value::as_array)
+						.map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
+					properties: q
+						.get("properties")
+						.and_then(Value::as_array)
+						.map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
 					include_source: q.get("includeSource").and_then(Value::as_bool).unwrap_or(false)
 						|| q.get("aroundLine").is_some(),
 					include_children: q.get("includeChildren").and_then(Value::as_bool).unwrap_or(false),
@@ -3035,9 +3046,10 @@ pub async fn studio_batch(
 					request_id: req_id.clone(),
 					query: q.get("query").and_then(Value::as_str).map(str::to_owned),
 					path: q.get("path").and_then(Value::as_str).unwrap_or("game").to_owned(),
-					class_filter: q.get("classFilter").and_then(Value::as_array).map(|a| {
-						a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-					}),
+					class_filter: q
+						.get("classFilter")
+						.and_then(Value::as_array)
+						.map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
 					tag: q.get("tag").and_then(Value::as_str).map(str::to_owned),
 					in_source: q.get("inSource").and_then(Value::as_bool).unwrap_or(false),
 					case_sensitive: q.get("caseSensitive").and_then(Value::as_bool).unwrap_or(false),
@@ -3117,7 +3129,10 @@ pub async fn studio_batch(
 				.collect();
 			handles
 				.into_iter()
-				.map(|h| h.join().unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "Worker panicked" })))
+				.map(|h| {
+					h.join()
+						.unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "Worker panicked" }))
+				})
 				.collect::<Vec<_>>()
 		})
 	})
@@ -3134,7 +3149,12 @@ pub async fn studio_batch(
 
 	let failed = results
 		.iter()
-		.filter(|r| !r.get("data").and_then(|d| d.get("ok")).and_then(Value::as_bool).unwrap_or(false))
+		.filter(|r| {
+			!r.get("data")
+				.and_then(|d| d.get("ok"))
+				.and_then(Value::as_bool)
+				.unwrap_or(false)
+		})
 		.count();
 
 	HttpResponse::Ok().json(serde_json::json!({

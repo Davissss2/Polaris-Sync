@@ -122,7 +122,8 @@ pub fn run_consent(target: &client_util::TargetSession, decision: Option<&str>) 
 
 fn fetch_pending(target: &client_util::TargetSession) -> Result<Option<Pending>> {
 	let client = client_util::shared_client();
-	let response = client_util::with_headers_timeout(client.get(format!("{}/status", target.address)), target, 1500).send()?;
+	let response =
+		client_util::with_headers_timeout(client.get(format!("{}/status", target.address)), target, 1500).send()?;
 
 	if !response.status().is_success() {
 		bail!("The session did not answer: {}", response.status());

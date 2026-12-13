@@ -420,12 +420,7 @@ impl Queue {
 
 	/// Number of individual disk changes currently queued while Studio is in Playtest.
 	pub fn pending_playtest_changes(&self) -> usize {
-		self.playtest_deferred
-			.read()
-			.unwrap()
-			.iter()
-			.map(Changes::total)
-			.sum()
+		self.playtest_deferred.read().unwrap().iter().map(Changes::total).sum()
 	}
 
 	/// Flushes all disk changes queued during Playtest to connected `"edit"` listeners.
@@ -447,7 +442,9 @@ impl Queue {
 			return 0;
 		}
 
-		let delivered = self.push_to_role(server::SyncChanges(merged.clone()), "edit").unwrap_or(false);
+		let delivered = self
+			.push_to_role(server::SyncChanges(merged.clone()), "edit")
+			.unwrap_or(false);
 		if !delivered {
 			// No edit client ready yet; keep the merged batch queued for when Edit reconnects.
 			write!(self.playtest_deferred).push(merged);
@@ -567,8 +564,6 @@ impl Queue {
 	/// Returns another live `"edit"` client if one (with a different `client_id`)
 	/// is already attached to this project.
 	pub fn has_other_edit_client(&self, client_id: u32) -> Option<(u32, String)> {
-		self.active_edit_clients()
-			.into_iter()
-			.find(|(id, _)| *id != client_id)
+		self.active_edit_clients().into_iter().find(|(id, _)| *id != client_id)
 	}
 }

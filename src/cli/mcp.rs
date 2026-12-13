@@ -272,12 +272,9 @@ fn opt_timeout_ms(args: &Value, default_secs: u64) -> u64 {
 }
 
 fn opt_str_list(args: &Value, key: &str) -> Option<Vec<String>> {
-	args.get(key).and_then(Value::as_array).map(|arr| {
-		arr.iter()
-			.filter_map(Value::as_str)
-			.map(str::to_owned)
-			.collect()
-	})
+	args.get(key)
+		.and_then(Value::as_array)
+		.map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 fn opt_usize(args: &Value, key: &str) -> Option<usize> {
@@ -430,10 +427,7 @@ fn resolve_target_or_autostart(
 }
 
 fn format_error_with_hints(val: &Value) -> String {
-	let err = val
-		.get("error")
-		.and_then(Value::as_str)
-		.unwrap_or("Operation failed");
+	let err = val.get("error").and_then(Value::as_str).unwrap_or("Operation failed");
 	let mut lines = vec![format!("ERR {err}")];
 	if let Some(code) = val.get("errorCode").and_then(Value::as_str) {
 		lines[0] = format!("ERR [{code}] {err}");
@@ -461,7 +455,11 @@ fn compact_status_text(report: &status::StatusReport) -> Value {
 	} else {
 		"stopped"
 	};
-	let studio = if report.studio_connected { "connected" } else { "disconnected" };
+	let studio = if report.studio_connected {
+		"connected"
+	} else {
+		"disconnected"
+	};
 	let mut head = vec![
 		if report.ok { "OK" } else { "ERR" }.to_string(),
 		format!("daemon={daemon}"),
@@ -567,7 +565,11 @@ fn compact_diff_text(val: Value, summary_only: bool, max_items: usize) -> Value 
 	if !summary_only {
 		if let Some(adds) = capped.get("additions").and_then(Value::as_array) {
 			for item in adds {
-				let path = item.get("path").or_else(|| item.get("name")).and_then(Value::as_str).unwrap_or("?");
+				let path = item
+					.get("path")
+					.or_else(|| item.get("name"))
+					.and_then(Value::as_str)
+					.unwrap_or("?");
 				let cls = item.get("className").and_then(Value::as_str).unwrap_or("");
 				if cls.is_empty() {
 					lines.push(format!("+ {path}"));
@@ -578,7 +580,11 @@ fn compact_diff_text(val: Value, summary_only: bool, max_items: usize) -> Value 
 		}
 		if let Some(upds) = capped.get("updates").and_then(Value::as_array) {
 			for item in upds {
-				let path = item.get("path").or_else(|| item.get("name")).and_then(Value::as_str).unwrap_or("?");
+				let path = item
+					.get("path")
+					.or_else(|| item.get("name"))
+					.and_then(Value::as_str)
+					.unwrap_or("?");
 				let props: Vec<&str> = item
 					.get("properties")
 					.and_then(Value::as_array)
@@ -793,7 +799,10 @@ fn compact_logs_response(val: Value) -> Value {
 			}
 		}
 	}
-	let matched = val.get("totalMatched").and_then(Value::as_u64).unwrap_or(lines.len() as u64);
+	let matched = val
+		.get("totalMatched")
+		.and_then(Value::as_u64)
+		.unwrap_or(lines.len() as u64);
 	let src = val
 		.get("source")
 		.and_then(Value::as_str)
@@ -996,12 +1005,9 @@ fn compact_set_props_response(val: Value) -> Value {
 					.and_then(Value::as_str)
 					.map(str::to_owned)
 					.or_else(|| {
-						item.get("errors").and_then(Value::as_array).map(|arr| {
-							arr.iter()
-								.filter_map(Value::as_str)
-								.collect::<Vec<_>>()
-								.join("; ")
-						})
+						item.get("errors")
+							.and_then(Value::as_array)
+							.map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
 					})
 					.unwrap_or_else(|| "failed".into());
 				if let Some(last) = item.get("lastValidPath").and_then(Value::as_str) {
@@ -1251,7 +1257,11 @@ fn compact_diagnose_response(val: Value) -> Value {
 	let mode = val
 		.get("studioMode")
 		.and_then(Value::as_str)
-		.or_else(|| val.get("daemon").and_then(|d| d.get("studioMode")).and_then(Value::as_str))
+		.or_else(|| {
+			val.get("daemon")
+				.and_then(|d| d.get("studioMode"))
+				.and_then(Value::as_str)
+		})
 		.unwrap_or("edit");
 	let mut head = vec![format!("# diagnose({scope}) {place} place={pid} mode={mode}")];
 	if let Some(mb) = val.get("memoryMb").and_then(Value::as_f64) {
@@ -1260,7 +1270,12 @@ fn compact_diagnose_response(val: Value) -> Value {
 	if let Some(cnt) = val.get("instanceCount").and_then(Value::as_u64) {
 		head.push(format!("inst={cnt}"));
 	}
-	if val.get("daemon").and_then(|d| d.get("liveOnly")).and_then(Value::as_bool) == Some(true) {
+	if val
+		.get("daemon")
+		.and_then(|d| d.get("liveOnly"))
+		.and_then(Value::as_bool)
+		== Some(true)
+	{
 		head.push("liveOnly".into());
 	}
 	let mut lines = vec![head.join(" | ")];
@@ -1288,7 +1303,11 @@ fn compact_diagnose_response(val: Value) -> Value {
 					let lvl = e.get("level").and_then(Value::as_str).unwrap_or("warn");
 					let msg = e.get("msg").and_then(Value::as_str).unwrap_or("");
 					let cnt = e.get("count").and_then(Value::as_u64).unwrap_or(1);
-					let file = e.get("file").and_then(Value::as_str).map(|f| format!(" -> {f}")).unwrap_or_default();
+					let file = e
+						.get("file")
+						.and_then(Value::as_str)
+						.map(|f| format!(" -> {f}"))
+						.unwrap_or_default();
 					let mult = if cnt > 1 { format!(" x{cnt}") } else { String::new() };
 					lines.push(format!("  [{lvl}{mult}] {msg}{file}"));
 					if let Some(st) = e.get("stack").and_then(Value::as_str) {
@@ -1328,12 +1347,30 @@ fn compact_diagnose_response(val: Value) -> Value {
 
 	if let Some(ui) = val.get("ui") {
 		let st = ui.get("stats");
-		let sg = st.and_then(|s| s.get("screenGuis")).and_then(Value::as_u64).unwrap_or(0);
-		let go = st.and_then(|s| s.get("guiObjects")).and_then(Value::as_u64).unwrap_or(0);
-		let off = st.and_then(|s| s.get("offsetCount")).and_then(Value::as_u64).unwrap_or(0);
-		let clip = st.and_then(|s| s.get("textClippedCount")).and_then(Value::as_u64).unwrap_or(0);
-		let emp = st.and_then(|s| s.get("emptyImageCount")).and_then(Value::as_u64).unwrap_or(0);
-		let zero = st.and_then(|s| s.get("zeroSizeCount")).and_then(Value::as_u64).unwrap_or(0);
+		let sg = st
+			.and_then(|s| s.get("screenGuis"))
+			.and_then(Value::as_u64)
+			.unwrap_or(0);
+		let go = st
+			.and_then(|s| s.get("guiObjects"))
+			.and_then(Value::as_u64)
+			.unwrap_or(0);
+		let off = st
+			.and_then(|s| s.get("offsetCount"))
+			.and_then(Value::as_u64)
+			.unwrap_or(0);
+		let clip = st
+			.and_then(|s| s.get("textClippedCount"))
+			.and_then(Value::as_u64)
+			.unwrap_or(0);
+		let emp = st
+			.and_then(|s| s.get("emptyImageCount"))
+			.and_then(Value::as_u64)
+			.unwrap_or(0);
+		let zero = st
+			.and_then(|s| s.get("zeroSizeCount"))
+			.and_then(Value::as_u64)
+			.unwrap_or(0);
 		lines.push(format!(
 			"ui: screenGuis={sg} objs={go} offset={off} clipped={clip} emptyImg={emp} zeroSize={zero}"
 		));
@@ -1423,7 +1460,11 @@ fn compact_diagnose_response(val: Value) -> Value {
 				let role = e.get("role").and_then(Value::as_str).unwrap_or("?");
 				let lvl = e.get("level").and_then(Value::as_str).unwrap_or("warn");
 				let msg = e.get("msg").and_then(Value::as_str).unwrap_or("");
-				let file = e.get("file").and_then(Value::as_str).map(|f| format!(" -> {f}")).unwrap_or_default();
+				let file = e
+					.get("file")
+					.and_then(Value::as_str)
+					.map(|f| format!(" -> {f}"))
+					.unwrap_or_default();
 				lines.push(format!("  [{role}:{lvl}] {msg}{file}"));
 				if let Some(st) = e.get("stack").and_then(Value::as_str) {
 					lines.push(format!("    stack: {st}"));
@@ -1468,7 +1509,12 @@ fn compact_batch_response(val: Value) -> Value {
 	Value::String(sections.join("\n"))
 }
 
-fn post_daemon_json(target: &client_util::TargetSession, endpoint: &str, body: &Value, timeout_ms: u64) -> Result<Value> {
+fn post_daemon_json(
+	target: &client_util::TargetSession,
+	endpoint: &str,
+	body: &Value,
+	timeout_ms: u64,
+) -> Result<Value> {
 	let client = client_util::shared_client();
 	let resp = client_util::with_headers_timeout(
 		client.post(format!("{}/{endpoint}", target.address)).json(body),
@@ -1506,14 +1552,9 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let mut eff_host = host.clone();
 			let mut eff_port = port;
 			if eff_session.is_none() && eff_host.is_none() && eff_port.is_none() {
-				if let Ok(target) = resolve_target_or_autostart(
-					eff_project.clone(),
-					None,
-					None,
-					None,
-					auto_start,
-					default_project,
-				) {
+				if let Ok(target) =
+					resolve_target_or_autostart(eff_project.clone(), None, None, None, auto_start, default_project)
+				{
 					if eff_project.is_none() {
 						eff_project = default_project.clone();
 					}
@@ -1821,9 +1862,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				if let Some(ref f) = filter {
 					params.push(("filter", f.clone()));
 				}
-				let req = client
-					.get(format!("{}/project-map", target.address))
-					.query(&params);
+				let req = client.get(format!("{}/project-map", target.address)).query(&params);
 				if let Ok(resp) = client_util::with_headers_timeout(req, &target, 3000).send() {
 					if resp.status().is_success() {
 						if let Ok(val) = resp.json::<Value>() {
@@ -2869,7 +2908,10 @@ mod tests {
 			"closestChildren": ["TopBar [Frame]", "BottomBar [Frame]"]
 		});
 		let inspect_c = compact_inspect_response(inspect_err);
-		assert!(inspect_c.as_str().unwrap().contains("lastValid: StarterGui.HUD | closest: TopBar [Frame]"));
+		assert!(inspect_c
+			.as_str()
+			.unwrap()
+			.contains("lastValid: StarterGui.HUD | closest: TopBar [Frame]"));
 
 		let sync_ok = json!({
 			"ok": true,
@@ -2882,7 +2924,10 @@ mod tests {
 				{ "file": "c.luau", "ok": true }
 			]
 		});
-		assert_eq!(compact_sync_files_response(sync_ok).as_str().unwrap(), "OK synced=3 ack=true");
+		assert_eq!(
+			compact_sync_files_response(sync_ok).as_str().unwrap(),
+			"OK synced=3 ack=true"
+		);
 
 		let batch_set = json!({
 			"ok": true,

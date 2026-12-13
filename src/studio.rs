@@ -107,6 +107,7 @@ pub fn count_windows() -> Result<usize> {
 	}
 }
 
+#[cfg(target_os = "windows")]
 fn title_matches_studio_window(window_text: &str, needle: &str) -> bool {
 	if !window_text.contains("Roblox Studio") {
 		return false;
