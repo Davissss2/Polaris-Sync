@@ -93,8 +93,8 @@ pub fn run_pull_instance(
 	output: PathBuf,
 	timeout_ms: u64,
 ) -> Result<Value> {
-	let client = client_util::http_client(timeout_ms + 5000)?;
-	let resp = client_util::with_headers(
+	let client = client_util::shared_client();
+	let resp = client_util::with_headers_timeout(
 		client
 			.post(format!("{}/pull-instance", target.address))
 			.json(&PullInstancePayload {
@@ -103,6 +103,7 @@ pub fn run_pull_instance(
 				timeout_ms,
 			}),
 		target,
+		timeout_ms + 5000,
 	)
 	.send()?;
 

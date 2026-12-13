@@ -35,7 +35,7 @@ fn now_ms() -> u64 {
 
 macro_rules! read {
 	($rwlock:expr) => {
-		$rwlock.write().unwrap()
+		$rwlock.read().unwrap()
 	};
 }
 
@@ -109,28 +109,31 @@ impl Queue {
 		let mut did_push = defer_for_playtest;
 		let mut failed = Vec::new();
 
-		for listener in read!(self.listeners).iter() {
-			// Playtest server/client bridges only handle ExecuteCode routed by role,
-			// never regular DataModel SyncChanges.
-			if !listener.is_internal && listener.role != "edit" {
-				continue;
-			}
-
-			// While Studio is in Playtest, defer SyncChanges for Edit listeners until
-			// Playtest ends so edits apply cleanly on return to Edit.
-			if defer_for_playtest && !listener.is_internal {
-				continue;
-			}
-
+		{
+			let listeners = read!(self.listeners);
 			let queues = read!(self.queues);
 
-			if let Some(channel) = queues.get(&listener.id) {
-				// Never block the sync loop on a client that stopped reading
-				if channel.sender.try_send(message.clone()).is_err() {
-					failed.push(listener.id);
+			for listener in listeners.iter() {
+				// Playtest server/client bridges only handle ExecuteCode routed by role,
+				// never regular DataModel SyncChanges.
+				if !listener.is_internal && listener.role != "edit" {
+					continue;
 				}
 
-				did_push = true;
+				// While Studio is in Playtest, defer SyncChanges for Edit listeners until
+				// Playtest ends so edits apply cleanly on return to Edit.
+				if defer_for_playtest && !listener.is_internal {
+					continue;
+				}
+
+				if let Some(channel) = queues.get(&listener.id) {
+					// Never block the sync loop on a client that stopped reading
+					if channel.sender.try_send(message.clone()).is_err() {
+						failed.push(listener.id);
+					}
+
+					did_push = true;
+				}
 			}
 		}
 
@@ -179,17 +182,21 @@ impl Queue {
 		let mut delivered = 0usize;
 		let mut failed = Vec::new();
 
-		for listener in read!(self.listeners).iter() {
-			if listener.is_internal || listener.role != role {
-				continue;
-			}
-
+		{
+			let listeners = read!(self.listeners);
 			let queues = read!(self.queues);
-			if let Some(channel) = queues.get(&listener.id) {
-				if channel.sender.try_send(message.clone()).is_err() {
-					failed.push(listener.id);
-				} else {
-					delivered += 1;
+
+			for listener in listeners.iter() {
+				if listener.is_internal || listener.role != role {
+					continue;
+				}
+
+				if let Some(channel) = queues.get(&listener.id) {
+					if channel.sender.try_send(message.clone()).is_err() {
+						failed.push(listener.id);
+					} else {
+						delivered += 1;
+					}
 				}
 			}
 		}

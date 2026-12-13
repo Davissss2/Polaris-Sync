@@ -25,6 +25,8 @@ struct Request {
 	wait: Option<bool>,
 	#[serde(default = "default_validate")]
 	validate: bool,
+	#[serde(default)]
+	rollback: bool,
 }
 
 fn default_mode() -> String {
@@ -177,6 +179,8 @@ async fn main(
 			code: request.code.clone(),
 			request_id: request_id.clone(),
 			mode: Some(mode.clone()),
+			rollback: request.rollback,
+			timeout_ms: Some(request.timeout_ms.clamp(1000, 120_000)),
 		},
 		&mode,
 	);

@@ -203,6 +203,10 @@ pub struct Serve {
 	#[arg(long)]
 	no_switch_plugin: bool,
 
+	/// Run in live-only Studio bridge mode without requiring a local default.project.json
+	#[arg(long)]
+	live: bool,
+
 	/// Spawn the Polaris child process (internal)
 	#[arg(long, hide = true)]
 	polaris_spawn: bool,
@@ -218,6 +222,10 @@ impl Serve {
 
 		if !self.multi.is_empty() {
 			return self.serve_multi();
+		}
+
+		if self.live {
+			return self.serve_live();
 		}
 
 		let project_path = project::resolve(self.project.clone().unwrap_or_default())?;
@@ -499,9 +507,65 @@ impl Serve {
 			args.push("--no-switch-plugin".into());
 		}
 
+		if self.live {
+			args.push("--live".into());
+		}
+
 		// Program::spawn automatically appends `--polaris-spawn`
 		Program::new(ProgramName::Polaris).args(args).spawn()?;
 
+		Ok(())
+	}
+
+	fn serve_live(self) -> Result<()> {
+		let config = Config::new();
+		if !self.polaris_spawn && (self.run_async || config.run_async) {
+			return self.spawn();
+		}
+
+		let core = Core::new_live()?;
+		core.consent().set_auto_accept(true);
+		let host = self.host.unwrap_or_else(|| config.host.clone());
+		let requested_port = self.port.unwrap_or(config.port);
+		let port = resolve_port(&host, requested_port, config.scan_ports)?;
+		let core = Arc::new(core);
+
+		sessions::add(
+			self.session.or_else(|| Some(String::from("studio-live"))),
+			Some(host.clone()),
+			Some(port),
+			process::id(),
+			config.run_async,
+			None,
+		)?;
+
+		let token = resolve_token(self.secure)?;
+		let server = Server::new(core, &host, port, token);
+
+		if !self.no_switch_plugin {
+			if let Ok(target) = crate::plugin_target::write_target(&host, port, Vec::new(), None) {
+				crate::plugin_target::notify_other_sessions_async(target);
+			}
+		}
+
+		if Cli::json() {
+			println!(
+				"{}",
+				serde_json::to_string(&serde_json::json!({
+					"address": server::format_address(&host, port),
+					"host": host,
+					"port": port,
+					"liveOnly": true,
+				}))?
+			);
+		} else {
+			argon_info!(
+				"Serving Studio live-only bridge on: {} (no local project required)",
+				server::format_address(&host, port).bold()
+			);
+		}
+
+		server.start()?;
 		Ok(())
 	}
 }
@@ -591,5 +655,29 @@ pub fn spawn_detached_serve(
 
 	let mut prog = Program::new(ProgramName::Polaris);
 	prog.current_dir(project_path.get_parent()).args(args).spawn()?;
+	Ok(())
+}
+
+/// Spawns a detached zero-config `polaris serve --live` Studio bridge daemon.
+pub fn spawn_detached_live(host: Option<&str>, port: Option<u16>, no_switch_plugin: bool) -> Result<()> {
+	let mut args = vec![String::from("serve"), String::from("--live")];
+
+	if let Some(host) = host {
+		args.push("--host".into());
+		args.push(host.to_owned());
+	}
+
+	if let Some(port) = port {
+		args.push("--port".into());
+		args.push(port.to_string());
+	}
+
+	if no_switch_plugin {
+		args.push("--no-switch-plugin".into());
+	}
+
+	args.push("-y".into());
+
+	Program::new(ProgramName::Polaris).args(args).spawn()?;
 	Ok(())
 }

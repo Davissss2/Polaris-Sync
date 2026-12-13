@@ -49,6 +49,12 @@ pub enum Message {
 	CompileCheckRequest(CompileCheckRequest),
 	VerifySyncRequest(VerifySyncRequest),
 	SwitchServer(SwitchServer),
+	TreeRequest(TreeRequest),
+	InspectInstanceRequest(InspectInstanceRequest),
+	GetLogsRequest(GetLogsRequest),
+	SearchRequest(SearchRequest),
+	SetPropsRequest(SetPropsRequest),
+	DiagnoseRequest(DiagnoseRequest),
 }
 
 impl Message {
@@ -74,6 +80,10 @@ pub struct ExecuteCode {
 	pub request_id: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub mode: Option<String>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub rollback: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +183,94 @@ pub struct SwitchServer {
 	pub force: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeRequest {
+	pub request_id: String,
+	pub path: String,
+	pub depth: usize,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub class_filter: Option<Vec<String>>,
+	pub max_nodes: usize,
+	pub scripts_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectInstanceRequest {
+	pub request_id: String,
+	pub path: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub paths: Option<Vec<String>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub properties: Option<Vec<String>>,
+	pub include_source: bool,
+	pub include_children: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub start_line: Option<usize>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub end_line: Option<usize>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub around_line: Option<usize>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub context_lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetLogsRequest {
+	pub request_id: String,
+	pub level: String,
+	pub limit: usize,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub contains: Option<String>,
+	pub clear: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRequest {
+	pub request_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub query: Option<String>,
+	pub path: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub class_filter: Option<Vec<String>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub tag: Option<String>,
+	pub in_source: bool,
+	pub case_sensitive: bool,
+	pub max_results: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPropsRequest {
+	pub request_id: String,
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub path: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub properties: Option<serde_json::Map<String, serde_json::Value>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub attributes: Option<serde_json::Map<String, serde_json::Value>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub tags_add: Option<Vec<String>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub tags_remove: Option<Vec<String>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ops: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnoseRequest {
+	pub request_id: String,
+	pub scope: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub path: Option<String>,
+	pub max_issues: usize,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthRequest {
@@ -241,15 +339,27 @@ impl Server {
 				.service(sync_ops::save_place)
 				.service(sync_ops::diff)
 				.service(sync_ops::sync_file)
+				.service(sync_ops::studio_sync_files)
 				.service(sync_ops::rpc_result)
 				.service(sync_ops::rpc_snapshot_result)
 				.service(sync_ops::heartbeat)
+				.service(sync_ops::studio_tree)
+				.service(sync_ops::studio_inspect)
+				.service(sync_ops::studio_logs)
+				.service(sync_ops::ingest_playtest_logs)
+				.service(sync_ops::studio_search)
+				.service(sync_ops::studio_set_props)
+				.service(sync_ops::studio_project_map)
+				.service(sync_ops::studio_check)
+				.service(sync_ops::studio_diagnose)
+				.service(sync_ops::studio_batch)
 				.service(open::main)
 				.service(switch::main)
 				.service(stop::main)
 				.service(home::main)
 				.default_service(web::to(Self::default_redirect))
 		})
+		.workers(2)
 		.backlog(0)
 		.disable_signals()
 		.bind((self.host.clone(), self.port))?;

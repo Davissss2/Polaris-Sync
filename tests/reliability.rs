@@ -131,6 +131,8 @@ fn queue_routes_exec_by_role_edit_server_client() {
 				code: String::from("return 1"),
 				request_id: Some(String::from("req-1")),
 				mode: Some(String::from("server")),
+				rollback: false,
+				timeout_ms: None,
 			},
 			"server",
 		)
@@ -350,6 +352,8 @@ fn switch_server_message_and_queue_delivery() {
 		code: String::from("return 1"),
 		request_id: Some(String::from("r-srv")),
 		mode: Some(String::from("server")),
+		rollback: false,
+		timeout_ms: None,
 	};
 	assert!(queue.push_to_role(exec_msg, "server").unwrap());
 	let srv_received = queue.get(11).unwrap();

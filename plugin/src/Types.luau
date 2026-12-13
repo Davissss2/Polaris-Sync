@@ -73,6 +73,7 @@ export type Project = {
 	placeIds: { number },
 	rootRefs: { Ref },
 	scriptsOnly: boolean?,
+	liveOnly: boolean?,
 	occupied: boolean?,
 	connectedClient: string?,
 	redirectOnly: boolean?,
@@ -115,6 +116,12 @@ export type Message =
 	| CompileCheckRequest
 	| VerifySyncRequest
 	| SwitchServer
+	| TreeRequest
+	| InspectInstanceRequest
+	| GetLogsRequest
+	| SearchRequest
+	| SetPropsRequest
+	| DiagnoseRequest
 export type MessageKind =
 	"SyncChanges"
 	| "SyncDetails"
@@ -129,6 +136,12 @@ export type MessageKind =
 	| "CompileCheckRequest"
 	| "VerifySyncRequest"
 	| "SwitchServer"
+	| "TreeRequest"
+	| "InspectInstanceRequest"
+	| "GetLogsRequest"
+	| "SearchRequest"
+	| "SetPropsRequest"
+	| "DiagnoseRequest"
 
 export type SyncChanges = {
 	SyncChanges: Changes,
@@ -142,6 +155,8 @@ export type ExecuteCode = {
 	code: string,
 	requestId: string?,
 	mode: string?,
+	rollback: boolean?,
+	timeoutMs: number?,
 }
 
 export type DiffRequest = {
@@ -210,6 +225,64 @@ export type SwitchServer = {
 	placeName: string?,
 	fromPort: number?,
 	force: boolean?,
+}
+
+export type TreeRequest = {
+	requestId: string,
+	path: string?,
+	depth: number?,
+	classFilter: { string }?,
+	maxNodes: number?,
+	scriptsOnly: boolean?,
+}
+
+export type InspectInstanceRequest = {
+	requestId: string,
+	path: string,
+	paths: { string }?,
+	properties: { string }?,
+	includeSource: boolean?,
+	includeChildren: boolean?,
+	startLine: number?,
+	endLine: number?,
+	aroundLine: number?,
+	contextLines: number?,
+}
+
+export type GetLogsRequest = {
+	requestId: string,
+	level: string?,
+	limit: number?,
+	contains: string?,
+	clear: boolean?,
+}
+
+export type SearchRequest = {
+	requestId: string,
+	query: string?,
+	path: string?,
+	classFilter: { string }?,
+	tag: string?,
+	inSource: boolean?,
+	caseSensitive: boolean?,
+	maxResults: number?,
+}
+
+export type SetPropsRequest = {
+	requestId: string,
+	path: string?,
+	properties: { [string]: any }?,
+	attributes: { [string]: any }?,
+	tagsAdd: { string }?,
+	tagsRemove: { string }?,
+	ops: { { [string]: any } }?,
+}
+
+export type DiagnoseRequest = {
+	requestId: string,
+	scope: string?,
+	path: string?,
+	maxIssues: number?,
 }
 
 return nil

@@ -8,10 +8,25 @@ use std::{
 
 use super::{meta::Meta, snapshot::Snapshot};
 
+fn normalize_path_key(path: &Path) -> String {
+	let raw = path.to_string_lossy();
+	let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+	let mut s = stripped.replace('\\', "/");
+	while s.len() > 1 && s.ends_with('/') {
+		s.pop();
+	}
+	#[cfg(windows)]
+	{
+		s.make_ascii_lowercase();
+	}
+	s
+}
+
 #[derive(Debug)]
 pub struct Tree {
 	dom: WeakDom,
 	path_to_ids: MultiMap<PathBuf, Ref>,
+	norm_path_to_ids: HashMap<String, Vec<Ref>>,
 	id_to_meta: HashMap<Ref, Meta>,
 }
 
@@ -25,6 +40,7 @@ impl Tree {
 			dom: WeakDom::new(builder),
 			id_to_meta: HashMap::new(),
 			path_to_ids: MultiMap::new(),
+			norm_path_to_ids: HashMap::new(),
 		};
 
 		let root_ref = tree.dom.root_ref();
@@ -114,6 +130,11 @@ impl Tree {
 	pub fn insert_meta(&mut self, id: Ref, meta: Meta) -> Option<Meta> {
 		for path in meta.source.paths() {
 			self.path_to_ids.insert(path.to_owned(), id);
+			let key = normalize_path_key(path);
+			let entry = self.norm_path_to_ids.entry(key).or_default();
+			if !entry.contains(&id) {
+				entry.push(id);
+			}
 		}
 
 		self.id_to_meta.insert(id, meta)
@@ -139,10 +160,16 @@ impl Tree {
 
 			for path in removed {
 				self.path_to_ids.remove(path);
+				self.norm_path_to_ids.remove(&normalize_path_key(path));
 			}
 
 			for path in added {
 				self.path_to_ids.insert(path.to_owned(), id);
+				let key = normalize_path_key(path);
+				let entry = self.norm_path_to_ids.entry(key).or_default();
+				if !entry.contains(&id) {
+					entry.push(id);
+				}
 			}
 		}
 
@@ -157,6 +184,7 @@ impl Tree {
 		if let Some(meta) = &meta {
 			for path in meta.source.paths() {
 				self.path_to_ids.remove(path);
+				self.norm_path_to_ids.remove(&normalize_path_key(path));
 			}
 		}
 
@@ -173,6 +201,10 @@ impl Tree {
 
 	pub fn get_ids(&self, path: &Path) -> Option<&Vec<Ref>> {
 		self.path_to_ids.get_vec(path)
+	}
+
+	pub fn get_ids_normalized(&self, path: &Path) -> Option<&Vec<Ref>> {
+		self.norm_path_to_ids.get(&normalize_path_key(path))
 	}
 
 	pub fn exists(&self, id: Ref) -> bool {

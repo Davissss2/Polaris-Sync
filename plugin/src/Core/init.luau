@@ -16,6 +16,8 @@ local SemVer = require(Polaris.SemVer)
 local manifest = require(Polaris.manifest)
 local equals = require(Polaris.Helpers.equals)
 local Sha256 = require(Polaris.Lib.Sha256)
+local LogCapture = require(Polaris.LogCapture)
+local StudioQuery = require(Polaris.StudioQuery)
 
 local Processor = require(script.Processor)
 local Changes = require(script.Changes)
@@ -130,6 +132,9 @@ function Core.new(host: string?, port: string?)
 	self.processor = Processor.new(self.tree, self.client)
 	self.watcher = Watcher.new()
 	self.executor = Executor.new()
+	self.scriptCache = {} :: { [Instance]: { hash: string, compiledOk: boolean?, compileErr: any?, conns: { RBXScriptConnection } } }
+
+	LogCapture.start()
 
 	self.__prompt = function(_message: string, _changes: Types.Changes?, _tree: any): boolean
 		return true
@@ -175,13 +180,33 @@ function Core:run(): Promise.Promise
 
 		local project = self.client:fetchDetails():expect()
 		self.project = project
+		local isScriptsOnly = project.scriptsOnly == true or Config:get("OnlyCodeMode") == true
 		self.processor.read.scriptsOnly = project.scriptsOnly == true
+		self.watcher:setScriptsOnly(isScriptsOnly)
 
 		self:__verifyProject(project, true):expect()
 
 		Log.trace("Subscribing to the server queue..")
 
 		self.client:subscribe("edit", self.teamCreate):expect()
+
+		if project.liveOnly == true then
+			Log.trace("Connected in live-only Studio bridge mode (no local project sync)")
+			self.status = Core.Status.Connected
+			self.__ready(project)
+
+			task.spawn(function()
+				while self.status == Core.Status.Connected do
+					task.wait(5)
+					if self.status ~= Core.Status.Connected then
+						break
+					end
+					self.client:sendHeartbeat("edit", false, self.teamCreate):catch(function() end)
+				end
+			end)
+
+			return self:__startSyncLoop():expect()
+		end
 
 		Log.trace("Getting initial snapshot..")
 
@@ -257,6 +282,19 @@ function Core:stop()
 				Log.debug("Failed to unsubscribe from the server", err)
 			end)
 		end)
+	end
+
+	if self.scriptCache then
+		for inst, entry in pairs(self.scriptCache) do
+			if entry.conns then
+				for _, conn in entry.conns do
+					pcall(function()
+						conn:Disconnect()
+					end)
+				end
+			end
+			self.scriptCache[inst] = nil
+		end
 	end
 
 	Util.clean(self.connections)
@@ -354,6 +392,10 @@ end
 -- Internal functions
 
 function Core:__verifyProject(project: Types.Project, initial: boolean?): Promise.Promise
+	if project.liveOnly == true then
+		return Promise.resolve()
+	end
+
 	-- A project that declares neither a game nor its places is accepted by any
 	-- place. When running in full-tree mode, ask before merging; in safe
 	-- `--scripts-only` mode with KeepUnknowns enabled, UI/3D/Audio cannot be
@@ -525,10 +567,18 @@ function Core:__startSyncLoop()
 
 				self.project = data
 				self.processor.read.scriptsOnly = data.scriptsOnly == true
+				self.watcher:setScriptsOnly(data.scriptsOnly == true or Config:get("OnlyCodeMode") == true)
 
 				self.__sync(kind, data)
 			elseif kind == "ExecuteCode" then
-				self.executor:execute(data.code, data.requestId, data.mode or "edit", self.client)
+				self.executor:execute(
+					data.code,
+					data.requestId,
+					data.mode or "edit",
+					self.client,
+					data.rollback,
+					data.timeoutMs
+				)
 			elseif kind == "DiffRequest" then
 				self:__handleDiffRequest(data)
 			elseif kind == "PullRequest" then
@@ -543,12 +593,29 @@ function Core:__startSyncLoop()
 				self:__handleCompileCheckRequest(data)
 			elseif kind == "VerifySyncRequest" then
 				self:__handleVerifySyncRequest(data)
+			elseif kind == "TreeRequest" then
+				self:__handleTreeRequest(data)
+			elseif kind == "InspectInstanceRequest" then
+				self:__handleInspectInstanceRequest(data)
+			elseif kind == "GetLogsRequest" then
+				self:__handleGetLogsRequest(data)
+			elseif kind == "SearchRequest" then
+				self:__handleSearchRequest(data)
+			elseif kind == "SetPropsRequest" then
+				self:__handleSetPropsRequest(data)
+			elseif kind == "DiagnoseRequest" then
+				self:__handleDiagnoseRequest(data)
 			elseif kind == "SyncAckRequest" then
 				if data.requestId then
-					self.client:sendRpcResult(data.requestId, {
+					local ackPayload: { [string]: any } = {
 						ok = true,
 						acknowledged = true,
-					}):catch(function() end)
+					}
+					local recentErrors = LogCapture.drainRecentErrors(5)
+					if #recentErrors > 0 then
+						ackPayload.recentErrors = recentErrors
+					end
+					self.client:sendRpcResult(data.requestId, ackPayload):catch(function() end)
 				end
 			elseif kind == "SwitchServer" then
 				if matchesTargetPlace(data, self.client.port) then
@@ -831,14 +898,66 @@ function Core:__handleCompileCheckRequest(data: Types.CompileCheckRequest)
 	end)
 end
 
--- Verifies live SHA-256 of every synced script in Studio against disk hashes and
--- optionally compiles each script with Studio's real `loadstring`.
+function Core:__getCachedScript(inst: Instance, sourceVal: string, file: string, shouldValidate: boolean)
+	local cached = self.scriptCache[inst]
+	local didHeavyWork = false
+
+	if not cached then
+		didHeavyWork = true
+		local conns: { RBXScriptConnection } = {}
+		local function invalidate()
+			local entry = self.scriptCache[inst]
+			if entry then
+				for _, c in entry.conns do
+					pcall(function()
+						c:Disconnect()
+					end)
+				end
+				self.scriptCache[inst] = nil
+			end
+		end
+		table.insert(conns, inst:GetPropertyChangedSignal("Source"):Connect(invalidate))
+		table.insert(
+			conns,
+			inst.AncestryChanged:Connect(function(_, parent)
+				if parent == nil then
+					invalidate()
+				end
+			end)
+		)
+		cached = {
+			hash = Sha256.source(sourceVal),
+			compiledOk = nil,
+			compileErr = nil,
+			conns = conns,
+		}
+		self.scriptCache[inst] = cached
+	end
+
+	if shouldValidate and cached.compiledOk == nil then
+		didHeavyWork = true
+		local fn, compileErr = loadstring(sourceVal, "@" .. file)
+		if fn then
+			cached.compiledOk = true
+			cached.compileErr = nil
+		else
+			cached.compiledOk = false
+			cached.compileErr = compileErr
+		end
+	end
+
+	return cached, didHeavyWork
+end
+
+-- Verifies live SHA-256 of synced scripts in Studio against disk hashes (using
+-- per-instance Source-invalidated caching + periodic yielding to keep Studio responsive).
 function Core:__handleVerifySyncRequest(data: Types.VerifySyncRequest)
 	task.spawn(function()
 		local Dom = require(Polaris.Lib.Dom)
 		local mismatched = {}
 		local compileErrors = {}
 		local checked = 0
+		local heavyOps = 0
 		local scripts = data.scripts or {}
 		local shouldValidate = data.validate == true
 
@@ -870,7 +989,15 @@ function Core:__handleVerifySyncRequest(data: Types.VerifySyncRequest)
 				continue
 			end
 
-			local studioHash = Sha256.source(sourceVal)
+			local cached, didHeavy = self:__getCachedScript(inst, sourceVal, entry.file, shouldValidate)
+			if didHeavy then
+				heavyOps += 1
+				if heavyOps % 25 == 0 then
+					task.wait()
+				end
+			end
+
+			local studioHash = cached.hash
 			if studioHash ~= entry.diskHash then
 				table.insert(mismatched, {
 					file = entry.file,
@@ -881,24 +1008,90 @@ function Core:__handleVerifySyncRequest(data: Types.VerifySyncRequest)
 				})
 			end
 
-			if shouldValidate then
-				local fn, compileErr = loadstring(sourceVal, "@" .. entry.file)
-				if not fn then
-					table.insert(compileErrors, parseCompileError(entry.file, compileErr))
-				end
+			if shouldValidate and cached.compiledOk == false then
+				table.insert(compileErrors, parseCompileError(entry.file, cached.compileErr))
 			end
 		end
 
-		self.client
-			:sendRpcResult(data.requestId, {
-				ok = #compileErrors == 0,
-				acknowledged = true,
-				inSync = #mismatched == 0,
-				checkedScripts = checked,
-				mismatched = mismatched,
-				compileErrors = compileErrors,
-			})
-			:catch(function() end)
+		local verifyPayload: { [string]: any } = {
+			ok = #compileErrors == 0,
+			acknowledged = true,
+			inSync = #mismatched == 0,
+			checkedScripts = checked,
+			mismatched = mismatched,
+			compileErrors = compileErrors,
+		}
+		local recentErrors = LogCapture.drainRecentErrors(5)
+		if #recentErrors > 0 then
+			verifyPayload.recentErrors = recentErrors
+		end
+		self.client:sendRpcResult(data.requestId, verifyPayload):catch(function() end)
+	end)
+end
+
+function Core:__handleTreeRequest(data: Types.TreeRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.buildTree, data)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleInspectInstanceRequest(data: Types.InspectInstanceRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.inspect, data)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleGetLogsRequest(data: Types.GetLogsRequest)
+	task.spawn(function()
+		local ok, payload = pcall(LogCapture.query, data.level, data.limit, data.contains, data.clear)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleSearchRequest(data: Types.SearchRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.search, data)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleSetPropsRequest(data: Types.SetPropsRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.setProps, data, true)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleDiagnoseRequest(data: Types.DiagnoseRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.diagnose, data)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
 	end)
 end
 

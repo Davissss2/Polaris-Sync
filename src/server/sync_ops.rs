@@ -30,8 +30,9 @@ use crate::{
 	},
 	luau_check::{self, SyntaxIssue},
 	server::{
-		self, Auth, CompileCheckRequest, DiffRequest, InspectFileRequest, PullInstanceRequest, PullRequest, Router,
-		SavePlaceRequest, SyncAckRequest, SyncChanges, VerifySyncRequest,
+		self, Auth, CompileCheckRequest, DiagnoseRequest, DiffRequest, GetLogsRequest, InspectFileRequest,
+		InspectInstanceRequest, PullInstanceRequest, PullRequest, Router, SavePlaceRequest, SearchRequest,
+		SetPropsRequest, SyncAckRequest, SyncChanges, TreeRequest, VerifySyncRequest,
 	},
 	util,
 };
@@ -49,12 +50,18 @@ struct PushBody {
 	force_full: bool,
 	#[serde(default = "default_push_mode")]
 	mode: String,
+	#[serde(default = "default_verify_scope")]
+	verify_scope: String,
 	#[serde(default = "default_timeout_ms")]
 	timeout_ms: u64,
 }
 
 fn default_push_mode() -> String {
 	String::from("edit")
+}
+
+fn default_verify_scope() -> String {
+	String::from("auto")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +96,7 @@ struct PushResponse {
 	acknowledged: bool,
 	in_sync: bool,
 	checked_scripts: usize,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	mismatched: Vec<MismatchedScript>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	place_id: Option<u64>,
@@ -104,6 +112,8 @@ struct PushResponse {
 	validation_errors: Vec<SyntaxIssue>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	compile_errors: Vec<CompileError>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	recent_errors: Vec<Value>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	error: Option<String>,
 }
@@ -125,6 +135,13 @@ fn parse_compile_errors(val: &Value) -> Vec<CompileError> {
 fn parse_mismatched(val: &Value) -> Vec<MismatchedScript> {
 	val.get("mismatched")
 		.and_then(|v| serde_json::from_value::<Vec<MismatchedScript>>(v.clone()).ok())
+		.unwrap_or_default()
+}
+
+fn parse_recent_errors(val: &Value) -> Vec<Value> {
+	val.get("recentErrors")
+		.and_then(Value::as_array)
+		.cloned()
 		.unwrap_or_default()
 }
 
@@ -163,6 +180,7 @@ pub async fn push(
 				removals: 0,
 				validation_errors: Vec::new(),
 				compile_errors: Vec::new(),
+				recent_errors: Vec::new(),
 				error: Some(format!(
 					"Invalid push mode '{other}'. Expected one of: edit, server, client"
 				)),
@@ -192,6 +210,7 @@ pub async fn push(
 				removals: 0,
 				validation_errors: Vec::new(),
 				compile_errors: Vec::new(),
+				recent_errors: Vec::new(),
 				error: Some(err),
 			});
 		}
@@ -202,6 +221,33 @@ pub async fn push(
 	let universe_id = core.game_id();
 	let project_name = Some(core.name());
 	let effective_scripts_only = body.scripts_only.unwrap_or_else(|| core.scripts_only());
+
+	if core.live_only() {
+		return HttpResponse::BadRequest().json(PushResponse {
+			ok: false,
+			error_code: Some(String::from("LIVE_ONLY_MODE")),
+			mode,
+			dry_run: body.dry_run,
+			studio_connected,
+			acknowledged: false,
+			in_sync: false,
+			checked_scripts: 0,
+			mismatched: Vec::new(),
+			place_id,
+			universe_id,
+			project_name,
+			scripts_only: effective_scripts_only,
+			additions: 0,
+			updates: 0,
+			removals: 0,
+			validation_errors: Vec::new(),
+			compile_errors: Vec::new(),
+			recent_errors: Vec::new(),
+			error: Some(String::from(
+				"Session is running in live-only mode (no local project on disk). Pass a project path or use polaris_switch_project to push files.",
+			)),
+		});
+	}
 
 	// Explicit Edit vs Play guard: refuse mutating Studio DataModel while in Playtest
 	if !body.dry_run && (mode != "edit" || core.is_in_play_mode()) {
@@ -233,6 +279,7 @@ pub async fn push(
 			removals: 0,
 			validation_errors: Vec::new(),
 			compile_errors: Vec::new(),
+			recent_errors: Vec::new(),
 			error: Some(msg),
 		});
 	}
@@ -259,6 +306,7 @@ pub async fn push(
 				removals: 0,
 				validation_errors: Vec::new(),
 				compile_errors: Vec::new(),
+				recent_errors: Vec::new(),
 				error: Some(err.to_string()),
 			});
 		}
@@ -292,6 +340,7 @@ pub async fn push(
 			removals: changes.removals.len(),
 			validation_errors: issues,
 			compile_errors,
+			recent_errors: Vec::new(),
 			error: Some(String::from("Luau syntax validation failed; push aborted")),
 		});
 	}
@@ -322,6 +371,7 @@ pub async fn push(
 				removals,
 				validation_errors: Vec::new(),
 				compile_errors: Vec::new(),
+				recent_errors: Vec::new(),
 				error: None,
 			});
 		}
@@ -345,6 +395,7 @@ pub async fn push(
 			removals,
 			validation_errors: Vec::new(),
 			compile_errors: Vec::new(),
+			recent_errors: Vec::new(),
 			error: Some(String::from(
 				"No Studio editor connected. Open Studio and connect Polaris (or enable AutoConnect).",
 			)),
@@ -352,6 +403,7 @@ pub async fn push(
 	}
 
 	// Pre-push real Studio `loadstring` compile check on incoming changes before touching DataModel
+	let mut precompiled_changed = false;
 	if body.validate && !changes.is_empty() {
 		let scripts = core.collect_changes_scripts(&changes);
 		if !scripts.is_empty() {
@@ -387,16 +439,25 @@ pub async fn push(
 						removals,
 						validation_errors: Vec::new(),
 						compile_errors,
+						recent_errors: Vec::new(),
 						error: Some(String::from(
 							"Luau compilation failed in Studio (loadstring); push aborted",
 						)),
 					});
 				}
+				precompiled_changed = true;
 			}
 		}
 	}
 
-	if !body.dry_run && !changes.is_empty() {
+	let had_changes = !changes.is_empty();
+	let changed_entries = if had_changes {
+		core.collect_changes_script_hashes(&changes)
+	} else {
+		Vec::new()
+	};
+
+	if !body.dry_run && had_changes {
 		if let Err(err) = core.queue().push_to_role(SyncChanges(changes), "edit") {
 			return HttpResponse::InternalServerError().json(PushResponse {
 				ok: false,
@@ -417,16 +478,38 @@ pub async fn push(
 				removals,
 				validation_errors: Vec::new(),
 				compile_errors: Vec::new(),
+				recent_errors: Vec::new(),
 				error: Some(err.to_string()),
 			});
 		}
 	}
 
-	// Verify real SHA-256 of every synced script against Studio's live `script.Source`
-	// (and compile with Studio's real `loadstring` when validate=true) so `updates: 0`
-	// from the file-watcher is never blind.
-	let script_entries = core.collect_script_hashes();
+	// Scope SHA-256 verification cleanly:
+	// - "none": fast ACK only
+	// - "changed": verify only scripts touched in this push
+	// - "all" (or force_full): verify every tracked script in the project
+	// - "auto" (default): verify changed scripts when delta exists, else verify all (cached in Studio)
+	let scope = if body.force_full {
+		"all"
+	} else {
+		body.verify_scope.as_str()
+	};
+
+	let script_entries = match scope {
+		"none" => Vec::new(),
+		"changed" => changed_entries,
+		"all" => core.collect_script_hashes(),
+		_ => {
+			if had_changes {
+				changed_entries
+			} else {
+				core.collect_script_hashes()
+			}
+		}
+	};
 	let expected_checked = script_entries.len();
+	// Avoid double `loadstring` when we just pre-compiled all changed scripts above
+	let verify_validate = body.validate && !(precompiled_changed && scope != "all");
 
 	let run_verify = |entries: Vec<crate::server::VerifySyncEntry>, validate: bool| {
 		let core = core.clone();
@@ -449,21 +532,26 @@ pub async fn push(
 		}
 	};
 
-	let verify_reply = run_verify(script_entries.clone(), body.validate).await;
+	let verify_reply = if script_entries.is_empty() {
+		None
+	} else {
+		run_verify(script_entries.clone(), verify_validate).await
+	};
 
-	let (mut acked, mut in_sync, mut checked_scripts, mut mismatched, mut compile_errors) =
+	let (mut acked, mut in_sync, mut checked_scripts, mut mismatched, mut compile_errors, mut recent_errors) =
 		if let Some(ref val) = verify_reply {
 			let mismatched = parse_mismatched(val);
 			let compile_errors = parse_compile_errors(val);
+			let recent = parse_recent_errors(val);
 			let checked = val
 				.get("checkedScripts")
 				.and_then(Value::as_u64)
 				.map(|n| n as usize)
 				.unwrap_or(expected_checked);
 			let synced = val.get("inSync").and_then(Value::as_bool).unwrap_or(mismatched.is_empty());
-			(true, synced, checked, mismatched, compile_errors)
+			(true, synced, checked, mismatched, compile_errors, recent)
 		} else {
-			// Fallback to simple SyncAckRequest for older plugins that don't handle VerifySyncRequest yet
+			// Lightweight SyncAckRequest (used for verifyScope="none", non-script pushes, or older plugins)
 			let (request_id, rx) = core.rpc().register();
 			let _ = core.queue().push_to_role(
 				SyncAckRequest {
@@ -473,12 +561,13 @@ pub async fn push(
 			);
 			let rpc = core.rpc();
 			let id_clone = request_id.clone();
-			let fallback_ack = web::block(move || rpc.wait_json(&id_clone, rx, timeout))
+			let ack_reply = web::block(move || rpc.wait_json(&id_clone, rx, timeout))
 				.await
 				.ok()
-				.and_then(Result::ok)
-				.is_some();
-			(fallback_ack, fallback_ack, 0, Vec::new(), Vec::new())
+				.and_then(Result::ok);
+			let recent = ack_reply.as_ref().map(parse_recent_errors).unwrap_or_default();
+			let fallback_ack = ack_reply.is_some();
+			(fallback_ack, fallback_ack, 0, Vec::new(), Vec::new(), recent)
 		};
 
 	// Auto-reconcile any SHA-256 drifted scripts in Studio when not dry-run.
@@ -533,6 +622,10 @@ pub async fn push(
 					if let Some(ref val) = run_verify(script_entries, body.validate).await {
 						mismatched = parse_mismatched(val);
 						compile_errors = parse_compile_errors(val);
+						let latest_errs = parse_recent_errors(val);
+						if !latest_errs.is_empty() {
+							recent_errors = latest_errs;
+						}
 						checked_scripts = val
 							.get("checkedScripts")
 							.and_then(Value::as_u64)
@@ -566,6 +659,7 @@ pub async fn push(
 			removals,
 			validation_errors: Vec::new(),
 			compile_errors,
+			recent_errors,
 			error: Some(String::from("Luau compilation failed in Studio (loadstring)")),
 		});
 	}
@@ -589,6 +683,7 @@ pub async fn push(
 		removals,
 		validation_errors: Vec::new(),
 		compile_errors: Vec::new(),
+		recent_errors,
 		error: None,
 	})
 }
@@ -624,6 +719,14 @@ pub async fn diff(
 			}));
 		}
 	};
+
+	if core.live_only() {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "LIVE_ONLY_MODE",
+			"error": "Session is running in live-only mode (no local project on disk to diff against).",
+		}));
+	}
 
 	if !core.queue().has_client_with_role("edit") {
 		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
@@ -700,6 +803,14 @@ pub async fn pull(
 			}));
 		}
 	};
+
+	if core.live_only() {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "LIVE_ONLY_MODE",
+			"error": "Session is running in live-only mode (no local project on disk). Use polaris_pull_instance to export a Studio subtree to disk.",
+		}));
+	}
 
 	if !core.queue().has_client_with_role("edit") {
 		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
@@ -816,6 +927,23 @@ pub async fn sync_file(
 		}
 	};
 
+	if core.live_only() {
+		return HttpResponse::BadRequest().json(SyncFileResponse {
+			ok: false,
+			path: body.path.to_string_lossy().to_string(),
+			direction: body.direction.clone(),
+			changed: false,
+			drift: false,
+			disk_hash: None,
+			studio_hash: None,
+			expected_hash: body.expected_hash.clone(),
+			validation_errors: Vec::new(),
+			error: Some(String::from(
+				"Session is running in live-only mode (no local project on disk).",
+			)),
+		});
+	}
+
 	let full_path = if body.path.is_absolute() {
 		body.path.clone()
 	} else {
@@ -885,19 +1013,100 @@ pub async fn sync_file(
 		});
 	}
 
-	let Some(instance_id) = core.find_ref_for_path(&full_path) else {
-		return HttpResponse::NotFound().json(SyncFileResponse {
-			ok: false,
-			path: path_str,
-			direction: body.direction.clone(),
-			changed: false,
-			drift: false,
-			disk_hash,
-			studio_hash: None,
-			expected_hash: body.expected_hash.clone(),
-			validation_errors: Vec::new(),
-			error: Some(String::from("File is not mapped in the active Polaris project tree")),
-		});
+	let instance_id = match core.find_ref_for_path(&full_path) {
+		Some(id) => id,
+		None if body.direction != "pull" && full_path.exists() => {
+			// Freshly created file not yet processed by the 100ms watcher: rescan once and push!
+			let rescan = core.rescan_disk(Some(false), body.validate);
+			match rescan {
+				Ok((new_changes, issues)) => {
+					if !issues.is_empty() && body.validate {
+						return HttpResponse::BadRequest().json(SyncFileResponse {
+							ok: false,
+							path: path_str,
+							direction: body.direction.clone(),
+							changed: false,
+							drift: false,
+							disk_hash,
+							studio_hash: None,
+							expected_hash: body.expected_hash.clone(),
+							validation_errors: issues,
+							error: Some(String::from("Luau syntax validation failed during rescan")),
+						});
+					}
+					if let Some(id) = core.find_ref_for_path(&full_path) {
+						if !new_changes.is_empty() {
+							let _ = core.queue().push_to_role(SyncChanges(new_changes), "edit");
+							let (ack_id, ack_rx) = core.rpc().register();
+							let _ = core.queue().push_to_role(
+								SyncAckRequest {
+									request_id: ack_id.clone(),
+								},
+								"edit",
+							);
+							let rpc = core.rpc();
+							let ack_clone = ack_id.clone();
+							let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 120_000));
+							let _ = web::block(move || rpc.wait_json(&ack_clone, ack_rx, timeout)).await;
+							return HttpResponse::Ok().json(SyncFileResponse {
+								ok: true,
+								path: path_str,
+								direction: String::from("push"),
+								changed: true,
+								drift: false,
+								disk_hash: disk_hash.clone(),
+								studio_hash: disk_hash,
+								expected_hash: body.expected_hash.clone(),
+								validation_errors: Vec::new(),
+								error: None,
+							});
+						}
+						id
+					} else {
+						return HttpResponse::NotFound().json(SyncFileResponse {
+							ok: false,
+							path: path_str,
+							direction: body.direction.clone(),
+							changed: false,
+							drift: false,
+							disk_hash,
+							studio_hash: None,
+							expected_hash: body.expected_hash.clone(),
+							validation_errors: Vec::new(),
+							error: Some(String::from("File is not mapped in the active Polaris project tree")),
+						});
+					}
+				}
+				Err(err) => {
+					return HttpResponse::InternalServerError().json(SyncFileResponse {
+						ok: false,
+						path: path_str,
+						direction: body.direction.clone(),
+						changed: false,
+						drift: false,
+						disk_hash,
+						studio_hash: None,
+						expected_hash: body.expected_hash.clone(),
+						validation_errors: Vec::new(),
+						error: Some(err.to_string()),
+					});
+				}
+			}
+		}
+		None => {
+			return HttpResponse::NotFound().json(SyncFileResponse {
+				ok: false,
+				path: path_str,
+				direction: body.direction.clone(),
+				changed: false,
+				drift: false,
+				disk_hash,
+				studio_hash: None,
+				expected_hash: body.expected_hash.clone(),
+				validation_errors: Vec::new(),
+				error: Some(String::from("File is not mapped in the active Polaris project tree")),
+			});
+		}
 	};
 
 	// Ask Studio for the current source/state of this instance to detect drift
@@ -1542,4 +1751,1396 @@ pub async fn save_place(
 			"error": err.to_string(),
 		})),
 	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TreeBody {
+	#[serde(default = "default_game_path")]
+	path: String,
+	#[serde(default = "default_tree_depth")]
+	depth: usize,
+	#[serde(default)]
+	class_filter: Option<Vec<String>>,
+	#[serde(default = "default_max_nodes")]
+	max_nodes: usize,
+	#[serde(default)]
+	scripts_only: bool,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+fn default_game_path() -> String {
+	String::from("game")
+}
+
+fn default_tree_depth() -> usize {
+	2
+}
+
+fn default_max_nodes() -> usize {
+	120
+}
+
+#[post("/tree")]
+pub async fn studio_tree(
+	http_request: HttpRequest,
+	body: web::Json<TreeBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		TreeRequest {
+			request_id: request_id.clone(),
+			path: body.path.clone(),
+			depth: body.depth.clamp(0, 6),
+			class_filter: body.class_filter.clone(),
+			max_nodes: body.max_nodes.clamp(1, 500),
+			scripts_only: body.scripts_only,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 60_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectBody {
+	#[serde(default)]
+	path: String,
+	#[serde(default)]
+	paths: Option<Vec<String>>,
+	#[serde(default)]
+	properties: Option<Vec<String>>,
+	#[serde(default)]
+	include_source: bool,
+	#[serde(default)]
+	include_children: bool,
+	#[serde(default)]
+	start_line: Option<usize>,
+	#[serde(default)]
+	end_line: Option<usize>,
+	#[serde(default)]
+	around_line: Option<usize>,
+	#[serde(default)]
+	context_lines: Option<usize>,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/inspect")]
+pub async fn studio_inspect(
+	http_request: HttpRequest,
+	body: web::Json<InspectBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if body.path.is_empty() && body.paths.as_ref().is_none_or(Vec::is_empty) {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"error": "Provide either 'path' or a non-empty 'paths' array",
+		}));
+	}
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		InspectInstanceRequest {
+			request_id: request_id.clone(),
+			path: body.path.clone(),
+			paths: body.paths.clone(),
+			properties: body.properties.clone(),
+			include_source: body.include_source || body.around_line.is_some(),
+			include_children: body.include_children,
+			start_line: body.start_line,
+			end_line: body.end_line,
+			around_line: body.around_line,
+			context_lines: body.context_lines,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 60_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(mut value)) => {
+			if let Some(full) = value.get("fullName").and_then(Value::as_str).map(str::to_owned) {
+				if let Some(local) = core.resolve_studio_path_to_file(&full) {
+					if let Some(obj) = value.as_object_mut() {
+						obj.insert("localFile".into(), Value::String(local));
+					}
+				}
+			}
+			HttpResponse::Ok().json(value)
+		}
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LogsBody {
+	#[serde(default = "default_log_level")]
+	level: String,
+	#[serde(default = "default_log_limit")]
+	limit: usize,
+	#[serde(default)]
+	contains: Option<String>,
+	#[serde(default)]
+	clear: bool,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+fn default_log_level() -> String {
+	String::from("warn")
+}
+
+fn default_log_limit() -> usize {
+	30
+}
+
+#[post("/logs")]
+pub async fn studio_logs(
+	http_request: HttpRequest,
+	body: web::Json<LogsBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	if body.mode.eq_ignore_ascii_case("lastPlaytest") || body.mode.eq_ignore_ascii_case("playtest") {
+		let val = core.query_playtest_logs(&body.level, body.limit, body.contains.as_deref(), None, body.clear);
+		return HttpResponse::Ok().json(val);
+	}
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		// If Playtest just stopped and the caller asked for server/client logs,
+		// return the cached logs from the last Playtest instead of failing.
+		if (role == "server" || role == "client") && core.has_playtest_logs() {
+			let val = core.query_playtest_logs(
+				&body.level,
+				body.limit,
+				body.contains.as_deref(),
+				Some(role),
+				body.clear,
+			);
+			return HttpResponse::Ok().json(val);
+		}
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		GetLogsRequest {
+			request_id: request_id.clone(),
+			level: body.level.clone(),
+			limit: body.limit.clamp(1, 200),
+			contains: body.contains.clone(),
+			clear: body.clear,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 60_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(mut value)) => {
+			core.enrich_log_value(&mut value);
+			HttpResponse::Ok().json(value)
+		}
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IngestLogsBody {
+	#[serde(default)]
+	client_id: Option<u32>,
+	#[serde(default)]
+	role: String,
+	#[serde(default)]
+	clear: bool,
+	#[serde(default)]
+	entries: Vec<crate::core::PlaytestLogEntry>,
+}
+
+#[post("/logs/ingest")]
+pub async fn ingest_playtest_logs(
+	http_request: HttpRequest,
+	body: web::Json<IngestLogsBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, body.client_id, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = if body.role.is_empty() {
+		"playtest"
+	} else {
+		body.role.as_str()
+	};
+	let count = body.entries.len();
+	core.record_playtest_logs(role, body.entries.clone(), body.clear);
+	HttpResponse::Ok().json(serde_json::json!({ "ok": true, "ingested": count }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchSyncFilesBody {
+	files: Vec<PathBuf>,
+	#[serde(default = "default_direction")]
+	direction: String,
+	#[serde(default)]
+	force: bool,
+	#[serde(default = "default_true")]
+	validate: bool,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/sync-files")]
+pub async fn studio_sync_files(
+	http_request: HttpRequest,
+	body: web::Json<BatchSyncFilesBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	if core.live_only() {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "LIVE_ONLY_MODE",
+			"error": "Session is running in live-only mode (no local project on disk).",
+		}));
+	}
+
+	if core.is_in_play_mode() {
+		return HttpResponse::Conflict().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "IN_PLAY_MODE",
+			"error": "Cannot sync files while Studio is in Playtest mode",
+		}));
+	}
+
+	if !core.queue().has_client_with_role("edit") {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": "No Studio editor connected",
+		}));
+	}
+
+	if body.files.is_empty() {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"error": "No files provided",
+		}));
+	}
+
+	let workspace_dir = core.project().workspace_dir.clone();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 120_000));
+	let mut merged = Changes::new();
+	let mut results = Vec::with_capacity(body.files.len());
+	let mut validation_errors: Vec<SyntaxIssue> = Vec::new();
+	let mut rescanned = false;
+	let mut rescan_additions: Vec<crate::core::snapshot::AddedSnapshot> = Vec::new();
+	let mut synced = 0usize;
+	let mut failed = 0usize;
+
+	let mut recent_errors: Vec<Value> = Vec::new();
+	let mut acknowledged = true;
+
+	fn snapshot_contains_id(snap: &crate::core::snapshot::AddedSnapshot, target: rbx_dom_weak::types::Ref) -> bool {
+		fn walk_children(children: &[crate::core::snapshot::Snapshot], target: rbx_dom_weak::types::Ref) -> bool {
+			for child in children {
+				if child.id == target || walk_children(&child.children, target) {
+					return true;
+				}
+			}
+			false
+		}
+		snap.id == target || walk_children(&snap.children, target)
+	}
+
+	for raw in &body.files {
+		let full_path = if raw.is_absolute() {
+			raw.clone()
+		} else {
+			workspace_dir.join(raw)
+		};
+		let label = raw.to_string_lossy().replace('\\', "/");
+
+		let effective_dir = if body.direction == "auto" {
+			if full_path.exists() {
+				"push"
+			} else {
+				"pull"
+			}
+		} else {
+			body.direction.as_str()
+		};
+
+		if effective_dir == "pull" {
+			let Some(id) = core.find_ref_for_path(&full_path) else {
+				failed += 1;
+				results.push(serde_json::json!({ "file": label, "ok": false, "error": "Not mapped in project tree" }));
+				continue;
+			};
+			let (inspect_id, inspect_rx) = core.rpc().register();
+			if core
+				.queue()
+				.push_to_role(
+					InspectFileRequest {
+						request_id: inspect_id.clone(),
+						instance_id: id,
+					},
+					"edit",
+				)
+				.is_err()
+			{
+				core.rpc().cancel(&inspect_id);
+				failed += 1;
+				results.push(serde_json::json!({ "file": label, "ok": false, "error": "Queue error" }));
+				continue;
+			}
+			let rpc = core.rpc();
+			let id_clone = inspect_id.clone();
+			match web::block(move || rpc.wait_json(&id_clone, inspect_rx, timeout)).await {
+				Ok(Ok(val)) => {
+					if let Some(src) = val.get("source").and_then(Value::as_str) {
+						let tmp = full_path.with_extension("polaris-tmp");
+						if fs::write(&tmp, src.as_bytes()).and_then(|_| fs::rename(&tmp, &full_path)).is_ok() {
+							{
+								let mut tree = core.tree();
+								if let Some(inst) = tree.get_instance_mut(id) {
+									if util::is_script(&inst.class) {
+										inst.properties.insert(ustr("Source"), Variant::String(src.to_owned()));
+									}
+								}
+							}
+							synced += 1;
+							results.push(serde_json::json!({ "file": label, "ok": true, "direction": "pull" }));
+						} else {
+							let _ = fs::remove_file(&tmp);
+							failed += 1;
+							results.push(serde_json::json!({ "file": label, "ok": false, "error": "Write failed" }));
+						}
+					} else {
+						failed += 1;
+						results.push(serde_json::json!({ "file": label, "ok": false, "error": "No Source in Studio" }));
+					}
+				}
+				_ => {
+					failed += 1;
+					results.push(serde_json::json!({ "file": label, "ok": false, "error": "Studio inspect timeout" }));
+				}
+			}
+			continue;
+		}
+
+		// Push path (batched!)
+		let disk_content = match fs::read_to_string(&full_path) {
+			Ok(c) => c,
+			Err(err) => {
+				failed += 1;
+				results.push(serde_json::json!({ "file": label, "ok": false, "error": format!("Read error: {err}") }));
+				continue;
+			}
+		};
+
+		if body.validate {
+			let ext = full_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+			if ext == "luau" || ext == "lua" {
+				let issues = luau_check::validate_luau(&disk_content, Some(&label));
+				if !issues.is_empty() {
+					validation_errors.extend(issues);
+					failed += 1;
+					results.push(serde_json::json!({ "file": label, "ok": false, "error": "Luau syntax error" }));
+					continue;
+				}
+			}
+		}
+
+		let mut maybe_id = core.find_ref_for_path(&full_path);
+		if maybe_id.is_none() && !rescanned {
+			rescanned = true;
+			// Only keep additions relevant to requested files; never leak unrelated dirty edits/removals
+			if let Ok((rescan_changes, _)) = core.rescan_disk(Some(false), false) {
+				rescan_additions = rescan_changes.additions;
+			}
+			maybe_id = core.find_ref_for_path(&full_path);
+		}
+
+		let Some(instance_id) = maybe_id else {
+			failed += 1;
+			results.push(serde_json::json!({ "file": label, "ok": false, "error": "Not mapped in project tree" }));
+			continue;
+		};
+
+		// Attach only the newly discovered addition subtree containing this target file
+		let mut added_via_rescan = false;
+		if !rescan_additions.is_empty() {
+			let mut i = 0;
+			while i < rescan_additions.len() {
+				if snapshot_contains_id(&rescan_additions[i], instance_id) {
+					let snap = rescan_additions.remove(i);
+					merged.additions.push(snap);
+					added_via_rescan = true;
+				} else {
+					i += 1;
+				}
+			}
+		}
+
+		if !added_via_rescan {
+			let file_changes = {
+				let mut tree = core.tree();
+				let mut ch = read::process_changes(instance_id, &mut tree, &core.vfs()).unwrap_or_else(Changes::new);
+				if ch.is_empty() || body.force {
+					if let Some(inst) = tree.get_instance_mut(instance_id) {
+						if util::is_script(&inst.class) {
+							inst.properties
+								.insert(ustr("Source"), Variant::String(disk_content.clone()));
+							let mut upd = UpdatedSnapshot::new(instance_id);
+							upd.properties = Some(inst.properties.clone());
+							ch.update(upd);
+						}
+					}
+				}
+				ch
+			};
+			merged.extend(file_changes);
+		}
+		synced += 1;
+		results.push(serde_json::json!({ "file": label, "ok": true, "direction": "push" }));
+	}
+
+	if !validation_errors.is_empty() {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "LUAU_SYNTAX_ERROR",
+			"synced": 0,
+			"failed": failed,
+			"validationErrors": validation_errors,
+			"results": results,
+		}));
+	}
+
+	if !merged.is_empty() {
+		if body.validate {
+			let scripts = core.collect_changes_scripts(&merged);
+			if !scripts.is_empty() {
+				let (req_id, rx) = core.rpc().register();
+				let _ = core.queue().push_to_role(
+					CompileCheckRequest {
+						request_id: req_id.clone(),
+						scripts,
+					},
+					"edit",
+				);
+				let rpc = core.rpc();
+				let id_clone = req_id.clone();
+				if let Ok(Ok(val)) = web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+					let compile_errors = parse_compile_errors(&val);
+					if !compile_errors.is_empty() {
+						return HttpResponse::BadRequest().json(serde_json::json!({
+							"ok": false,
+							"errorCode": "LUAU_COMPILE_ERROR",
+							"synced": 0,
+							"failed": body.files.len(),
+							"compileErrors": compile_errors,
+						}));
+					}
+				}
+			}
+		}
+
+		if let Err(err) = core.queue().push_to_role(SyncChanges(merged), "edit") {
+			return HttpResponse::InternalServerError().json(serde_json::json!({
+				"ok": false,
+				"acknowledged": false,
+				"error": err.to_string(),
+			}));
+		}
+		let (ack_id, ack_rx) = core.rpc().register();
+		let _ = core.queue().push_to_role(
+			SyncAckRequest {
+				request_id: ack_id.clone(),
+			},
+			"edit",
+		);
+		let rpc = core.rpc();
+		let ack_clone = ack_id.clone();
+		match web::block(move || rpc.wait_json(&ack_clone, ack_rx, timeout)).await {
+			Ok(Ok(val)) => {
+				acknowledged = val.get("acknowledged").and_then(Value::as_bool).unwrap_or(true);
+				recent_errors = parse_recent_errors(&val);
+			}
+			_ => {
+				return HttpResponse::GatewayTimeout().json(serde_json::json!({
+					"ok": false,
+					"errorCode": "STUDIO_ACK_TIMEOUT",
+					"acknowledged": false,
+					"synced": synced,
+					"failed": failed,
+					"error": "Studio did not acknowledge batch sync within timeout",
+					"results": results,
+				}));
+			}
+		}
+	}
+
+	let mut out = serde_json::Map::new();
+	out.insert("ok".into(), serde_json::json!(failed == 0 && acknowledged));
+	out.insert("acknowledged".into(), serde_json::json!(acknowledged));
+	out.insert("synced".into(), serde_json::json!(synced));
+	if failed > 0 {
+		out.insert("failed".into(), serde_json::json!(failed));
+	}
+	if !recent_errors.is_empty() {
+		out.insert("recentErrors".into(), serde_json::json!(recent_errors));
+	}
+	out.insert("results".into(), serde_json::json!(results));
+	HttpResponse::Ok().json(Value::Object(out))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchBody {
+	#[serde(default)]
+	query: Option<String>,
+	#[serde(default = "default_game_path")]
+	path: String,
+	#[serde(default)]
+	class_filter: Option<Vec<String>>,
+	#[serde(default)]
+	tag: Option<String>,
+	#[serde(default)]
+	in_source: bool,
+	#[serde(default)]
+	case_sensitive: bool,
+	#[serde(default = "default_search_limit")]
+	max_results: usize,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+fn default_search_limit() -> usize {
+	30
+}
+
+#[post("/search")]
+pub async fn studio_search(
+	http_request: HttpRequest,
+	body: web::Json<SearchBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		SearchRequest {
+			request_id: request_id.clone(),
+			query: body.query.clone(),
+			path: body.path.clone(),
+			class_filter: body.class_filter.clone(),
+			tag: body.tag.clone(),
+			in_source: body.in_source,
+			case_sensitive: body.case_sensitive,
+			max_results: body.max_results.clamp(1, 150),
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 60_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetPropsBody {
+	#[serde(default)]
+	path: String,
+	#[serde(default)]
+	properties: Option<serde_json::Map<String, Value>>,
+	#[serde(default)]
+	attributes: Option<serde_json::Map<String, Value>>,
+	#[serde(default)]
+	tags_add: Option<Vec<String>>,
+	#[serde(default)]
+	tags_remove: Option<Vec<String>>,
+	#[serde(default)]
+	ops: Option<Vec<Value>>,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+fn sanitize_null_attributes(map: &mut serde_json::Map<String, Value>) {
+	for val in map.values_mut() {
+		if val.is_null() {
+			*val = Value::String(String::from("__NIL__"));
+		}
+	}
+}
+
+#[post("/set-props")]
+pub async fn studio_set_props(
+	http_request: HttpRequest,
+	body: web::Json<SetPropsBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if body.path.is_empty() && body.ops.as_ref().is_none_or(Vec::is_empty) {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"error": "Provide either 'path' or a non-empty 'ops' array",
+		}));
+	}
+
+	if role == "edit" && core.is_in_play_mode() {
+		return HttpResponse::Conflict().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "IN_PLAY_MODE",
+			"error": "Cannot mutate Edit DataModel properties while Studio is in Playtest mode",
+		}));
+	}
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	// Convert explicit JSON `null` attribute values to sentinel "__NIL__" so MessagePack/Luau deletes them
+	let attributes = body.attributes.clone().map(|mut map| {
+		sanitize_null_attributes(&mut map);
+		map
+	});
+	let ops = body.ops.clone().map(|mut list| {
+		for item in &mut list {
+			if let Some(attrs) = item.get_mut("attributes").and_then(Value::as_object_mut) {
+				sanitize_null_attributes(attrs);
+			}
+		}
+		list
+	});
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		SetPropsRequest {
+			request_id: request_id.clone(),
+			path: body.path.clone(),
+			properties: body.properties.clone(),
+			attributes,
+			tags_add: body.tags_add.clone(),
+			tags_remove: body.tags_remove.clone(),
+			ops,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 60_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectMapQuery {
+	#[serde(default = "default_true")]
+	scripts_only: bool,
+	#[serde(default)]
+	filter: Option<String>,
+	#[serde(default = "default_map_limit")]
+	max_entries: usize,
+	#[serde(default)]
+	compact: bool,
+}
+
+fn default_map_limit() -> usize {
+	200
+}
+
+#[actix_web::get("/project-map")]
+pub async fn studio_project_map(
+	http_request: HttpRequest,
+	query: web::Query<ProjectMapQuery>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let entries = core.collect_project_map(
+		query.scripts_only,
+		query.filter.as_deref(),
+		query.max_entries.clamp(1, 1000),
+		query.compact,
+	);
+	HttpResponse::Ok().json(entries)
+}
+
+#[actix_web::get("/check")]
+pub async fn studio_check(
+	http_request: HttpRequest,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let issues = core.validate_project_luau();
+	let warnings = core.lint_project_luau();
+	core.set_validation_errors(issues.clone());
+
+	let mut out = serde_json::Map::new();
+	out.insert("ok".into(), serde_json::json!(issues.is_empty()));
+	out.insert("issueCount".into(), serde_json::json!(issues.len()));
+	out.insert("issues".into(), serde_json::json!(issues));
+	if !warnings.is_empty() {
+		out.insert("warnings".into(), serde_json::json!(warnings));
+	}
+	HttpResponse::Ok().json(Value::Object(out))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnoseBody {
+	#[serde(default = "default_diagnose_scope")]
+	scope: String,
+	#[serde(default)]
+	path: Option<String>,
+	#[serde(default = "default_max_issues")]
+	max_issues: usize,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+fn default_diagnose_scope() -> String {
+	String::from("all")
+}
+
+fn default_max_issues() -> usize {
+	25
+}
+
+#[post("/diagnose")]
+pub async fn studio_diagnose(
+	http_request: HttpRequest,
+	body: web::Json<DiagnoseBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let scope = body.scope.to_ascii_lowercase();
+	let max_issues = body.max_issues.clamp(1, 100);
+
+	// Fast offline playtest summary even if Playtest has stopped
+	if scope == "playtest" {
+		let pt = core.query_playtest_logs("warn", max_issues, None, None, false);
+		return HttpResponse::Ok().json(serde_json::json!({
+			"ok": true,
+			"scope": "playtest",
+			"daemon": {
+				"projectName": core.name(),
+				"liveOnly": core.live_only(),
+				"studioMode": core.studio_mode(),
+				"placeId": core.place(),
+			},
+			"lastPlaytest": pt,
+		}));
+	}
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		DiagnoseRequest {
+			request_id: request_id.clone(),
+			scope: scope.clone(),
+			path: body.path.clone(),
+			max_issues,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(1000, 60_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(mut value)) => {
+			core.enrich_log_value(&mut value);
+			if let Some(obj) = value.as_object_mut() {
+				obj.insert(
+					"daemon".into(),
+					serde_json::json!({
+						"projectName": core.name(),
+						"liveOnly": core.live_only(),
+						"scriptsOnly": core.scripts_only(),
+						"studioMode": core.studio_mode(),
+						"teamCreate": core.team_create(),
+						"pendingPlaytestChanges": core.pending_playtest_changes(),
+					}),
+				);
+				if !core.live_only() && (scope == "all" || scope == "health") {
+					let syntax = core.validate_project_luau();
+					let lint = core.lint_project_luau();
+					core.set_validation_errors(syntax.clone());
+					let syn_sample: Vec<_> = syntax.iter().take(10).cloned().collect();
+					let lint_sample: Vec<_> = lint.iter().take(10).cloned().collect();
+					obj.insert(
+						"check".into(),
+						serde_json::json!({
+							"syntaxCount": syntax.len(),
+							"lintCount": lint.len(),
+							"issues": syn_sample,
+							"warnings": lint_sample,
+						}),
+					);
+				}
+				if core.has_playtest_logs() && (scope == "all" || scope == "health") {
+					obj.insert(
+						"lastPlaytest".into(),
+						core.query_playtest_logs("warn", 8, None, None, false),
+					);
+				}
+			}
+			HttpResponse::Ok().json(value)
+		}
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchQueryBody {
+	queries: Vec<Value>,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/batch")]
+pub async fn studio_batch(
+	http_request: HttpRequest,
+	body: web::Json<BatchQueryBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	if body.queries.is_empty() || body.queries.len() > 10 {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"error": "Provide between 1 and 10 queries in 'queries'",
+		}));
+	}
+
+	let default_role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	enum Slot {
+		Immediate(Value),
+		Pending(String, crossbeam_channel::Receiver<Value>),
+	}
+
+	let mut slots: Vec<(String, Slot)> = Vec::with_capacity(body.queries.len());
+	for q in &body.queries {
+		let kind = q
+			.get("kind")
+			.or_else(|| q.get("op"))
+			.and_then(Value::as_str)
+			.unwrap_or("")
+			.to_ascii_lowercase();
+		let q_mode = q.get("mode").and_then(Value::as_str).unwrap_or(default_role);
+
+		if kind == "logs" && (q_mode.eq_ignore_ascii_case("lastPlaytest") || q_mode.eq_ignore_ascii_case("playtest")) {
+			let level = q.get("level").and_then(Value::as_str).unwrap_or("warn");
+			let limit = q.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
+			let contains = q.get("contains").and_then(Value::as_str);
+			let clear = q.get("clear").and_then(Value::as_bool).unwrap_or(false);
+			slots.push((kind, Slot::Immediate(core.query_playtest_logs(level, limit, contains, None, clear))));
+			continue;
+		}
+
+		if !core.queue().has_client_with_role(q_mode) {
+			slots.push((
+				kind,
+				Slot::Immediate(serde_json::json!({
+					"ok": false,
+					"errorCode": "STUDIO_NOT_CONNECTED",
+					"error": format!("No Studio client connected with role '{q_mode}'"),
+				})),
+			));
+			continue;
+		}
+
+		let (req_id, rx) = core.rpc().register();
+		let push_res = match kind.as_str() {
+			"tree" => core.queue().push_to_role(
+				TreeRequest {
+					request_id: req_id.clone(),
+					path: q.get("path").and_then(Value::as_str).unwrap_or("game").to_owned(),
+					depth: (q.get("depth").and_then(Value::as_u64).unwrap_or(2) as usize).clamp(0, 6),
+					class_filter: q.get("classFilter").and_then(Value::as_array).map(|a| {
+						a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+					}),
+					max_nodes: (q.get("maxNodes").and_then(Value::as_u64).unwrap_or(120) as usize).clamp(1, 500),
+					scripts_only: q.get("scriptsOnly").and_then(Value::as_bool).unwrap_or(false),
+				},
+				q_mode,
+			),
+			"inspect" => core.queue().push_to_role(
+				InspectInstanceRequest {
+					request_id: req_id.clone(),
+					path: q.get("path").and_then(Value::as_str).unwrap_or("").to_owned(),
+					paths: q.get("paths").and_then(Value::as_array).map(|a| {
+						a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+					}),
+					properties: q.get("properties").and_then(Value::as_array).map(|a| {
+						a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+					}),
+					include_source: q.get("includeSource").and_then(Value::as_bool).unwrap_or(false)
+						|| q.get("aroundLine").is_some(),
+					include_children: q.get("includeChildren").and_then(Value::as_bool).unwrap_or(false),
+					start_line: q.get("startLine").and_then(Value::as_u64).map(|v| v as usize),
+					end_line: q.get("endLine").and_then(Value::as_u64).map(|v| v as usize),
+					around_line: q.get("aroundLine").and_then(Value::as_u64).map(|v| v as usize),
+					context_lines: q.get("contextLines").and_then(Value::as_u64).map(|v| v as usize),
+				},
+				q_mode,
+			),
+			"logs" => core.queue().push_to_role(
+				GetLogsRequest {
+					request_id: req_id.clone(),
+					level: q.get("level").and_then(Value::as_str).unwrap_or("warn").to_owned(),
+					limit: (q.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize).clamp(1, 200),
+					contains: q.get("contains").and_then(Value::as_str).map(str::to_owned),
+					clear: q.get("clear").and_then(Value::as_bool).unwrap_or(false),
+				},
+				q_mode,
+			),
+			"search" => core.queue().push_to_role(
+				SearchRequest {
+					request_id: req_id.clone(),
+					query: q.get("query").and_then(Value::as_str).map(str::to_owned),
+					path: q.get("path").and_then(Value::as_str).unwrap_or("game").to_owned(),
+					class_filter: q.get("classFilter").and_then(Value::as_array).map(|a| {
+						a.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+					}),
+					tag: q.get("tag").and_then(Value::as_str).map(str::to_owned),
+					in_source: q.get("inSource").and_then(Value::as_bool).unwrap_or(false),
+					case_sensitive: q.get("caseSensitive").and_then(Value::as_bool).unwrap_or(false),
+					max_results: (q.get("maxResults").and_then(Value::as_u64).unwrap_or(30) as usize).clamp(1, 150),
+				},
+				q_mode,
+			),
+			"diagnose" => core.queue().push_to_role(
+				DiagnoseRequest {
+					request_id: req_id.clone(),
+					scope: q.get("scope").and_then(Value::as_str).unwrap_or("health").to_owned(),
+					path: q.get("path").and_then(Value::as_str).map(str::to_owned),
+					max_issues: (q.get("maxIssues").and_then(Value::as_u64).unwrap_or(20) as usize).clamp(1, 100),
+				},
+				q_mode,
+			),
+			other => {
+				let bad_kind = other.to_owned();
+				core.rpc().cancel(&req_id);
+				slots.push((
+					kind,
+					Slot::Immediate(serde_json::json!({
+						"ok": false,
+						"error": format!("Unsupported batch query kind '{bad_kind}' (use tree, inspect, logs, search, diagnose)"),
+					})),
+				));
+				continue;
+			}
+		};
+
+		match push_res {
+			Ok(true) => slots.push((kind, Slot::Pending(req_id, rx))),
+			Ok(false) => {
+				core.rpc().cancel(&req_id);
+				slots.push((
+					kind,
+					Slot::Immediate(serde_json::json!({
+						"ok": false,
+						"errorCode": "STUDIO_NOT_CONNECTED",
+						"error": format!("No Studio client available for '{q_mode}'"),
+					})),
+				));
+			}
+			Err(err) => {
+				core.rpc().cancel(&req_id);
+				slots.push((
+					kind,
+					Slot::Immediate(serde_json::json!({ "ok": false, "error": err.to_string() })),
+				));
+			}
+		}
+	}
+
+	let rpc = core.rpc();
+	let core_clone = core.clone();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(1000, 60_000));
+
+	let results: Vec<Value> = match web::block(move || {
+		std::thread::scope(|s| {
+			let handles: Vec<_> = slots
+				.into_iter()
+				.map(|(kind, slot)| {
+					let rpc_ref = &rpc;
+					let core_ref = &core_clone;
+					s.spawn(move || {
+						let mut val = match slot {
+							Slot::Immediate(v) => v,
+							Slot::Pending(id, rx) => match rpc_ref.wait_json(&id, rx, timeout) {
+								Ok(v) => v,
+								Err(err) => serde_json::json!({ "ok": false, "error": err.to_string() }),
+							},
+						};
+						core_ref.enrich_log_value(&mut val);
+						serde_json::json!({ "kind": kind, "data": val })
+					})
+				})
+				.collect();
+			handles
+				.into_iter()
+				.map(|h| h.join().unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "Worker panicked" })))
+				.collect::<Vec<_>>()
+		})
+	})
+	.await
+	{
+		Ok(res) => res,
+		Err(err) => {
+			return HttpResponse::InternalServerError().json(serde_json::json!({
+				"ok": false,
+				"error": err.to_string(),
+			}));
+		}
+	};
+
+	let failed = results
+		.iter()
+		.filter(|r| !r.get("data").and_then(|d| d.get("ok")).and_then(Value::as_bool).unwrap_or(false))
+		.count();
+
+	HttpResponse::Ok().json(serde_json::json!({
+		"ok": failed == 0,
+		"count": results.len(),
+		"failed": failed,
+		"results": results,
+	}))
 }

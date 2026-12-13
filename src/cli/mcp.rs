@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::{
 	io::{self, BufRead, Write},
 	path::PathBuf,
+	sync::{Arc, Mutex},
 	thread,
 	time::{Duration, Instant},
 };
@@ -64,11 +65,20 @@ pub struct RpcError {
 impl Mcp {
 	pub fn main(self) -> Result<()> {
 		let stdin = io::stdin();
-		let stdout = io::stdout();
-		let mut out = stdout.lock();
-		let mut active_project = self.project;
+		let out = Arc::new(Mutex::new(io::stdout()));
+		let active_project = Arc::new(Mutex::new(self.project));
+		let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+
+		let write_line = |out: &Arc<Mutex<io::Stdout>>, line: &str| {
+			if let Ok(mut guard) = out.lock() {
+				let _ = writeln!(guard, "{line}");
+				let _ = guard.flush();
+			}
+		};
 
 		for line in stdin.lock().lines() {
+			workers.retain(|h| !h.is_finished());
+
 			let line = match line {
 				Ok(l) => l,
 				Err(_) => break,
@@ -90,20 +100,55 @@ impl Mcp {
 							message: format!("Parse error: {err}"),
 						}),
 					};
-					writeln!(out, "{}", serde_json::to_string(&resp)?)?;
-					out.flush()?;
+					if let Ok(encoded) = serde_json::to_string(&resp) {
+						write_line(&out, &encoded);
+					}
 					continue;
 				}
 			};
 
-			// Notifications (no id) require no response
+			// Notifications (no id, e.g. initialized / notifications/cancelled) require no response
 			let Some(id) = req.id else {
 				continue;
 			};
 
-			let response = handle_rpc_request(id, &req.method, &req.params, &mut active_project);
-			writeln!(out, "{}", serde_json::to_string(&response)?)?;
-			out.flush()?;
+			// Fast control methods answer immediately without blocking behind long Studio RPCs
+			if matches!(req.method.as_str(), "initialize" | "ping" | "tools/list") {
+				let mut dummy = None;
+				let response = handle_rpc_request(id, &req.method, &req.params, &mut dummy);
+				if let Ok(encoded) = serde_json::to_string(&response) {
+					write_line(&out, &encoded);
+				}
+				continue;
+			}
+
+			let out_clone = Arc::clone(&out);
+			let project_clone = Arc::clone(&active_project);
+			let method = req.method;
+			let params = req.params;
+
+			workers.push(thread::spawn(move || {
+				let mut proj_snapshot = project_clone.lock().ok().and_then(|g| g.clone());
+				let prev = proj_snapshot.clone();
+				let response = handle_rpc_request(id, &method, &params, &mut proj_snapshot);
+				if proj_snapshot != prev && proj_snapshot.is_some() {
+					if let Ok(mut guard) = project_clone.lock() {
+						if *guard == prev || guard.is_none() {
+							*guard = proj_snapshot;
+						}
+					}
+				}
+				if let Ok(encoded) = serde_json::to_string(&response) {
+					if let Ok(mut guard) = out_clone.lock() {
+						let _ = writeln!(guard, "{encoded}");
+						let _ = guard.flush();
+					}
+				}
+			}));
+		}
+
+		for handle in workers {
+			let _ = handle.join();
 		}
 
 		Ok(())
@@ -128,7 +173,8 @@ pub fn handle_rpc_request(
 				"serverInfo": {
 					"name": "polaris",
 					"version": env!("CARGO_PKG_VERSION")
-				}
+				},
+				"instructions": "Polaris syncs local Roblox projects with live Studio (and auto-starts a zero-config live bridge for any open Studio place even without default.project.json). Start with `polaris_diagnose(scope='all')` for 1-shot health/UI/perf/remotes/errors, or `polaris_batch` to bundle multiple reads in 1 call. Prefer polaris_tree, polaris_inspect (supports batch `paths`, `@selection`, and `aroundLine`), polaris_search, polaris_set_props (supports nested `children` in `create`, plus `select`/`focus`), polaris_logs (stack traces + local file hints + `mode='lastPlaytest'`), and polaris_project_map over polaris_exec. All tools return compact plain text by default (`compact=false` for raw JSON)."
 			})),
 			error: None,
 		},
@@ -149,28 +195,31 @@ pub fn handle_rpc_request(
 			let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
 			match dispatch_tool(tool_name, &args, default_project) {
-				Ok((val, is_error)) => RpcResponse {
-					jsonrpc: "2.0",
-					id,
-					result: Some(json!({
-						"content": [{
-							"type": "text",
-							"text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
-						}],
-						"isError": is_error
-					})),
-					error: None,
-				},
+				Ok((val, is_error)) => {
+					let text = match &val {
+						Value::String(s) => s.clone(),
+						other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+					};
+					RpcResponse {
+						jsonrpc: "2.0",
+						id,
+						result: Some(json!({
+							"content": [{
+								"type": "text",
+								"text": text
+							}],
+							"isError": is_error
+						})),
+						error: None,
+					}
+				}
 				Err(err) => RpcResponse {
 					jsonrpc: "2.0",
 					id,
 					result: Some(json!({
 						"content": [{
 							"type": "text",
-							"text": serde_json::to_string_pretty(&json!({
-								"ok": false,
-								"error": err.to_string()
-							})).unwrap_or_default()
+							"text": format!("ERR {err}")
 						}],
 						"isError": true
 					})),
@@ -222,96 +271,1409 @@ fn opt_timeout_ms(args: &Value, default_secs: u64) -> u64 {
 		.clamp(1000, 120_000)
 }
 
+fn opt_str_list(args: &Value, key: &str) -> Option<Vec<String>> {
+	args.get(key).and_then(Value::as_array).map(|arr| {
+		arr.iter()
+			.filter_map(Value::as_str)
+			.map(str::to_owned)
+			.collect()
+	})
+}
+
+fn opt_usize(args: &Value, key: &str) -> Option<usize> {
+	args.get(key).and_then(Value::as_u64).map(|n| n as usize)
+}
+
+fn find_connected_fallback_target() -> Option<(client_util::TargetSession, Option<PathBuf>)> {
+	let all = sessions::get_all().ok()?;
+	let mut connected: Vec<(client_util::TargetSession, Option<PathBuf>)> = Vec::new();
+	for (id, s) in all {
+		if !crate::util::process_exists(s.pid) {
+			continue;
+		}
+		let Some(addr) = s.get_address() else {
+			continue;
+		};
+		let target = client_util::TargetSession {
+			address: addr,
+			project_header: s.project.as_ref().map(|p| p.to_string_lossy().to_string()),
+			session_id: Some(id),
+			pid: Some(s.pid),
+		};
+		if let Some(st) = client_util::fetch_daemon_status(&target) {
+			if !st.clients.is_empty() {
+				connected.push((target, s.project.clone()));
+			}
+		}
+	}
+	if connected.len() == 1 {
+		connected.into_iter().next()
+	} else {
+		None
+	}
+}
+
+fn ensure_live_bridge_running() -> Result<client_util::TargetSession> {
+	// Reuse an already-running healthy live/project daemon if present
+	if let Ok(all) = sessions::get_all() {
+		for (id, s) in all {
+			if !crate::util::process_exists(s.pid) {
+				continue;
+			}
+			if let Some(addr) = s.get_address() {
+				let target = client_util::TargetSession {
+					address: addr,
+					project_header: s.project.as_ref().map(|p| p.to_string_lossy().to_string()),
+					session_id: Some(id),
+					pid: Some(s.pid),
+				};
+				if client_util::fetch_daemon_status(&target).is_some() {
+					return Ok(target);
+				}
+			}
+		}
+	}
+
+	let config = Config::new();
+	let host = config.host.clone();
+	let port = server::get_free_port(&host, config.port);
+	serve::spawn_detached_live(Some(&host), Some(port), false)?;
+
+	let target = client_util::TargetSession {
+		address: server::format_address(&host, port),
+		project_header: None,
+		session_id: Some(String::from("studio-live")),
+		pid: None,
+	};
+
+	// Wait up to 6s: first for daemon health, then briefly for Studio auto-connect
+	let deadline = Instant::now() + Duration::from_millis(6000);
+	let mut daemon_ready_at: Option<Instant> = None;
+	while Instant::now() < deadline {
+		if let Some(st) = client_util::fetch_daemon_status(&target) {
+			if !st.clients.is_empty() {
+				return Ok(target);
+			}
+			let ready = *daemon_ready_at.get_or_insert_with(Instant::now);
+			if ready.elapsed() >= Duration::from_millis(3500) {
+				return Ok(target);
+			}
+		}
+		thread::sleep(Duration::from_millis(150));
+	}
+
+	if client_util::fetch_daemon_status(&target).is_some() {
+		return Ok(target);
+	}
+
+	anyhow::bail!(
+		"Started live Studio bridge on {}, but it did not respond in time.",
+		target.address
+	)
+}
+
+fn resolve_target_or_autostart(
+	project: Option<PathBuf>,
+	session: Option<String>,
+	host: Option<String>,
+	port: Option<u16>,
+	auto_start: bool,
+	default_project: &mut Option<PathBuf>,
+) -> Result<client_util::TargetSession> {
+	// If no explicit target was supplied and no project is latched yet, prefer
+	// the single live Studio-connected daemon automatically.
+	if project.is_none() && session.is_none() && host.is_none() && port.is_none() {
+		if let Some((target, proj_path)) = find_connected_fallback_target() {
+			if default_project.is_none() {
+				if let Some(p) = proj_path {
+					if p.exists() {
+						*default_project = Some(p);
+					}
+				}
+			}
+			return Ok(target);
+		}
+	}
+
+	let project_path = client_util::resolve_optional_project(project.clone());
+	match client_util::resolve_target(project_path.as_deref(), session.clone(), host.clone(), port) {
+		Ok(target) => Ok(target),
+		Err(err) => {
+			if auto_start && session.is_none() && host.is_none() && port.is_none() {
+				if let Some(proj) = project_path.or(project) {
+					if proj.exists() {
+						let _ = switch_project(
+							proj.clone(),
+							None,
+							None,
+							None,
+							false,
+							false,
+							false,
+							true,
+							None,
+							None,
+							false,
+							6000,
+							default_project,
+						);
+						let refreshed = client_util::resolve_optional_project(Some(proj));
+						return client_util::resolve_target(refreshed.as_deref(), None, None, None);
+					}
+				}
+				// Zero-config fallback: open Studio place with no default.project.json on disk
+				return ensure_live_bridge_running();
+			}
+			Err(err)
+		}
+	}
+}
+
+fn format_error_with_hints(val: &Value) -> String {
+	let err = val
+		.get("error")
+		.and_then(Value::as_str)
+		.unwrap_or("Operation failed");
+	let mut lines = vec![format!("ERR {err}")];
+	if let Some(code) = val.get("errorCode").and_then(Value::as_str) {
+		lines[0] = format!("ERR [{code}] {err}");
+	}
+	if let Some(last) = val.get("lastValidPath").and_then(Value::as_str) {
+		if let Some(closest) = val.get("closestChildren").and_then(Value::as_array) {
+			let names: Vec<&str> = closest.iter().filter_map(Value::as_str).collect();
+			if !names.is_empty() {
+				lines.push(format!("lastValid: {last} | closest: {}", names.join(", ")));
+			} else {
+				lines.push(format!("lastValid: {last}"));
+			}
+		} else {
+			lines.push(format!("lastValid: {last}"));
+		}
+	}
+	lines.join("\n")
+}
+
+fn compact_status_text(report: &status::StatusReport) -> Value {
+	let daemon = if report.daemon_healthy {
+		"healthy"
+	} else if report.daemon_running {
+		"unresponsive"
+	} else {
+		"stopped"
+	};
+	let studio = if report.studio_connected { "connected" } else { "disconnected" };
+	let mut head = vec![
+		if report.ok { "OK" } else { "ERR" }.to_string(),
+		format!("daemon={daemon}"),
+		format!("studio={studio}({})", report.mode),
+	];
+	if let Some(ref name) = report.project_name {
+		head.push(format!("proj={name}"));
+	}
+	if let Some(ref addr) = report.address {
+		head.push(addr.clone());
+	}
+	if let Some(id) = report.place_id {
+		head.push(format!("place={id}({})", report.place_match));
+	}
+	if report.team_create {
+		head.push("teamCreate".into());
+	}
+	if report.live_only {
+		head.push("liveOnly".into());
+	} else if report.scripts_only {
+		head.push("scriptsOnly".into());
+	}
+	if report.unsynced_changes > 0 {
+		head.push(format!("unsynced={}", report.unsynced_changes));
+	}
+	if report.pending_playtest_changes > 0 {
+		head.push(format!("pendingPlaytest={}", report.pending_playtest_changes));
+	}
+
+	let mut lines = vec![head.join(" | ")];
+	if report.place_id_mismatch {
+		lines.push(format!("MISMATCH boundPlaceIds={:?}", report.bound_place_ids));
+	}
+	if let Some(ref pending) = report.pending_consent {
+		lines.push(format!("pendingConsent: {} - {}", pending.kind, pending.message));
+	}
+	for err in &report.validation_errors {
+		lines.push(format!(
+			"syntax: {}:{}:{} {}",
+			err.file.as_deref().unwrap_or("<script>"),
+			err.line,
+			err.column,
+			err.message
+		));
+	}
+	for w in &report.warnings {
+		lines.push(format!("warn: {w}"));
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn cap_diff_response(mut val: Value, summary_only: bool, max_items: usize) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return val;
+	}
+	let add_len = val.get("additions").and_then(Value::as_array).map_or(0, Vec::len);
+	let upd_len = val.get("updates").and_then(Value::as_array).map_or(0, Vec::len);
+	let rem_len = val.get("removals").and_then(Value::as_array).map_or(0, Vec::len);
+	let mut truncated = false;
+
+	if let Some(obj) = val.as_object_mut() {
+		obj.insert(
+			"totals".into(),
+			json!({ "additions": add_len, "updates": upd_len, "removals": rem_len }),
+		);
+		if summary_only {
+			obj.remove("additions");
+			obj.remove("updates");
+			obj.remove("removals");
+		} else {
+			for key in ["additions", "updates", "removals"] {
+				if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+					if arr.len() > max_items {
+						arr.truncate(max_items);
+						truncated = true;
+					}
+				}
+			}
+		}
+		if truncated {
+			obj.insert("truncated".into(), json!(true));
+		}
+	}
+	val
+}
+
+fn compact_diff_text(val: Value, summary_only: bool, max_items: usize) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let capped = cap_diff_response(val, summary_only, max_items);
+	let a = capped["totals"]["additions"].as_u64().unwrap_or(0);
+	let u = capped["totals"]["updates"].as_u64().unwrap_or(0);
+	let r = capped["totals"]["removals"].as_u64().unwrap_or(0);
+	let mut lines = vec![format!(
+		"diff +{a} ~{u} -{r}{}",
+		if capped.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+			" (truncated)"
+		} else {
+			""
+		}
+	)];
+	if !summary_only {
+		if let Some(adds) = capped.get("additions").and_then(Value::as_array) {
+			for item in adds {
+				let path = item.get("path").or_else(|| item.get("name")).and_then(Value::as_str).unwrap_or("?");
+				let cls = item.get("className").and_then(Value::as_str).unwrap_or("");
+				if cls.is_empty() {
+					lines.push(format!("+ {path}"));
+				} else {
+					lines.push(format!("+ {path} [{cls}]"));
+				}
+			}
+		}
+		if let Some(upds) = capped.get("updates").and_then(Value::as_array) {
+			for item in upds {
+				let path = item.get("path").or_else(|| item.get("name")).and_then(Value::as_str).unwrap_or("?");
+				let props: Vec<&str> = item
+					.get("properties")
+					.and_then(Value::as_array)
+					.map(|arr| arr.iter().filter_map(Value::as_str).collect())
+					.unwrap_or_default();
+				if props.is_empty() {
+					lines.push(format!("~ {path}"));
+				} else {
+					lines.push(format!("~ {path} ({})", props.join(",")));
+				}
+			}
+		}
+		if let Some(rems) = capped.get("removals").and_then(Value::as_array) {
+			for item in rems {
+				let path = item
+					.get("path")
+					.or_else(|| item.get("name"))
+					.and_then(Value::as_str)
+					.or_else(|| item.as_str())
+					.unwrap_or("?");
+				lines.push(format!("- {path}"));
+			}
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn cap_exec_response(mut val: Value, max_logs: usize, max_chars: usize) -> Value {
+	if let Some(obj) = val.as_object_mut() {
+		let mut dropped_logs = 0usize;
+		let mut remove_empty_logs = false;
+		if let Some(logs) = obj.get_mut("logs").and_then(Value::as_array_mut) {
+			let total = logs.len();
+			if total > max_logs {
+				dropped_logs = total - max_logs;
+				logs.drain(0..dropped_logs);
+			}
+			remove_empty_logs = logs.is_empty();
+		}
+		if dropped_logs > 0 {
+			obj.insert("logsTruncated".into(), json!(dropped_logs));
+		}
+		if remove_empty_logs {
+			obj.remove("logs");
+		}
+		if let Some(res) = obj.get("result") {
+			let encoded = serde_json::to_string(res).unwrap_or_default();
+			if encoded.len() > max_chars {
+				let mut end = max_chars;
+				while end > 0 && !encoded.is_char_boundary(end) {
+					end -= 1;
+				}
+				let preview = format!("{}... <truncated {} bytes>", &encoded[..end], encoded.len() - end);
+				obj.insert("result".into(), Value::String(preview));
+				obj.insert("resultTruncated".into(), json!(true));
+			}
+		}
+		obj.remove("requestId");
+	}
+	val
+}
+
+fn render_tree_lines(node: &Value, indent: usize, out: &mut Vec<String>) {
+	let name = node.get("name").and_then(Value::as_str).unwrap_or("?");
+	let class = node.get("class").and_then(Value::as_str).unwrap_or("?");
+	let child_count = node.get("childCount").and_then(Value::as_u64).unwrap_or(0);
+	let pad = "  ".repeat(indent);
+	if child_count > 0 {
+		out.push(format!("{pad}{name} [{class}] ({child_count})"));
+	} else {
+		out.push(format!("{pad}{name} [{class}]"));
+	}
+	if let Some(children) = node.get("children").and_then(Value::as_array) {
+		for child in children {
+			render_tree_lines(child, indent + 1, out);
+		}
+	}
+}
+
+fn compact_tree_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let path = val.get("path").and_then(Value::as_str).unwrap_or("game");
+	let nodes = val.get("nodeCount").and_then(Value::as_u64).unwrap_or(0);
+	let trunc = if val.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+		" truncated"
+	} else {
+		""
+	};
+	let mut lines = vec![format!("# {path} ({nodes} nodes{trunc})")];
+	if let Some(tree) = val.get("tree") {
+		render_tree_lines(tree, 0, &mut lines);
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn render_single_inspect(item: &Value, out: &mut Vec<String>) {
+	if !item.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		out.push(format_error_with_hints(item));
+		return;
+	}
+	let full = item.get("fullName").and_then(Value::as_str).unwrap_or("?");
+	let cls = item.get("className").and_then(Value::as_str).unwrap_or("?");
+	let kids = item.get("childCount").and_then(Value::as_u64).unwrap_or(0);
+	let mut head = format!("{full} [{cls}] ({kids} kids)");
+	if let Some(lc) = item.get("lineCount").and_then(Value::as_u64) {
+		head.push_str(&format!(" ({lc} lines)"));
+	}
+	if let Some(local) = item.get("localFile").and_then(Value::as_str) {
+		head.push_str(&format!(" -> {local}"));
+	}
+	out.push(head);
+
+	if let Some(props) = item.get("properties").and_then(Value::as_object) {
+		if !props.is_empty() {
+			let mut pairs: Vec<String> = props
+				.iter()
+				.map(|(k, v)| match v {
+					Value::String(s) => format!("{k}={s}"),
+					other => format!("{k}={other}"),
+				})
+				.collect();
+			pairs.sort();
+			out.push(format!("  {}", pairs.join(" | ")));
+		}
+	}
+	if let Some(attrs) = item.get("attributes").and_then(Value::as_object) {
+		if !attrs.is_empty() {
+			let mut pairs: Vec<String> = attrs
+				.iter()
+				.map(|(k, v)| match v {
+					Value::String(s) => format!("{k}={s}"),
+					other => format!("{k}={other}"),
+				})
+				.collect();
+			pairs.sort();
+			out.push(format!("  attrs: {}", pairs.join(", ")));
+		}
+	}
+	if let Some(tags) = item.get("tags").and_then(Value::as_array) {
+		let list: Vec<&str> = tags.iter().filter_map(Value::as_str).collect();
+		if !list.is_empty() {
+			out.push(format!("  tags: {}", list.join(", ")));
+		}
+	}
+	if let Some(children) = item.get("children").and_then(Value::as_array) {
+		let list: Vec<&str> = children.iter().filter_map(Value::as_str).collect();
+		if !list.is_empty() {
+			let extra = item
+				.get("childrenTruncated")
+				.and_then(Value::as_u64)
+				.map(|n| format!(" (+{n} more)"))
+				.unwrap_or_default();
+			out.push(format!("  children: {}{extra}", list.join(", ")));
+		}
+	}
+	if let Some(src) = item.get("source").and_then(Value::as_str) {
+		let s = item.get("startLine").and_then(Value::as_u64).unwrap_or(1);
+		let e = item.get("endLine").and_then(Value::as_u64).unwrap_or(s);
+		let trunc = if item.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+			" truncated"
+		} else {
+			""
+		};
+		out.push(format!("--- L{s}-L{e}{trunc} ---\n{src}"));
+	}
+}
+
+fn compact_inspect_response(val: Value) -> Value {
+	let mut lines = Vec::new();
+	if let Some(items) = val.get("items").and_then(Value::as_array) {
+		for item in items {
+			render_single_inspect(item, &mut lines);
+		}
+	} else {
+		render_single_inspect(&val, &mut lines);
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_logs_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let mut lines = Vec::new();
+	if let Some(logs) = val.get("logs").and_then(Value::as_array) {
+		for entry in logs {
+			let lvl = entry.get("level").and_then(Value::as_str).unwrap_or("output");
+			let role = entry.get("role").and_then(Value::as_str);
+			let msg = entry.get("msg").and_then(Value::as_str).unwrap_or("");
+			let count = entry.get("count").and_then(Value::as_u64).unwrap_or(1);
+			let file = entry.get("file").and_then(Value::as_str);
+			let stack = entry.get("stack").and_then(Value::as_str);
+			let tag = match role {
+				Some(r) if !r.is_empty() => format!("{r}:{lvl}"),
+				_ => lvl.to_string(),
+			};
+			let mut line = if count > 1 {
+				format!("[{tag} x{count}] {msg}")
+			} else {
+				format!("[{tag}] {msg}")
+			};
+			if let Some(f) = file {
+				line.push_str(&format!(" -> {f}"));
+			}
+			lines.push(line);
+			if let Some(st) = stack {
+				if !st.is_empty() {
+					lines.push(format!("  stack: {st}"));
+				}
+			}
+		}
+	}
+	let matched = val.get("totalMatched").and_then(Value::as_u64).unwrap_or(lines.len() as u64);
+	let src = val
+		.get("source")
+		.and_then(Value::as_str)
+		.map(|s| format!(" source={s}"))
+		.unwrap_or_default();
+	let trunc = if val.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+		" truncated"
+	} else {
+		""
+	};
+	if lines.is_empty() {
+		return Value::String(format!("OK 0 logs{src}"));
+	}
+	let mut out = vec![format!("# logs ({matched} matched{src}{trunc})")];
+	out.extend(lines);
+	Value::String(out.join("\n"))
+}
+
+fn compact_search_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let mut lines = Vec::new();
+	if let Some(matches) = val.get("matches").and_then(Value::as_array) {
+		for item in matches {
+			let path = item.get("path").and_then(Value::as_str).unwrap_or("?");
+			let class = item.get("class").and_then(Value::as_str).unwrap_or("?");
+			if let Some(hits) = item.get("hits").and_then(Value::as_array) {
+				let hit_str: Vec<String> = hits
+					.iter()
+					.map(|h| {
+						let line = h.get("line").and_then(Value::as_u64).unwrap_or(0);
+						let text = h.get("text").and_then(Value::as_str).unwrap_or("");
+						format!("L{line}: {text}")
+					})
+					.collect();
+				lines.push(format!("{path} [{class}] | {}", hit_str.join(" ; ")));
+			} else {
+				lines.push(format!("{path} [{class}]"));
+			}
+		}
+	}
+	let count = val.get("count").and_then(Value::as_u64).unwrap_or(lines.len() as u64);
+	let trunc = if val.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+		" truncated"
+	} else {
+		""
+	};
+	if lines.is_empty() {
+		return Value::String("OK 0 matches".into());
+	}
+	let mut out = vec![format!("# search ({count} matches{trunc})")];
+	out.extend(lines);
+	Value::String(out.join("\n"))
+}
+
+fn append_recent_errors(val: &Value, lines: &mut Vec<String>) {
+	if let Some(errs) = val.get("recentErrors").and_then(Value::as_array) {
+		for e in errs {
+			let msg = e.get("msg").and_then(Value::as_str).unwrap_or("");
+			let cnt = e.get("count").and_then(Value::as_u64).unwrap_or(1);
+			let file = e.get("file").and_then(Value::as_str);
+			let stack = e.get("stack").and_then(Value::as_str);
+			let suffix = file.map(|f| format!(" -> {f}")).unwrap_or_default();
+			if cnt > 1 {
+				lines.push(format!("studioErr [x{cnt}]: {msg}{suffix}"));
+			} else if !msg.is_empty() {
+				lines.push(format!("studioErr: {msg}{suffix}"));
+			}
+			if let Some(st) = stack {
+				if !st.is_empty() {
+					lines.push(format!("  stack: {st}"));
+				}
+			}
+		}
+	}
+}
+
+fn compact_push_response(val: Value) -> Value {
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+	let mut parts = vec![if ok { "OK push" } else { "ERR push" }.to_string()];
+	let a = val.get("additions").and_then(Value::as_u64).unwrap_or(0);
+	let u = val.get("updates").and_then(Value::as_u64).unwrap_or(0);
+	let r = val.get("removals").and_then(Value::as_u64).unwrap_or(0);
+	if a > 0 || u > 0 || r > 0 {
+		parts.push(format!("+{a} ~{u} -{r}"));
+	}
+	if let Some(c) = val.get("checkedScripts").and_then(Value::as_u64).filter(|&n| n > 0) {
+		parts.push(format!("verified={c}"));
+	}
+	if val.get("dryRun").and_then(Value::as_bool) == Some(true) {
+		parts.push("dryRun".into());
+	}
+	let mut lines = vec![parts.join(" | ")];
+	if let Some(err) = val.get("error").and_then(Value::as_str) {
+		lines.push(format!("error: {err}"));
+	}
+	if let Some(errs) = val.get("validationErrors").and_then(Value::as_array) {
+		for e in errs {
+			lines.push(format!(
+				"syntax: {}:{}:{} {}",
+				e.get("file").and_then(Value::as_str).unwrap_or("?"),
+				e.get("line").and_then(Value::as_u64).unwrap_or(0),
+				e.get("column").and_then(Value::as_u64).unwrap_or(0),
+				e.get("message").and_then(Value::as_str).unwrap_or("")
+			));
+		}
+	}
+	if let Some(errs) = val.get("compileErrors").and_then(Value::as_array) {
+		for e in errs {
+			lines.push(format!(
+				"compile: {}:{} {}",
+				e.get("file").and_then(Value::as_str).unwrap_or("?"),
+				e.get("line").and_then(Value::as_u64).unwrap_or(0),
+				e.get("msg").and_then(Value::as_str).unwrap_or("")
+			));
+		}
+	}
+	if let Some(mism) = val.get("mismatched").and_then(Value::as_array) {
+		for m in mism {
+			lines.push(format!(
+				"mismatch: {} ({})",
+				m.get("file").and_then(Value::as_str).unwrap_or("?"),
+				m.get("reason").and_then(Value::as_str).unwrap_or("hash mismatch")
+			));
+		}
+	}
+	append_recent_errors(&val, &mut lines);
+	Value::String(lines.join("\n"))
+}
+
+fn compact_sync_files_response(val: Value) -> Value {
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+	let synced = val.get("synced").and_then(Value::as_u64).unwrap_or(0);
+	let failed = val.get("failed").and_then(Value::as_u64).unwrap_or(0);
+	let ack = val.get("acknowledged").and_then(Value::as_bool).unwrap_or(false);
+	let mut head = if ok {
+		format!("OK synced={synced} ack={ack}")
+	} else {
+		format!("ERR synced={synced} failed={failed} ack={ack}")
+	};
+	if val.get("drift").and_then(Value::as_bool) == Some(true) {
+		head.push_str(" DRIFT");
+	}
+	let mut lines = vec![head];
+	if let Some(err) = val.get("error").and_then(Value::as_str) {
+		lines.push(format!("error: {err}"));
+	}
+	if let Some(results) = val.get("results").and_then(Value::as_array) {
+		for item in results {
+			if !item.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+				let f = item.get("file").and_then(Value::as_str).unwrap_or("?");
+				let e = item.get("error").and_then(Value::as_str).unwrap_or("failed");
+				lines.push(format!("fail: {f} - {e}"));
+			}
+		}
+	}
+	if let Some(errs) = val.get("validationErrors").and_then(Value::as_array) {
+		for e in errs {
+			lines.push(format!(
+				"syntax: {}:{}:{} {}",
+				e.get("file").and_then(Value::as_str).unwrap_or("?"),
+				e.get("line").and_then(Value::as_u64).unwrap_or(0),
+				e.get("column").and_then(Value::as_u64).unwrap_or(0),
+				e.get("message").and_then(Value::as_str).unwrap_or("")
+			));
+		}
+	}
+	if let Some(errs) = val.get("compileErrors").and_then(Value::as_array) {
+		for e in errs {
+			lines.push(format!(
+				"compile: {}:{} {}",
+				e.get("file").and_then(Value::as_str).unwrap_or("?"),
+				e.get("line").and_then(Value::as_u64).unwrap_or(0),
+				e.get("msg").and_then(Value::as_str).unwrap_or("")
+			));
+		}
+	}
+	append_recent_errors(&val, &mut lines);
+	Value::String(lines.join("\n"))
+}
+
+fn compact_set_props_response(val: Value) -> Value {
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+	if let Some(results) = val.get("results").and_then(Value::as_array) {
+		let count = val.get("count").and_then(Value::as_u64).unwrap_or(results.len() as u64);
+		let failed = val.get("failed").and_then(Value::as_u64).unwrap_or(0);
+		let mut lines = vec![if ok {
+			format!("OK ops={count}")
+		} else {
+			format!("ERR ops={count} failed={failed}")
+		}];
+		for item in results {
+			let idx = item.get("index").and_then(Value::as_u64).unwrap_or(0);
+			let op = item.get("op").and_then(Value::as_str).unwrap_or("set");
+			let item_ok = item.get("ok").and_then(Value::as_bool).unwrap_or(false);
+			if !item_ok {
+				let mut detail = item
+					.get("error")
+					.and_then(Value::as_str)
+					.map(str::to_owned)
+					.or_else(|| {
+						item.get("errors").and_then(Value::as_array).map(|arr| {
+							arr.iter()
+								.filter_map(Value::as_str)
+								.collect::<Vec<_>>()
+								.join("; ")
+						})
+					})
+					.unwrap_or_else(|| "failed".into());
+				if let Some(last) = item.get("lastValidPath").and_then(Value::as_str) {
+					if let Some(closest) = item.get("closestChildren").and_then(Value::as_array) {
+						let names: Vec<&str> = closest.iter().filter_map(Value::as_str).collect();
+						detail.push_str(&format!(" (lastValid={last}; closest: {})", names.join(", ")));
+					}
+				}
+				lines.push(format!("  #{idx} {op} FAIL: {detail}"));
+			} else if op == "create" || op == "clone" {
+				let path = item.get("path").and_then(Value::as_str).unwrap_or("?");
+				let extra = item
+					.get("createdCount")
+					.and_then(Value::as_u64)
+					.map(|n| format!(" ({n} insts)"))
+					.unwrap_or_default();
+				lines.push(format!("  + {path}{extra}"));
+			}
+		}
+		return Value::String(lines.join("\n"));
+	}
+
+	if !ok {
+		let mut lines = vec![format_error_with_hints(&val)];
+		if let Some(errs) = val.get("errors").and_then(Value::as_array) {
+			for e in errs {
+				if let Some(s) = e.as_str() {
+					lines.push(format!("  - {s}"));
+				}
+			}
+		}
+		return Value::String(lines.join("\n"));
+	}
+	let path = val.get("path").and_then(Value::as_str).unwrap_or("?");
+	let mut parts = vec![format!("OK {path}")];
+	for (key, label) in [
+		("updatedProperties", "props"),
+		("updatedAttributes", "attrs"),
+		("tagsAdded", "+tags"),
+		("tagsRemoved", "-tags"),
+	] {
+		if let Some(arr) = val.get(key).and_then(Value::as_array) {
+			let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+			if !items.is_empty() {
+				parts.push(format!("{label}:{}", items.join(",")));
+			}
+		}
+	}
+	Value::String(parts.join(" | "))
+}
+
+fn compact_check_text(report: &check::CheckReport) -> Value {
+	let warn_count = report.warnings.len();
+	let mut lines = vec![if report.ok {
+		if warn_count == 0 {
+			"OK 0 issues".into()
+		} else {
+			format!("OK 0 issues, {warn_count} warnings")
+		}
+	} else {
+		format!("ERR {} issues, {warn_count} warnings", report.issue_count)
+	}];
+	for issue in &report.issues {
+		lines.push(format!(
+			"E {}:{}:{} {}",
+			issue.file.as_deref().unwrap_or("<script>"),
+			issue.line,
+			issue.column,
+			issue.message
+		));
+	}
+	for w in report.warnings.iter().take(30) {
+		lines.push(format!(
+			"W {}:{} [{}] {}",
+			w.file.as_deref().unwrap_or("<script>"),
+			w.line,
+			w.rule,
+			w.message
+		));
+	}
+	if warn_count > 30 {
+		lines.push(format!("... +{} more warnings", warn_count - 30));
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_project_map_text(val: Value) -> Value {
+	if let Some(entries) = val.get("entries").and_then(Value::as_array) {
+		let total = val.get("total").and_then(Value::as_u64).unwrap_or(entries.len() as u64);
+		let trunc = if val.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+			" truncated"
+		} else {
+			""
+		};
+		let mut lines = vec![format!("# project-map ({total}{trunc})")];
+		for entry in entries {
+			if let Some(s) = entry.as_str() {
+				lines.push(s.to_owned());
+			}
+		}
+		if lines.len() > 1 || total == 0 {
+			return Value::String(lines.join("\n"));
+		}
+	}
+	val
+}
+
+fn compact_exec_response(val: Value) -> Value {
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+	let mode = val.get("mode").and_then(Value::as_str).unwrap_or("edit");
+	let dur = val.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
+	let mut lines = Vec::new();
+	if ok {
+		let mut head = format!("OK exec({mode}) {dur}ms");
+		if let Some(res) = val.get("result") {
+			if !res.is_null() {
+				let res_str = match res {
+					Value::String(s) => s.clone(),
+					other => serde_json::to_string(other).unwrap_or_default(),
+				};
+				head.push_str(&format!(" | result={res_str}"));
+			}
+		}
+		lines.push(head);
+	} else {
+		let code = val
+			.get("errorCode")
+			.and_then(Value::as_str)
+			.map(|c| format!(" [{c}]"))
+			.unwrap_or_default();
+		let err = val.get("error").and_then(Value::as_str).unwrap_or("exec failed");
+		lines.push(format!("ERR{code} exec({mode}) {dur}ms: {err}"));
+		if let Some(tb) = val.get("traceback").and_then(Value::as_str) {
+			let short: Vec<&str> = tb.lines().take(5).collect();
+			if !short.is_empty() {
+				lines.push(format!("  trace: {}", short.join(" | ")));
+			}
+		}
+	}
+	if let Some(logs) = val.get("logs").and_then(Value::as_array) {
+		for l in logs {
+			let lvl = l.get("level").and_then(Value::as_str).unwrap_or("print");
+			let msg = l.get("message").and_then(Value::as_str).unwrap_or("");
+			lines.push(format!("  [{lvl}] {msg}"));
+		}
+	}
+	if let Some(drop_n) = val.get("logsTruncated").and_then(Value::as_u64).filter(|&n| n > 0) {
+		lines.push(format!("  ... +{drop_n} logs truncated"));
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_list_response(sessions: &[Value]) -> Value {
+	if sessions.is_empty() {
+		return Value::String("sessions: 0 running".into());
+	}
+	let mut lines = vec![format!("# sessions ({})", sessions.len())];
+	for s in sessions {
+		let id = s.get("id").and_then(Value::as_str).unwrap_or("?");
+		let addr = s.get("address").and_then(Value::as_str).unwrap_or("-");
+		let proj = s
+			.get("projectName")
+			.and_then(Value::as_str)
+			.or_else(|| s.get("project").and_then(Value::as_str))
+			.unwrap_or("-");
+		let conn = if s.get("studioConnected").and_then(Value::as_bool).unwrap_or(false) {
+			let mode = s.get("studioMode").and_then(Value::as_str).unwrap_or("edit");
+			format!("connected({mode})")
+		} else if s.get("healthy").and_then(Value::as_bool).unwrap_or(false) {
+			"waiting".into()
+		} else {
+			"unhealthy".into()
+		};
+		let place = s
+			.get("placeId")
+			.and_then(Value::as_u64)
+			.map(|p| format!(" place={p}"))
+			.unwrap_or_default();
+		lines.push(format!("{id} | {addr} | {proj} | {conn}{place}"));
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_audit_assets_response(val: Value) -> Value {
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+	let refs = val.get("totalReferences").and_then(Value::as_u64).unwrap_or(0);
+	let uniq = val.get("uniqueAssetCount").and_then(Value::as_u64).unwrap_or(0);
+	let errs = val.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
+	let warns = val.get("warningCount").and_then(Value::as_u64).unwrap_or(0);
+	let mut lines = vec![format!(
+		"{} assets refs={refs} unique={uniq} errors={errs} warns={warns}",
+		if ok { "OK" } else { "ERR" }
+	)];
+	if let Some(issues) = val.get("issues").and_then(Value::as_array) {
+		for issue in issues.iter().take(25) {
+			let sev = issue.get("severity").and_then(Value::as_str).unwrap_or("warn");
+			let msg = issue.get("message").and_then(Value::as_str).unwrap_or("");
+			let loc = issue
+				.get("file")
+				.or_else(|| issue.get("path"))
+				.and_then(Value::as_str)
+				.unwrap_or("?");
+			lines.push(format!("  [{sev}] {loc}: {msg}"));
+		}
+	}
+	if let Some(checks) = val.get("studioChecks").and_then(Value::as_array) {
+		for c in checks.iter().take(15) {
+			let id = c.get("assetId").and_then(Value::as_str).unwrap_or("?");
+			let msg = c.get("error").and_then(Value::as_str).unwrap_or("failed");
+			lines.push(format!("  [studio] {id}: {msg}"));
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_pull_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let a = val.get("additions").and_then(Value::as_u64).unwrap_or(0);
+	let u = val.get("updates").and_then(Value::as_u64).unwrap_or(0);
+	let r = val.get("removals").and_then(Value::as_u64).unwrap_or(0);
+	let dry = if val.get("dryRun").and_then(Value::as_bool).unwrap_or(false) {
+		" dryRun"
+	} else {
+		""
+	};
+	Value::String(format!("OK pull +{a} ~{u} -{r}{dry}"))
+}
+
+fn compact_save_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let drafts = val.get("committedDrafts").and_then(Value::as_u64).unwrap_or(0);
+	let method = val.get("method").and_then(Value::as_str).unwrap_or("studio");
+	Value::String(format!("OK save method={method} committedDrafts={drafts}"))
+}
+
+fn compact_diagnose_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let scope = val.get("scope").and_then(Value::as_str).unwrap_or("all");
+	let place = val.get("placeName").and_then(Value::as_str).unwrap_or("?");
+	let pid = val.get("placeId").and_then(Value::as_u64).unwrap_or(0);
+	let mode = val
+		.get("studioMode")
+		.and_then(Value::as_str)
+		.or_else(|| val.get("daemon").and_then(|d| d.get("studioMode")).and_then(Value::as_str))
+		.unwrap_or("edit");
+	let mut head = vec![format!("# diagnose({scope}) {place} place={pid} mode={mode}")];
+	if let Some(mb) = val.get("memoryMb").and_then(Value::as_f64) {
+		head.push(format!("mem={mb:.1}MB"));
+	}
+	if let Some(cnt) = val.get("instanceCount").and_then(Value::as_u64) {
+		head.push(format!("inst={cnt}"));
+	}
+	if val.get("daemon").and_then(|d| d.get("liveOnly")).and_then(Value::as_bool) == Some(true) {
+		head.push("liveOnly".into());
+	}
+	let mut lines = vec![head.join(" | ")];
+
+	if let Some(h) = val.get("health") {
+		let sc = h.get("scripts");
+		let sv = sc.and_then(|s| s.get("server")).and_then(Value::as_u64).unwrap_or(0);
+		let cl = sc.and_then(|s| s.get("client")).and_then(Value::as_u64).unwrap_or(0);
+		let md = sc.and_then(|s| s.get("module")).and_then(Value::as_u64).unwrap_or(0);
+		let dis = sc.and_then(|s| s.get("disabled")).and_then(Value::as_u64).unwrap_or(0);
+		let parts = h.get("parts").and_then(Value::as_u64).unwrap_or(0);
+		let guis = h.get("screenGuis").and_then(Value::as_u64).unwrap_or(0);
+		let rems = h.get("remotes").and_then(Value::as_u64).unwrap_or(0);
+		let tech = h.get("lightingTech").and_then(Value::as_str).unwrap_or("?");
+		let stream = h.get("streamingEnabled").and_then(Value::as_bool).unwrap_or(false);
+		lines.push(format!(
+			"health: scripts={sv}S/{cl}C/{md}M(dis={dis}) parts={parts} guis={guis} remotes={rems} light={tech} stream={stream}"
+		));
+		if let Some(logs) = h.get("logs") {
+			let errs = logs.get("errors").and_then(Value::as_u64).unwrap_or(0);
+			let warns = logs.get("warns").and_then(Value::as_u64).unwrap_or(0);
+			lines.push(format!("studioLogs: errors={errs} warns={warns}"));
+			if let Some(rec) = logs.get("recent").and_then(Value::as_array) {
+				for e in rec.iter().take(6) {
+					let lvl = e.get("level").and_then(Value::as_str).unwrap_or("warn");
+					let msg = e.get("msg").and_then(Value::as_str).unwrap_or("");
+					let cnt = e.get("count").and_then(Value::as_u64).unwrap_or(1);
+					let file = e.get("file").and_then(Value::as_str).map(|f| format!(" -> {f}")).unwrap_or_default();
+					let mult = if cnt > 1 { format!(" x{cnt}") } else { String::new() };
+					lines.push(format!("  [{lvl}{mult}] {msg}{file}"));
+					if let Some(st) = e.get("stack").and_then(Value::as_str) {
+						lines.push(format!("    stack: {st}"));
+					}
+				}
+			}
+		}
+	}
+
+	if let Some(chk) = val.get("check") {
+		let syn = chk.get("syntaxCount").and_then(Value::as_u64).unwrap_or(0);
+		let lint = chk.get("lintCount").and_then(Value::as_u64).unwrap_or(0);
+		lines.push(format!("check: syntax={syn} lint={lint}"));
+		if let Some(issues) = chk.get("issues").and_then(Value::as_array) {
+			for i in issues.iter().take(5) {
+				lines.push(format!(
+					"  E {}:{} {}",
+					i.get("file").and_then(Value::as_str).unwrap_or("?"),
+					i.get("line").and_then(Value::as_u64).unwrap_or(0),
+					i.get("message").and_then(Value::as_str).unwrap_or("")
+				));
+			}
+		}
+		if let Some(warns) = chk.get("warnings").and_then(Value::as_array) {
+			for w in warns.iter().take(5) {
+				lines.push(format!(
+					"  W {}:{} [{}] {}",
+					w.get("file").and_then(Value::as_str).unwrap_or("?"),
+					w.get("line").and_then(Value::as_u64).unwrap_or(0),
+					w.get("rule").and_then(Value::as_str).unwrap_or("lint"),
+					w.get("message").and_then(Value::as_str).unwrap_or("")
+				));
+			}
+		}
+	}
+
+	if let Some(ui) = val.get("ui") {
+		let st = ui.get("stats");
+		let sg = st.and_then(|s| s.get("screenGuis")).and_then(Value::as_u64).unwrap_or(0);
+		let go = st.and_then(|s| s.get("guiObjects")).and_then(Value::as_u64).unwrap_or(0);
+		let off = st.and_then(|s| s.get("offsetCount")).and_then(Value::as_u64).unwrap_or(0);
+		let clip = st.and_then(|s| s.get("textClippedCount")).and_then(Value::as_u64).unwrap_or(0);
+		let emp = st.and_then(|s| s.get("emptyImageCount")).and_then(Value::as_u64).unwrap_or(0);
+		let zero = st.and_then(|s| s.get("zeroSizeCount")).and_then(Value::as_u64).unwrap_or(0);
+		lines.push(format!(
+			"ui: screenGuis={sg} objs={go} offset={off} clipped={clip} emptyImg={emp} zeroSize={zero}"
+		));
+		if let Some(issues) = ui.get("issues").and_then(Value::as_array) {
+			for it in issues.iter().take(10) {
+				lines.push(format!(
+					"  [{}] {} | {}",
+					it.get("kind").and_then(Value::as_str).unwrap_or("ui"),
+					it.get("path").and_then(Value::as_str).unwrap_or("?"),
+					it.get("detail").and_then(Value::as_str).unwrap_or("")
+				));
+			}
+		}
+	}
+
+	if let Some(p) = val.get("perf") {
+		lines.push(format!(
+			"perf: parts={} unanchored={} shadows={} meshes={}(precise={}) particles={}(rate={}) shadowLights={} humanoids={} contacts={} moving={}",
+			p.get("parts").and_then(Value::as_u64).unwrap_or(0),
+			p.get("unanchored").and_then(Value::as_u64).unwrap_or(0),
+			p.get("castShadowParts").and_then(Value::as_u64).unwrap_or(0),
+			p.get("meshParts").and_then(Value::as_u64).unwrap_or(0),
+			p.get("preciseCollisionMeshes").and_then(Value::as_u64).unwrap_or(0),
+			p.get("activeParticles").and_then(Value::as_u64).unwrap_or(0),
+			p.get("totalParticleRate").and_then(Value::as_f64).unwrap_or(0.0),
+			p.get("shadowLights").and_then(Value::as_u64).unwrap_or(0),
+			p.get("humanoids").and_then(Value::as_u64).unwrap_or(0),
+			p.get("contacts").and_then(Value::as_u64).unwrap_or(0),
+			p.get("movingPrimitives").and_then(Value::as_u64).unwrap_or(0),
+		));
+		if let Some(samples) = p.get("preciseSamples").and_then(Value::as_array) {
+			let list: Vec<&str> = samples.iter().filter_map(Value::as_str).take(5).collect();
+			if !list.is_empty() {
+				lines.push(format!("  preciseMeshes: {}", list.join(", ")));
+			}
+		}
+	}
+
+	if let Some(r) = val.get("remotes") {
+		let total = r.get("total").and_then(Value::as_u64).unwrap_or(0);
+		let orph = r.get("orphanCount").and_then(Value::as_u64).unwrap_or(0);
+		lines.push(format!("remotes: total={total} orphans={orph}"));
+		if let Some(orphans) = r.get("orphans").and_then(Value::as_array) {
+			for o in orphans.iter().take(10) {
+				lines.push(format!(
+					"  [{}] {} [{}]",
+					o.get("reason").and_then(Value::as_str).unwrap_or("orphan"),
+					o.get("path").and_then(Value::as_str).unwrap_or("?"),
+					o.get("class").and_then(Value::as_str).unwrap_or("Remote")
+				));
+			}
+		}
+		if let Some(items) = r.get("items").and_then(Value::as_array) {
+			for it in items.iter().take(20) {
+				lines.push(format!(
+					"  {} [{}] S={} C={}",
+					it.get("path").and_then(Value::as_str).unwrap_or("?"),
+					it.get("class").and_then(Value::as_str).unwrap_or("?"),
+					it.get("serverRefs").and_then(Value::as_u64).unwrap_or(0),
+					it.get("clientRefs").and_then(Value::as_u64).unwrap_or(0),
+				));
+			}
+		}
+	}
+
+	if let Some(ph) = val.get("physics") {
+		let groups: Vec<&str> = ph
+			.get("collisionGroups")
+			.and_then(Value::as_array)
+			.map(|a| a.iter().filter_map(Value::as_str).collect())
+			.unwrap_or_default();
+		lines.push(format!(
+			"physics: gravity={} stream={} unanchored={} constraints={} groups=[{}]",
+			ph.get("gravity").and_then(Value::as_f64).unwrap_or(196.2),
+			ph.get("streamingEnabled").and_then(Value::as_bool).unwrap_or(false),
+			ph.get("unanchoredParts").and_then(Value::as_u64).unwrap_or(0),
+			ph.get("constraints").and_then(Value::as_u64).unwrap_or(0),
+			groups.join(",")
+		));
+	}
+
+	if let Some(pt) = val.get("lastPlaytest") {
+		let matched = pt.get("totalMatched").and_then(Value::as_u64).unwrap_or(0);
+		lines.push(format!("lastPlaytest: {matched} warn/err"));
+		if let Some(logs) = pt.get("logs").and_then(Value::as_array) {
+			for e in logs.iter().take(8) {
+				let role = e.get("role").and_then(Value::as_str).unwrap_or("?");
+				let lvl = e.get("level").and_then(Value::as_str).unwrap_or("warn");
+				let msg = e.get("msg").and_then(Value::as_str).unwrap_or("");
+				let file = e.get("file").and_then(Value::as_str).map(|f| format!(" -> {f}")).unwrap_or_default();
+				lines.push(format!("  [{role}:{lvl}] {msg}{file}"));
+				if let Some(st) = e.get("stack").and_then(Value::as_str) {
+					lines.push(format!("    stack: {st}"));
+				}
+			}
+		}
+	}
+
+	Value::String(lines.join("\n"))
+}
+
+fn compact_batch_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) && val.get("results").is_none() {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let count = val.get("count").and_then(Value::as_u64).unwrap_or(0);
+	let failed = val.get("failed").and_then(Value::as_u64).unwrap_or(0);
+	let mut sections = vec![if failed == 0 {
+		format!("# batch ({count} ok)")
+	} else {
+		format!("# batch ({count} total, {failed} failed)")
+	}];
+	if let Some(results) = val.get("results").and_then(Value::as_array) {
+		for (idx, item) in results.iter().enumerate() {
+			let kind = item.get("kind").and_then(Value::as_str).unwrap_or("query");
+			let data = item.get("data").cloned().unwrap_or(Value::Null);
+			let rendered = match kind {
+				"tree" => compact_tree_response(data),
+				"inspect" => compact_inspect_response(data),
+				"logs" => compact_logs_response(data),
+				"search" => compact_search_response(data),
+				"diagnose" => compact_diagnose_response(data),
+				_ => data,
+			};
+			let text = match rendered {
+				Value::String(s) => s,
+				other => serde_json::to_string(&other).unwrap_or_default(),
+			};
+			sections.push(format!("## [{idx}] {kind}\n{text}"));
+		}
+	}
+	Value::String(sections.join("\n"))
+}
+
+fn post_daemon_json(target: &client_util::TargetSession, endpoint: &str, body: &Value, timeout_ms: u64) -> Result<Value> {
+	let client = client_util::shared_client();
+	let resp = client_util::with_headers_timeout(
+		client.post(format!("{}/{endpoint}", target.address)).json(body),
+		target,
+		timeout_ms + 5000,
+	)
+	.send()?;
+	let text = resp.text()?;
+	Ok(serde_json::from_str(&text).unwrap_or_else(|_| {
+		json!({
+			"ok": false,
+			"error": text,
+		})
+	}))
+}
+
 fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>) -> Result<(Value, bool)> {
+	// Latch explicit `project` into session default so subsequent calls can omit it
+	if let Some(explicit_proj) = opt_str(args, "project") {
+		let p = PathBuf::from(&explicit_proj);
+		if p.exists() {
+			*default_project = Some(p);
+		}
+	}
 	let project = opt_path(args, "project", default_project.as_ref());
 	let session = opt_str(args, "session");
 	let host = opt_str(args, "host");
 	let port = opt_u16(args, "port");
+	let auto_start = opt_bool(args, "autoStart").unwrap_or(true);
 
 	match name {
 		"polaris_status" => {
-			let report = status::collect_status(project, session, host, port)?;
+			let mut eff_project = project.clone();
+			let mut eff_session = session.clone();
+			let mut eff_host = host.clone();
+			let mut eff_port = port;
+			if eff_session.is_none() && eff_host.is_none() && eff_port.is_none() {
+				if let Ok(target) = resolve_target_or_autostart(
+					eff_project.clone(),
+					None,
+					None,
+					None,
+					auto_start,
+					default_project,
+				) {
+					if eff_project.is_none() {
+						eff_project = default_project.clone();
+					}
+					if let Some(sid) = target.session_id {
+						eff_session = Some(sid);
+					} else if let Some(rest) = target
+						.address
+						.strip_prefix("http://")
+						.or_else(|| target.address.strip_prefix("https://"))
+					{
+						if let Some((h, p_str)) = rest.rsplit_once(':') {
+							if let Ok(p) = p_str.parse::<u16>() {
+								eff_host = Some(h.to_owned());
+								eff_port = Some(p);
+							}
+						}
+					}
+				}
+			}
+			let report = status::collect_status(eff_project, eff_session, eff_host, eff_port)?;
 			let ok = report.ok;
-			Ok((serde_json::to_value(report)?, !ok))
+			let compact = opt_bool(args, "compact").unwrap_or(true);
+			let val = if compact {
+				compact_status_text(&report)
+			} else {
+				serde_json::to_value(report)?
+			};
+			Ok((val, !ok))
 		}
 		"polaris_list" => {
-			let all = sessions::get_all()?;
-			let list: Vec<Value> = all
-				.into_iter()
-				.map(|(id, s)| {
-					let running = crate::util::process_exists(s.pid);
-					let address = s.get_address();
-					let status = if running {
-						address.as_ref().and_then(|addr| {
-							client_util::fetch_daemon_status(&client_util::TargetSession {
-								address: addr.clone(),
-								project_header: None,
-								session_id: Some(id.clone()),
-								pid: Some(s.pid),
-							})
-						})
-					} else {
-						None
-					};
-					json!({
-						"id": id,
-						"pid": s.pid,
-						"port": s.port,
-						"address": address,
-						"project": s.project,
-						"projects": s.projects,
-						"projectName": status.as_ref().map(|st| st.project_name.clone()),
-						"running": running,
-						"healthy": status.is_some(),
-						"studioConnected": status.as_ref().is_some_and(|st| !st.clients.is_empty()),
-						"clients": status.as_ref().map(|st| st.clients.clone()).unwrap_or_default(),
-						"placeId": status.as_ref().and_then(|st| st.place_id),
-						"gameId": status.as_ref().and_then(|st| st.game_id),
-						"studioMode": status.as_ref().map(|st| st.studio_mode.clone()),
+			let include_dead = opt_bool(args, "includeDead").unwrap_or(false);
+			let all: Vec<_> = sessions::get_all()?.into_iter().collect();
+			let list: Vec<Value> = thread::scope(|scope| {
+				let handles: Vec<_> = all
+					.into_iter()
+					.filter_map(|(id, s)| {
+						let running = crate::util::process_exists(s.pid);
+						if !running && !include_dead {
+							return None;
+						}
+						Some(scope.spawn(move || {
+							let address = s.get_address();
+							let status = if running {
+								address.as_ref().and_then(|addr| {
+									client_util::fetch_daemon_status(&client_util::TargetSession {
+										address: addr.clone(),
+										project_header: None,
+										session_id: Some(id.clone()),
+										pid: Some(s.pid),
+									})
+								})
+							} else {
+								None
+							};
+							let mut obj = serde_json::Map::new();
+							obj.insert("id".into(), json!(id));
+							obj.insert("pid".into(), json!(s.pid));
+							if let Some(p) = s.port {
+								obj.insert("port".into(), json!(p));
+							}
+							if let Some(ref addr) = address {
+								obj.insert("address".into(), json!(addr));
+							}
+							if let Some(ref proj) = s.project {
+								obj.insert("project".into(), json!(proj));
+							}
+							if !s.projects.is_empty() {
+								obj.insert("projects".into(), json!(s.projects));
+							}
+							if let Some(ref st) = status {
+								obj.insert("projectName".into(), json!(st.project_name));
+								obj.insert("healthy".into(), json!(true));
+								obj.insert("studioConnected".into(), json!(!st.clients.is_empty()));
+								if st.live_only {
+									obj.insert("liveOnly".into(), json!(true));
+								}
+								if !st.clients.is_empty() {
+									obj.insert("clients".into(), json!(st.clients));
+								}
+								if let Some(pid) = st.place_id {
+									obj.insert("placeId".into(), json!(pid));
+								}
+								if let Some(gid) = st.game_id {
+									obj.insert("gameId".into(), json!(gid));
+								}
+								obj.insert("studioMode".into(), json!(st.studio_mode));
+							} else {
+								obj.insert("running".into(), json!(running));
+								obj.insert("healthy".into(), json!(false));
+								obj.insert("studioConnected".into(), json!(false));
+							}
+							Value::Object(obj)
+						}))
 					})
-				})
-				.collect();
-			Ok((json!({ "ok": true, "sessions": list }), false))
+					.collect();
+
+				handles.into_iter().filter_map(|h| h.join().ok()).collect()
+			});
+			let compact = opt_bool(args, "compact").unwrap_or(true);
+			let val = if compact {
+				compact_list_response(&list)
+			} else {
+				json!({ "ok": true, "sessions": list })
+			};
+			Ok((val, false))
 		}
 		"polaris_push" => {
-			let project_path = client_util::resolve_optional_project(project);
-			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let mode = opt_str(args, "mode").unwrap_or_else(|| String::from("edit"));
-			let val = push::run_push(
+			let verify_scope = opt_str(args, "verifyScope").unwrap_or_else(|| String::from("auto"));
+			let raw = push::run_push_with_scope(
 				&target,
 				opt_bool(args, "scriptsOnly"),
 				opt_bool(args, "validate").unwrap_or(true),
 				opt_bool(args, "dryRun").unwrap_or(false),
 				opt_bool(args, "force").unwrap_or(false),
 				&mode,
+				&verify_scope,
 				opt_timeout_ms(args, 15),
 			)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_push_response(raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_pull" => {
-			let project_path = client_util::resolve_optional_project(project);
-			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
-			let val = pull::run_pull(
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let raw = pull::run_pull(
 				&target,
 				opt_bool(args, "scriptsOnly"),
 				opt_bool(args, "dryRun").unwrap_or(false),
 				opt_timeout_ms(args, 20),
 			)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_pull_response(raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_diff" => {
-			let project_path = client_util::resolve_optional_project(project);
-			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
-			let val = diff::run_diff(&target, opt_bool(args, "scriptsOnly"), opt_timeout_ms(args, 20))?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let raw = diff::run_diff(&target, opt_bool(args, "scriptsOnly"), opt_timeout_ms(args, 20))?;
+			let summary_only = opt_bool(args, "summaryOnly").unwrap_or(false);
+			let max_items = opt_usize(args, "maxItems").unwrap_or(50).clamp(1, 500);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_diff_text(raw, summary_only, max_items)
+			} else {
+				cap_diff_response(raw, summary_only, max_items)
+			};
 			Ok((val, !ok))
 		}
 		"polaris_sync_file" => {
 			let file = opt_str(args, "file").ok_or_else(|| anyhow::anyhow!("Missing required argument 'file'"))?;
-			let project_path = client_util::resolve_optional_project(project);
-			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let val = sync_file::run_sync_file(
 				&target,
 				PathBuf::from(file),
@@ -324,12 +1686,53 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
 		}
+		"polaris_sync_files" => {
+			// Accept either `files: [...]` or singular `file: "..."` (with optional `expectedHash`)
+			let mut files = opt_str_list(args, "files").unwrap_or_default();
+			if files.is_empty() {
+				if let Some(single) = opt_str(args, "file") {
+					files.push(single);
+				}
+			}
+			if files.is_empty() {
+				anyhow::bail!("Missing required argument 'files' (or 'file')");
+			}
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			if files.len() == 1 && opt_str(args, "expectedHash").is_some() {
+				let val = sync_file::run_sync_file(
+					&target,
+					PathBuf::from(&files[0]),
+					opt_str(args, "direction").as_deref().unwrap_or("push"),
+					opt_str(args, "expectedHash"),
+					opt_bool(args, "force").unwrap_or(false),
+					opt_bool(args, "validate").unwrap_or(true),
+					opt_timeout_ms(args, 15),
+				)?;
+				let ok = val["ok"].as_bool().unwrap_or(false);
+				return Ok((val, !ok));
+			}
+			let timeout_ms = opt_timeout_ms(args, 20);
+			let body = json!({
+				"files": files,
+				"direction": opt_str(args, "direction").unwrap_or_else(|| String::from("push")),
+				"force": opt_bool(args, "force").unwrap_or(false),
+				"validate": opt_bool(args, "validate").unwrap_or(true),
+				"timeoutMs": timeout_ms,
+			});
+			let raw = post_daemon_json(&target, "sync-files", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_sync_files_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
+		}
 		"polaris_exec" => {
 			let code = opt_str(args, "code").ok_or_else(|| anyhow::anyhow!("Missing required argument 'code'"))?;
 			let mode = opt_str(args, "mode").unwrap_or_else(|| String::from("edit"));
-			let project_path = client_util::resolve_optional_project(project);
-			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
-			let res = exec::run_exec(
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let res = exec::run_exec_with_rollback(
 				&target,
 				&code,
 				&mode,
@@ -337,15 +1740,198 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				true,
 				opt_bool(args, "validate").unwrap_or(true),
 				false,
+				opt_bool(args, "rollback").unwrap_or(false),
 			)?;
 			let ok = res.ok;
-			Ok((serde_json::to_value(res)?, !ok))
+			let max_logs = opt_usize(args, "maxLogs").unwrap_or(50).clamp(1, 250);
+			let max_chars = opt_usize(args, "maxChars").unwrap_or(8000).clamp(256, 64_000);
+			let capped = cap_exec_response(serde_json::to_value(res)?, max_logs, max_chars);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_exec_response(capped)
+			} else {
+				capped
+			};
+			Ok((val, !ok))
+		}
+		"polaris_search" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 15);
+			let body = json!({
+				"query": opt_str(args, "query"),
+				"path": opt_str(args, "path").unwrap_or_else(|| String::from("game")),
+				"classFilter": opt_str_list(args, "classFilter"),
+				"tag": opt_str(args, "tag"),
+				"inSource": opt_bool(args, "inSource").unwrap_or(false),
+				"caseSensitive": opt_bool(args, "caseSensitive").unwrap_or(false),
+				"maxResults": opt_usize(args, "maxResults").unwrap_or(30).clamp(1, 150),
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			let raw = post_daemon_json(&target, "search", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_search_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
+		}
+		"polaris_set_props" => {
+			let path = opt_str(args, "path").unwrap_or_default();
+			let ops = args.get("ops").cloned();
+			if path.is_empty() && ops.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty) {
+				anyhow::bail!("Provide either 'path' or a non-empty 'ops' array");
+			}
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 15);
+			let body = json!({
+				"path": path,
+				"properties": args.get("properties").cloned(),
+				"attributes": args.get("attributes").cloned(),
+				"tagsAdd": opt_str_list(args, "tagsAdd"),
+				"tagsRemove": opt_str_list(args, "tagsRemove"),
+				"ops": ops,
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			let raw = post_daemon_json(&target, "set-props", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_set_props_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
+		}
+		"polaris_project_map" => {
+			let scripts_only = opt_bool(args, "scriptsOnly").unwrap_or(true);
+			let filter = opt_str(args, "filter");
+			let max_entries = opt_usize(args, "maxEntries").unwrap_or(200).clamp(1, 1000);
+			let compact = opt_bool(args, "compact").unwrap_or(true);
+			let project_path = client_util::resolve_optional_project(project.clone());
+
+			// Fast path: read from active daemon in ~2ms without touching disk (properly URL-encoded)
+			if let Ok(target) = client_util::resolve_target(project_path.as_deref(), session, host, port) {
+				let client = client_util::shared_client();
+				let mut params: Vec<(&str, String)> = vec![
+					("scriptsOnly", scripts_only.to_string()),
+					("maxEntries", max_entries.to_string()),
+					("compact", compact.to_string()),
+				];
+				if let Some(ref f) = filter {
+					params.push(("filter", f.clone()));
+				}
+				let req = client
+					.get(format!("{}/project-map", target.address))
+					.query(&params);
+				if let Ok(resp) = client_util::with_headers_timeout(req, &target, 3000).send() {
+					if resp.status().is_success() {
+						if let Ok(val) = resp.json::<Value>() {
+							let out = if compact { compact_project_map_text(val) } else { val };
+							return Ok((out, false));
+						}
+					}
+				}
+			}
+
+			// Offline fallback: build project tree directly from disk
+			let resolved = project::resolve(project.unwrap_or_default())?;
+			if !resolved.exists() {
+				anyhow::bail!("Project file not found: {}", resolved.display());
+			}
+			let proj = Project::load(&resolved)?;
+			let core = crate::core::Core::new(proj, false)?;
+			let val = core.collect_project_map(scripts_only, filter.as_deref(), max_entries, compact);
+			let out = if compact { compact_project_map_text(val) } else { val };
+			Ok((out, false))
+		}
+		"polaris_tree" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 15);
+			let body = json!({
+				"path": opt_str(args, "path").unwrap_or_else(|| String::from("game")),
+				"depth": opt_usize(args, "depth").unwrap_or(2).clamp(0, 6),
+				"classFilter": opt_str_list(args, "classFilter"),
+				"maxNodes": opt_usize(args, "maxNodes").unwrap_or(120).clamp(1, 500),
+				"scriptsOnly": opt_bool(args, "scriptsOnly").unwrap_or(false),
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			let raw = post_daemon_json(&target, "tree", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_tree_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
+		}
+		"polaris_inspect" => {
+			let path = opt_str(args, "path").unwrap_or_default();
+			let paths = opt_str_list(args, "paths").filter(|v| !v.is_empty());
+			if path.is_empty() && paths.is_none() {
+				anyhow::bail!("Provide either 'path' (or '@selection') or a non-empty 'paths' array");
+			}
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 15);
+			let body = json!({
+				"path": path,
+				"paths": paths,
+				"properties": opt_str_list(args, "properties"),
+				"includeSource": opt_bool(args, "includeSource").unwrap_or(false),
+				"includeChildren": opt_bool(args, "includeChildren").unwrap_or(false),
+				"startLine": opt_usize(args, "startLine"),
+				"endLine": opt_usize(args, "endLine"),
+				"aroundLine": opt_usize(args, "aroundLine"),
+				"contextLines": opt_usize(args, "contextLines"),
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			let raw = post_daemon_json(&target, "inspect", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_inspect_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
+		}
+		"polaris_logs" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 10);
+			let body = json!({
+				"level": opt_str(args, "level").unwrap_or_else(|| String::from("warn")),
+				"limit": opt_usize(args, "limit").unwrap_or(30).clamp(1, 200),
+				"contains": opt_str(args, "contains"),
+				"clear": opt_bool(args, "clear").unwrap_or(false),
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			let raw = post_daemon_json(&target, "logs", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_logs_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		"polaris_check" => {
-			let target = opt_str(args, "target").map(PathBuf::from).or(project);
-			let report = check::run_check(target)?;
+			let report = if let Some(files) = opt_str_list(args, "files").filter(|v| !v.is_empty()) {
+				let paths: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+				check::run_check_files(&paths)?
+			} else {
+				let target = opt_str(args, "target").map(PathBuf::from).or(project);
+				let use_daemon = opt_bool(args, "useDaemon").unwrap_or(true);
+				check::run_check_fast(target, use_daemon)?
+			};
 			let ok = report.ok;
-			Ok((serde_json::to_value(report)?, !ok))
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_check_text(&report)
+			} else {
+				serde_json::to_value(report)?
+			};
+			Ok((val, !ok))
 		}
 		"polaris_audit_assets" => {
 			let report = audit_assets::run_audit(
@@ -357,11 +1943,87 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				port,
 			)?;
 			let ok = report.ok;
-			Ok((serde_json::to_value(report)?, !ok))
+			let include_refs = opt_bool(args, "includeReferences").unwrap_or(false);
+			let max_issues = opt_usize(args, "maxIssues").unwrap_or(50).clamp(1, 500);
+			let include_ok_checks = opt_bool(args, "includeOkChecks").unwrap_or(false);
+
+			let val = if include_refs {
+				serde_json::to_value(report)?
+			} else {
+				let total_issues = report.issues.len();
+				let capped_issues: Vec<_> = report.issues.into_iter().take(max_issues).collect();
+				let studio_checks: Vec<_> = if include_ok_checks {
+					report.studio_checks
+				} else {
+					report.studio_checks.into_iter().filter(|c| !c.ok).collect()
+				};
+				let mut obj = serde_json::Map::new();
+				obj.insert("ok".into(), json!(report.ok));
+				obj.insert("totalReferences".into(), json!(report.total_references));
+				obj.insert("uniqueAssetCount".into(), json!(report.unique_asset_ids.len()));
+				obj.insert("issueCount".into(), json!(report.issue_count));
+				obj.insert("errorCount".into(), json!(report.error_count));
+				obj.insert("warningCount".into(), json!(report.warning_count));
+				obj.insert("issues".into(), json!(capped_issues));
+				if total_issues > max_issues {
+					obj.insert("issuesTruncated".into(), json!(total_issues - max_issues));
+				}
+				if !studio_checks.is_empty() {
+					obj.insert("studioChecks".into(), json!(studio_checks));
+				}
+				Value::Object(obj)
+			};
+			let final_val = if !include_refs && opt_bool(args, "compact").unwrap_or(true) {
+				compact_audit_assets_response(val)
+			} else {
+				val
+			};
+			Ok((final_val, !ok))
+		}
+		"polaris_diagnose" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 20);
+			let body = json!({
+				"scope": opt_str(args, "scope").unwrap_or_else(|| String::from("all")),
+				"path": opt_str(args, "path"),
+				"maxIssues": opt_usize(args, "maxIssues").unwrap_or(25).clamp(1, 100),
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			let raw = post_daemon_json(&target, "diagnose", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_diagnose_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
+		}
+		"polaris_batch" => {
+			let queries = args
+				.get("queries")
+				.and_then(Value::as_array)
+				.filter(|a| !a.is_empty())
+				.cloned()
+				.ok_or_else(|| anyhow::anyhow!("Provide a non-empty 'queries' array (1..10 items)"))?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 20);
+			let body = json!({
+				"queries": queries,
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			let raw = post_daemon_json(&target, "batch", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_batch_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		"polaris_consent" => {
-			let project_path = client_util::resolve_optional_project(project);
-			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let target = resolve_target_or_autostart(project, session, host, port, false, default_project)?;
 			let decision = opt_str(args, "decision");
 			let val = consent::run_consent(&target, decision.as_deref())?;
 			Ok((val, false))
@@ -371,8 +2033,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				.ok_or_else(|| anyhow::anyhow!("Missing required argument 'instancePath'"))?;
 			let output =
 				opt_str(args, "output").ok_or_else(|| anyhow::anyhow!("Missing required argument 'output'"))?;
-			let project_path = client_util::resolve_optional_project(project);
-			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let val = pull_instance::run_pull_instance(
 				&target,
 				&instance_path,
@@ -383,12 +2044,16 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			Ok((val, !ok))
 		}
 		"polaris_save" => {
-			let project_path = client_util::resolve_optional_project(project);
-			let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let notes = opt_str(args, "notes");
 			let allow_shortcut = opt_bool(args, "allowShortcut").unwrap_or(true);
-			let val = save::run_save(&target, notes.as_deref(), allow_shortcut, opt_timeout_ms(args, 20))?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let raw = save::run_save(&target, notes.as_deref(), allow_shortcut, opt_timeout_ms(args, 20))?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_save_response(raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_switch_project" => {
@@ -509,13 +2174,14 @@ fn switch_project(
 
 	// Option A: multiplex onto an already-running daemon on the target port (e.g. shared :8000)
 	if multiplex && !server::is_port_free(&host, port) {
-		let client = client_util::http_client(3000)?;
-		let reg_resp = client_util::with_headers(
+		let client = client_util::shared_client();
+		let reg_resp = client_util::with_headers_timeout(
 			client.post(format!("{address}/routes/register")).json(&json!({
 				"project": resolved,
 				"scriptsOnly": scripts_only_override,
 			})),
 			&target,
+			3000,
 		)
 		.send();
 
@@ -724,120 +2390,298 @@ pub fn tool_definitions() -> Value {
 	json!([
 		{
 			"name": "polaris_status",
-			"description": "Verify real Roblox Studio connection, placeId/gameId match against default.project.json, Team Create state, pending consent prompts and Luau validation errors.",
+			"description": "Check Studio connection, placeId match, mode, Team Create, consent prompt and Luau errors (auto-starts live bridge if Studio is open).",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
-					"project": { "type": "string", "description": "Optional project directory or .project.json path" },
+					"project": { "type": "string" },
 					"session": { "type": "string" },
 					"host": { "type": "string" },
-					"port": { "type": "integer" }
+					"port": { "type": "integer" },
+					"autoStart": { "type": "boolean", "default": true },
+					"compact": { "type": "boolean", "default": true }
+				}
+			}
+		},
+		{
+			"name": "polaris_diagnose",
+			"description": "1-shot Studio diagnostic audit (health, syntax/lint, UI QA, perf, remotes, physics, Studio/Playtest errors) in a single compact call. Works even without default.project.json.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"scope": { "type": "string", "enum": ["all", "health", "playtest", "ui", "perf", "remotes", "physics"], "default": "all" },
+					"path": { "type": "string" },
+					"maxIssues": { "type": "integer", "default": 25 },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"compact": { "type": "boolean", "default": true },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 20 }
+				}
+			}
+		},
+		{
+			"name": "polaris_batch",
+			"description": "Run 1-10 Studio read queries (tree, inspect, logs, search, diagnose) concurrently in a single MCP round-trip.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["queries"],
+				"properties": {
+					"queries": { "type": "array", "items": { "type": "object" } },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"compact": { "type": "boolean", "default": true },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 20 }
 				}
 			}
 		},
 		{
 			"name": "polaris_list",
-			"description": "List all active Polaris daemon sessions, ports, PIDs and mounted projects.",
-			"inputSchema": { "type": "object", "properties": {} }
+			"description": "List live Polaris daemons, ports, PIDs and connected Studio sessions.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"includeDead": { "type": "boolean", "default": false },
+					"compact": { "type": "boolean", "default": true }
+				}
+			}
 		},
 		{
 			"name": "polaris_push",
-			"description": "One-shot push of local disk changes to Studio with real Studio `loadstring` compilation check (catches >200 local register limit), SHA-256 sync verification (`inSync`, `mismatched`), and `IN_PLAY_MODE` safety block.",
+			"description": "Push local changes to Studio with loadstring check, SHA-256 verify, Playtest guard, and recent Studio errors.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string" },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit", "description": "Target Studio mode (`edit` required; blocked with IN_PLAY_MODE during Playtest)" },
-					"scriptsOnly": { "type": "boolean", "description": "Only push Luau scripts; leave UI, PBR models and audio untouched" },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"scriptsOnly": { "type": "boolean" },
 					"dryRun": { "type": "boolean" },
-					"validate": { "type": "boolean", "default": true, "description": "Validate syntax offline AND compile with real Studio loadstring before ACK" },
+					"validate": { "type": "boolean", "default": true },
+					"verifyScope": { "type": "string", "enum": ["auto", "changed", "all", "none"], "default": "auto" },
 					"force": { "type": "boolean" },
+					"compact": { "type": "boolean", "default": true },
+					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 15 }
 				}
 			}
 		},
 		{
 			"name": "polaris_pull",
-			"description": "One-shot pull of changes from Roblox Studio back to local disk.",
+			"description": "Pull changes from Studio back to local disk.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string" },
 					"scriptsOnly": { "type": "boolean" },
 					"dryRun": { "type": "boolean" },
+					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 20 }
 				}
 			}
 		},
 		{
 			"name": "polaris_diff",
-			"description": "Compute live differences between disk and the connected Roblox Studio place without modifying either side.",
+			"description": "Show live disk vs Studio differences without modifying either side.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string" },
 					"scriptsOnly": { "type": "boolean" },
+					"summaryOnly": { "type": "boolean", "default": false },
+					"maxItems": { "type": "integer", "default": 50 },
+					"compact": { "type": "boolean", "default": true },
+					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 20 }
 				}
 			}
 		},
 		{
-			"name": "polaris_sync_file",
-			"description": "Atomically sync a single file between disk and Roblox Studio with SHA-256 checksum and drift conflict detection.",
+			"name": "polaris_sync_files",
+			"description": "Sync one (`file`) or multiple (`files`) files atomically with Studio (with optional `expectedHash` drift check).",
 			"inputSchema": {
 				"type": "object",
-				"required": ["file"],
 				"properties": {
-					"file": { "type": "string", "description": "Path to the file to sync" },
+					"file": { "type": "string" },
+					"files": { "type": "array", "items": { "type": "string" } },
 					"direction": { "type": "string", "enum": ["push", "pull", "auto"], "default": "push" },
-					"expectedHash": { "type": "string", "description": "Optional SHA-256 checksum to guard against concurrent edits" },
+					"expectedHash": { "type": "string" },
 					"force": { "type": "boolean", "default": false },
 					"validate": { "type": "boolean", "default": true },
+					"compact": { "type": "boolean", "default": true },
 					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 15 }
 				}
 			}
 		},
 		{
+			"name": "polaris_tree",
+			"description": "Read compact DataModel hierarchy slice (supports path='@selection') without writing Luau.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"path": { "type": "string", "default": "game" },
+					"depth": { "type": "integer", "default": 2 },
+					"classFilter": { "type": "array", "items": { "type": "string" } },
+					"maxNodes": { "type": "integer", "default": 120 },
+					"scriptsOnly": { "type": "boolean", "default": false },
+					"compact": { "type": "boolean", "default": true },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 15 }
+				}
+			}
+		},
+		{
+			"name": "polaris_inspect",
+			"description": "Read properties, bounds, attributes, tags, children or script lines (`aroundLine`±`contextLines`) of one (`path`/`@selection`) or many (`paths`) Studio instances.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"path": { "type": "string" },
+					"paths": { "type": "array", "items": { "type": "string" } },
+					"properties": { "type": "array", "items": { "type": "string" } },
+					"includeChildren": { "type": "boolean", "default": false },
+					"includeSource": { "type": "boolean", "default": false },
+					"startLine": { "type": "integer" },
+					"endLine": { "type": "integer" },
+					"aroundLine": { "type": "integer" },
+					"contextLines": { "type": "integer", "default": 15 },
+					"compact": { "type": "boolean", "default": true },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 15 }
+				}
+			}
+		},
+		{
+			"name": "polaris_logs",
+			"description": "Read deduplicated Studio Output messages (default warn+error); mode='lastPlaytest' reads persisted server/client Playtest logs even after Playtest stops.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"level": { "type": "string", "enum": ["error", "warn", "all"], "default": "warn" },
+					"limit": { "type": "integer", "default": 30 },
+					"contains": { "type": "string" },
+					"clear": { "type": "boolean", "default": false },
+					"compact": { "type": "boolean", "default": true },
+					"mode": { "type": "string", "enum": ["edit", "server", "client", "lastPlaytest"], "default": "edit" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 10 }
+				}
+			}
+		},
+		{
+			"name": "polaris_search",
+			"description": "Search Studio instances by name, class, tag (O(1) fast-path), or script Source text without writing Luau.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"query": { "type": "string" },
+					"path": { "type": "string", "default": "game" },
+					"classFilter": { "type": "array", "items": { "type": "string" } },
+					"tag": { "type": "string" },
+					"inSource": { "type": "boolean", "default": false },
+					"caseSensitive": { "type": "boolean", "default": false },
+					"maxResults": { "type": "integer", "default": 30 },
+					"compact": { "type": "boolean", "default": true },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 15 }
+				}
+			}
+		},
+		{
+			"name": "polaris_set_props",
+			"description": "Mutate Studio instances with atomic Ctrl+Z undo: single `path` or batch `ops` (`set`, `create` with nested `children`, `delete`, `clone`, `reparent`, `select`, `focus`). Supports ColorSequence, NumberSequence, NumberRange, FontFace, Rect, UDim2, nullable Instance refs.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"path": { "type": "string" },
+					"properties": { "type": "object" },
+					"attributes": { "type": "object" },
+					"tagsAdd": { "type": "array", "items": { "type": "string" } },
+					"tagsRemove": { "type": "array", "items": { "type": "string" } },
+					"ops": { "type": "array", "items": { "type": "object" } },
+					"compact": { "type": "boolean", "default": true },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 15 }
+				}
+			}
+		},
+		{
+			"name": "polaris_project_map",
+			"description": "Return compact disk file <-> Roblox path map for the project (works offline or via daemon).",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"project": { "type": "string" },
+					"scriptsOnly": { "type": "boolean", "default": true },
+					"filter": { "type": "string" },
+					"maxEntries": { "type": "integer", "default": 200 },
+					"compact": { "type": "boolean", "default": true }
+				}
+			}
+		},
+		{
 			"name": "polaris_exec",
-			"description": "Execute Luau code inside Roblox Studio (edit, server or client Playtest context) and return structured { ok, result, logs, error, traceback }.",
+			"description": "Execute Luau in Studio (edit, server, client) with in-Studio timeout cancel and optional dry-run rollback.",
 			"inputSchema": {
 				"type": "object",
 				"required": ["code"],
 				"properties": {
-					"code": { "type": "string", "description": "Luau source code to execute" },
+					"code": { "type": "string" },
 					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
 					"validate": { "type": "boolean", "default": true },
+					"rollback": { "type": "boolean", "default": false },
+					"maxLogs": { "type": "integer", "default": 50 },
+					"maxChars": { "type": "integer", "default": 8000 },
+					"compact": { "type": "boolean", "default": true },
 					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 15 }
 				}
 			}
 		},
 		{
 			"name": "polaris_check",
-			"description": "Offline Luau syntax pre-validator for a single file or entire project.",
+			"description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, and require cycles.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
-					"target": { "type": "string", "description": "File or project path" }
+					"target": { "type": "string" },
+					"files": { "type": "array", "items": { "type": "string" } },
+					"useDaemon": { "type": "boolean", "default": true },
+					"compact": { "type": "boolean", "default": true }
 				}
 			}
 		},
 		{
 			"name": "polaris_audit_assets",
-			"description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references for broken, empty, placeholder, local-only or inaccessible assets.",
+			"description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string" },
-					"studio": { "type": "boolean", "default": false, "description": "Also verify asset permissions live in Studio" },
+					"studio": { "type": "boolean", "default": false },
+					"includeReferences": { "type": "boolean", "default": false },
+					"includeOkChecks": { "type": "boolean", "default": false },
+					"maxIssues": { "type": "integer", "default": 50 },
+					"compact": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 30 }
 				}
 			}
 		},
 		{
 			"name": "polaris_consent",
-			"description": "Inspect or answer a pending Studio plugin confirmation prompt without clicking in the UI.",
+			"description": "Inspect or answer a pending Studio plugin confirmation prompt.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
@@ -848,68 +2692,70 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_pull_instance",
-			"description": "Extract a specific instance subtree from connected Roblox Studio (e.g. game.StarterGui.OvergrownUI) to a .rbxmx or .rbxm file on disk.",
+			"description": "Extract a Studio instance subtree (e.g. game.StarterGui.HUD) to .rbxmx or .rbxm on disk.",
 			"inputSchema": {
 				"type": "object",
 				"required": ["instancePath", "output"],
 				"properties": {
-					"instancePath": { "type": "string", "description": "Instance path in Studio (e.g. game.StarterGui.HUD)" },
-					"output": { "type": "string", "description": "Output .rbxmx or .rbxm path on disk" },
+					"instancePath": { "type": "string" },
+					"output": { "type": "string" },
 					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 30 }
 				}
 			}
 		},
 		{
 			"name": "polaris_save",
-			"description": "Commit Team Create script drafts and trigger native Roblox Studio save with optional notes.",
+			"description": "Commit Team Create script drafts and trigger Studio save.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
-					"notes": { "type": "string", "description": "Optional save description / waypoint note" },
+					"notes": { "type": "string" },
 					"allowShortcut": { "type": "boolean", "default": true },
 					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 20 }
 				}
 			}
 		},
 		{
 			"name": "polaris_switch_project",
-			"description": "Start, switch, or multiplex `polaris serve` for a project/port safely alongside other running Roblox Studio instances (auto-picks a free port if another Studio is already using the requested port, and never kills or hijacks other connected Studio windows unless forced).",
+			"description": "Start, switch, or multiplex polaris serve safely alongside other Studio windows.",
 			"inputSchema": {
 				"type": "object",
 				"required": ["project"],
 				"properties": {
-					"project": { "type": "string", "description": "Target project directory or default.project.json path" },
-					"port": { "type": "integer", "description": "Optional server port (defaults to project/polaris.toml port; auto-picks next free port if another Studio is connected there)" },
-					"host": { "type": "string", "description": "Optional host (defaults to localhost)" },
-					"scriptsOnly": { "type": "boolean", "description": "Serve in --scripts-only mode" },
-					"multiplex": { "type": "boolean", "default": false, "description": "Mount into an existing daemon on the target port via /routes/register instead of spawning a new daemon" },
-					"stopPrevious": { "type": "boolean", "default": false, "description": "Stop previous project's daemon if no other Studio window is still attached (default false for safe multi-Studio coexistence)" },
-					"restart": { "type": "boolean", "default": false, "description": "Force restart even if already serving this project on the target port" },
-					"switchPlugin": { "type": "boolean", "default": true, "description": "Automatically redirect the matching Roblox Studio plugin to the target host/port" },
-					"placeName": { "type": "string", "description": "Optional place/file name filter (ideal when targeting one of several local .rbxl Studio windows)" },
-					"fromPort": { "type": "integer", "description": "Optional current port filter to switch only the Studio window currently on that port" },
-					"force": { "type": "boolean", "default": false, "description": "Force port takeover / plugin switch even if another Studio window is already connected" },
+					"project": { "type": "string" },
+					"port": { "type": "integer" },
+					"host": { "type": "string" },
+					"scriptsOnly": { "type": "boolean" },
+					"multiplex": { "type": "boolean", "default": false },
+					"stopPrevious": { "type": "boolean", "default": false },
+					"restart": { "type": "boolean", "default": false },
+					"switchPlugin": { "type": "boolean", "default": true },
+					"placeName": { "type": "string" },
+					"fromPort": { "type": "integer" },
+					"force": { "type": "boolean", "default": false },
 					"timeout": { "type": "integer", "default": 8 }
 				}
 			}
 		},
 		{
 			"name": "polaris_set_port",
-			"description": "Remotely change the port (and optional host) of a Roblox Studio plugin safely in multi-Studio setups. By default never hijacks Studio windows already connected to another project unless matched by placeId/gameId/placeName/fromPort or force=true.",
+			"description": "Remotely switch a Studio plugin to a target port safely in multi-Studio setups.",
 			"inputSchema": {
 				"type": "object",
 				"required": ["port"],
 				"properties": {
-					"port": { "type": "integer", "description": "Target Polaris server port (1-65535), e.g. 8003" },
-					"host": { "type": "string", "default": "localhost", "description": "Optional target host (defaults to localhost)" },
-					"placeId": { "type": "integer", "description": "Optional PlaceId filter when multiple Studio windows are open" },
-					"gameId": { "type": "integer", "description": "Optional GameId/UniverseId filter when multiple Studio windows are open" },
-					"placeName": { "type": "string", "description": "Optional place or .rbxl file name filter when multiple local Studio windows are open" },
-					"fromPort": { "type": "integer", "description": "Optional filter to switch only the Studio window currently connected to this port" },
-					"force": { "type": "boolean", "default": false, "description": "Force switch even on Studio windows already connected to another project" },
-					"timeout": { "type": "integer", "default": 5, "description": "Seconds to wait for Studio to switch and connect (0 = fire-and-forget)" }
+					"port": { "type": "integer" },
+					"host": { "type": "string", "default": "localhost" },
+					"placeId": { "type": "integer" },
+					"gameId": { "type": "integer" },
+					"placeName": { "type": "string" },
+					"fromPort": { "type": "integer" },
+					"force": { "type": "boolean", "default": false },
+					"timeout": { "type": "integer", "default": 5 }
 				}
 			}
 		}
@@ -925,12 +2771,162 @@ mod tests {
 		let mut default_project = None;
 		let init = handle_rpc_request(json!(1), "initialize", &json!({}), &mut default_project);
 		assert!(init.error.is_none());
-		assert_eq!(init.result.unwrap()["serverInfo"]["name"], "polaris");
+		let init_res = init.result.unwrap();
+		assert_eq!(init_res["serverInfo"]["name"], "polaris");
+		assert!(init_res["instructions"].as_str().is_some());
 
 		let tools = handle_rpc_request(json!(2), "tools/list", &json!({}), &mut default_project);
 		assert!(tools.error.is_none());
 		let arr = tools.result.unwrap()["tools"].as_array().unwrap().clone();
-		assert!(arr.len() >= 13);
-		assert!(arr.iter().any(|t| t["name"] == "polaris_switch_project"));
+		assert!(arr.len() >= 20);
+		for expected in [
+			"polaris_switch_project",
+			"polaris_sync_files",
+			"polaris_tree",
+			"polaris_inspect",
+			"polaris_logs",
+			"polaris_search",
+			"polaris_set_props",
+			"polaris_project_map",
+			"polaris_diagnose",
+			"polaris_batch",
+		] {
+			assert!(arr.iter().any(|t| t["name"] == expected), "missing tool {expected}");
+		}
+	}
+
+	#[test]
+	fn compact_formatters_reduce_token_payload() {
+		let tree_raw = json!({
+			"ok": true,
+			"path": "Workspace",
+			"nodeCount": 2,
+			"truncated": false,
+			"tree": {
+				"name": "Workspace",
+				"class": "Workspace",
+				"childCount": 1,
+				"children": [{ "name": "Baseplate", "class": "Part", "childCount": 0 }]
+			}
+		});
+		let tree_c = compact_tree_response(tree_raw);
+		assert_eq!(
+			tree_c.as_str().unwrap(),
+			"# Workspace (2 nodes)\nWorkspace [Workspace] (1)\n  Baseplate [Part]"
+		);
+
+		let logs_raw = json!({
+			"ok": true,
+			"source": "lastPlaytest",
+			"totalMatched": 2,
+			"truncated": false,
+			"logs": [
+				{ "ts": 1, "role": "server", "level": "error", "count": 12, "msg": "Nil index" },
+				{ "ts": 2, "role": "client", "level": "warn", "msg": "Yield" }
+			]
+		});
+		let logs_c = compact_logs_response(logs_raw);
+		assert_eq!(
+			logs_c.as_str().unwrap(),
+			"# logs (2 matched source=lastPlaytest)\n[server:error x12] Nil index\n[client:warn] Yield"
+		);
+
+		let search_raw = json!({
+			"ok": true,
+			"count": 1,
+			"truncated": false,
+			"matches": [{
+				"path": "ServerScriptService.Main",
+				"class": "Script",
+				"hits": [{ "line": 4, "text": "print('hi')" }]
+			}]
+		});
+		let search_c = compact_search_response(search_raw);
+		assert_eq!(
+			search_c.as_str().unwrap(),
+			"# search (1 matches)\nServerScriptService.Main [Script] | L4: print('hi')"
+		);
+
+		let push_raw = json!({
+			"ok": true,
+			"mode": "edit",
+			"dryRun": false,
+			"scriptsOnly": false,
+			"additions": 0,
+			"updates": 1,
+			"removals": 0,
+			"checkedScripts": 1,
+			"mismatched": [],
+			"recentErrors": []
+		});
+		let push_c = compact_push_response(push_raw);
+		assert_eq!(push_c.as_str().unwrap(), "OK push | +0 ~1 -0 | verified=1");
+
+		let inspect_err = json!({
+			"ok": false,
+			"error": "Instance not found: StarterGui.HUD.TopBarr",
+			"lastValidPath": "StarterGui.HUD",
+			"closestChildren": ["TopBar [Frame]", "BottomBar [Frame]"]
+		});
+		let inspect_c = compact_inspect_response(inspect_err);
+		assert!(inspect_c.as_str().unwrap().contains("lastValid: StarterGui.HUD | closest: TopBar [Frame]"));
+
+		let sync_ok = json!({
+			"ok": true,
+			"acknowledged": true,
+			"synced": 3,
+			"failed": 0,
+			"results": [
+				{ "file": "a.luau", "ok": true },
+				{ "file": "b.luau", "ok": true },
+				{ "file": "c.luau", "ok": true }
+			]
+		});
+		assert_eq!(compact_sync_files_response(sync_ok).as_str().unwrap(), "OK synced=3 ack=true");
+
+		let batch_set = json!({
+			"ok": true,
+			"count": 2,
+			"failed": 0,
+			"results": [
+				{ "index": 1, "op": "create", "ok": true, "path": "StarterGui.HUD.Card", "createdCount": 4 },
+				{ "index": 2, "op": "set", "ok": true, "path": "StarterGui.HUD" }
+			]
+		});
+		assert_eq!(
+			compact_set_props_response(batch_set).as_str().unwrap(),
+			"OK ops=2\n  + StarterGui.HUD.Card (4 insts)"
+		);
+	}
+
+	#[test]
+	fn cap_diff_and_exec_truncate_large_payloads() {
+		let diff = json!({
+			"ok": true,
+			"additions": [1, 2, 3, 4],
+			"updates": [1, 2],
+			"removals": []
+		});
+		let capped = cap_diff_response(diff.clone(), false, 2);
+		assert_eq!(capped["totals"]["additions"], 4);
+		assert_eq!(capped["additions"].as_array().unwrap().len(), 2);
+		assert_eq!(capped["truncated"], true);
+
+		let summary = cap_diff_response(diff, true, 10);
+		assert!(summary.get("additions").is_none());
+		assert_eq!(summary["totals"]["updates"], 2);
+
+		let big = "a".repeat(2000);
+		let exec_val = json!({
+			"ok": true,
+			"requestId": "req-1",
+			"result": big,
+			"logs": [{"level": "print", "message": "1"}, {"level": "print", "message": "2"}, {"level": "print", "message": "3"}]
+		});
+		let capped_exec = cap_exec_response(exec_val, 2, 300);
+		assert!(capped_exec.get("requestId").is_none());
+		assert_eq!(capped_exec["logs"].as_array().unwrap().len(), 2);
+		assert_eq!(capped_exec["logsTruncated"], 1);
+		assert_eq!(capped_exec["resultTruncated"], true);
 	}
 }

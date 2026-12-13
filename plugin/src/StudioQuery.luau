@@ -1,0 +1,1835 @@
+--!strict
+local CollectionService = game:GetService("CollectionService")
+local Lighting = game:GetService("Lighting")
+local PhysicsService = game:GetService("PhysicsService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Selection = game:GetService("Selection")
+local Stats = game:GetService("Stats")
+
+local Polaris = script:FindFirstAncestor("Polaris")
+local Dom = require(Polaris.Lib.Dom)
+local LogCapture = require(Polaris.LogCapture)
+local recording = require(Polaris.Helpers.recording)
+
+local StudioQuery = {}
+
+local function splitPathSegments(pathStr: string): { string }
+	-- Support escaped dots/slashes (`\.` or `\/`) for names like `v1.0` or `HP/MP`
+	local segments: { string } = {}
+	local buf: { string } = {}
+	local i = 1
+	local len = #pathStr
+	while i <= len do
+		local ch = string.sub(pathStr, i, i)
+		if ch == "\\" and i < len then
+			local nextCh = string.sub(pathStr, i + 1, i + 1)
+			if nextCh == "." or nextCh == "/" or nextCh == "\\" then
+				table.insert(buf, nextCh)
+				i += 2
+				continue
+			end
+		end
+		if ch == "." or ch == "/" then
+			if #buf > 0 then
+				table.insert(segments, table.concat(buf))
+				table.clear(buf)
+			end
+		else
+			table.insert(buf, ch)
+		end
+		i += 1
+	end
+	if #buf > 0 then
+		table.insert(segments, table.concat(buf))
+	end
+	return segments
+end
+
+local function closestChildren(parent: Instance, target: string, limit: number): { string }
+	local needle = string.lower(target)
+	local exactPrefix: { string } = {}
+	local contains: { string } = {}
+	local others: { string } = {}
+
+	local kids = if parent == game then {} else parent:GetChildren()
+	for _, child in kids do
+		local name = child.Name
+		local low = string.lower(name)
+		local label = `{name} [{child.ClassName}]`
+		if string.sub(low, 1, #needle) == needle then
+			table.insert(exactPrefix, label)
+		elseif string.find(low, needle, 1, true) then
+			table.insert(contains, label)
+		elseif #others < limit then
+			table.insert(others, label)
+		end
+	end
+
+	local out: { string } = {}
+	for _, list in { exactPrefix, contains, others } do
+		for _, item in list do
+			table.insert(out, item)
+			if #out >= limit then
+				return out
+			end
+		end
+	end
+	return out
+end
+
+function StudioQuery.resolvePathDetailed(pathStr: any): (Instance?, string?, { string }?)
+	if type(pathStr) == "table" then
+		local current: Instance = game
+		for idx, seg in pathStr do
+			local segment = tostring(seg)
+			if idx == 1 and segment == "game" then
+				continue
+			end
+			local nextInst = current:FindFirstChild(segment)
+			if not nextInst and current == game then
+				local ok, svc = pcall(function()
+					return game:GetService(segment)
+				end)
+				if ok and svc then
+					nextInst = svc
+				end
+			end
+			if not nextInst then
+				local lastPath = if current == game then "game" else current:GetFullName()
+				return nil, lastPath, closestChildren(current, segment, 8)
+			end
+			current = nextInst
+		end
+		return current, nil, nil
+	end
+
+	if type(pathStr) ~= "string" or pathStr == "" or pathStr == "game" then
+		return game, nil, nil
+	end
+
+	if pathStr == "@selection" or pathStr == "@selected" then
+		local sel = Selection:Get()
+		if #sel > 0 then
+			return sel[1], nil, nil
+		end
+		return nil, "Selection", {}
+	end
+
+	local cleaned = string.gsub(pathStr, "^game[%.%/]", "")
+	if cleaned == "" then
+		return game, nil, nil
+	end
+
+	local current: Instance = game
+	for _, segment in splitPathSegments(cleaned) do
+		local nextInst = current:FindFirstChild(segment)
+		if not nextInst and current == game then
+			local ok, svc = pcall(function()
+				return game:GetService(segment)
+			end)
+			if ok and svc then
+				nextInst = svc
+			end
+		end
+		if not nextInst then
+			local lastPath = if current == game then "game" else current:GetFullName()
+			return nil, lastPath, closestChildren(current, segment, 8)
+		end
+		current = nextInst
+	end
+	return current, nil, nil
+end
+
+function StudioQuery.resolvePath(pathStr: any): Instance?
+	local inst = StudioQuery.resolvePathDetailed(pathStr)
+	return inst
+end
+
+local function notFoundPayload(pathStr: string, lastValid: string?, suggestions: { string }?): { [string]: any }
+	local out: { [string]: any } = {
+		ok = false,
+		error = if pathStr == "@selection" or pathStr == "@selected"
+			then "No instances currently selected in Studio"
+			else `Instance not found: {pathStr}`,
+	}
+	if lastValid and lastValid ~= "" and lastValid ~= "Selection" then
+		out.lastValidPath = lastValid
+	end
+	if suggestions and #suggestions > 0 then
+		out.closestChildren = suggestions
+	end
+	return out
+end
+
+local function round2(n: number): number
+	return math.floor(n * 100 + 0.5) / 100
+end
+
+local function formatColor3(c: Color3): string
+	return `rgb({math.floor(c.R * 255 + 0.5)},{math.floor(c.G * 255 + 0.5)},{math.floor(c.B * 255 + 0.5)})`
+end
+
+local function formatValue(v: any): any
+	local t = typeof(v)
+	if t == "nil" or t == "boolean" then
+		return v
+	elseif t == "number" then
+		if v ~= v or v == math.huge or v == -math.huge then
+			return tostring(v)
+		end
+		return round2(v)
+	elseif t == "string" then
+		if #v > 512 then
+			return string.sub(v, 1, 512) .. `... <{#v} bytes>`
+		end
+		return v
+	elseif t == "Vector3" then
+		return `{round2(v.X)},{round2(v.Y)},{round2(v.Z)}`
+	elseif t == "Vector2" then
+		return `{round2(v.X)},{round2(v.Y)}`
+	elseif t == "UDim2" then
+		return `({round2(v.X.Scale)},{v.X.Offset}),({round2(v.Y.Scale)},{v.Y.Offset})`
+	elseif t == "UDim" then
+		return `({round2(v.Scale)},{v.Offset})`
+	elseif t == "Color3" then
+		return formatColor3(v)
+	elseif t == "ColorSequence" then
+		local parts: { string } = {}
+		for _, kp in v.Keypoints do
+			table.insert(parts, `{round2(kp.Time)}:{formatColor3(kp.Value)}`)
+		end
+		return table.concat(parts, " -> ")
+	elseif t == "NumberSequence" then
+		local parts: { string } = {}
+		for _, kp in v.Keypoints do
+			if kp.Envelope ~= 0 then
+				table.insert(parts, `{round2(kp.Time)}:{round2(kp.Value)}±{round2(kp.Envelope)}`)
+			else
+				table.insert(parts, `{round2(kp.Time)}:{round2(kp.Value)}`)
+			end
+		end
+		return table.concat(parts, " -> ")
+	elseif t == "NumberRange" then
+		return `{round2(v.Min)}..{round2(v.Max)}`
+	elseif t == "Rect" then
+		return `{round2(v.Min.X)},{round2(v.Min.Y)},{round2(v.Max.X)},{round2(v.Max.Y)}`
+	elseif t == "Font" then
+		local fam = string.match(v.Family, "([^/]+)%.json$") or v.Family
+		return `{fam}({v.Weight.Name},{v.Style.Name})`
+	elseif t == "CFrame" then
+		local p = v.Position
+		local rx, ry, rz = v:ToEulerAnglesXYZ()
+		return `pos({round2(p.X)},{round2(p.Y)},{round2(p.Z)}) rot({round2(math.deg(rx))},{round2(math.deg(ry))},{round2(math.deg(rz))})`
+	elseif t == "Instance" then
+		return v:GetFullName()
+	elseif t == "EnumItem" then
+		return tostring(v)
+	else
+		return tostring(v)
+	end
+end
+
+local function matchesClassFilter(inst: Instance, filters: { string }?): boolean
+	if not filters or #filters == 0 then
+		return true
+	end
+	for _, cls in filters do
+		if inst.ClassName == cls or inst:IsA(cls) then
+			return true
+		end
+	end
+	return false
+end
+
+local COMMON_ROOT_SERVICES = {
+	"Workspace",
+	"ReplicatedStorage",
+	"ReplicatedFirst",
+	"ServerScriptService",
+	"ServerStorage",
+	"StarterGui",
+	"StarterPack",
+	"StarterPlayer",
+	"Lighting",
+	"SoundService",
+	"Players",
+	"Teams",
+}
+
+function StudioQuery.buildTree(data: any): { [string]: any }
+	local pathStr = if type(data.path) == "string" and data.path ~= "" then data.path else "game"
+	local root, lastValid, suggestions = StudioQuery.resolvePathDetailed(pathStr)
+	if not root then
+		return notFoundPayload(pathStr, lastValid, suggestions)
+	end
+
+	local maxDepth = math.clamp(tonumber(data.depth) or 2, 0, 6)
+	local maxNodes = math.clamp(tonumber(data.maxNodes) or 120, 1, 500)
+	local classFilter: { string }? = if type(data.classFilter) == "table" and #data.classFilter > 0
+		then data.classFilter
+		else nil
+	local scriptsOnly = data.scriptsOnly == true
+
+	local visited = 0
+	local scanned = 0
+	local truncated = false
+
+	local function getChildrenForNode(inst: Instance): { Instance }
+		if inst == game then
+			local svcs: { Instance } = {}
+			for _, name in COMMON_ROOT_SERVICES do
+				local ok, svc = pcall(function()
+					return game:GetService(name)
+				end)
+				if ok and svc then
+					table.insert(svcs, svc)
+				end
+			end
+			return svcs
+		end
+		return inst:GetChildren()
+	end
+
+	local function walk(inst: Instance, depth: number): any?
+		if visited >= maxNodes then
+			truncated = true
+			return nil
+		end
+
+		scanned += 1
+		if scanned % 1000 == 0 then
+			task.wait()
+		end
+
+		local kids = getChildrenForNode(inst)
+		local isLeafMatch = (not scriptsOnly or inst:IsA("LuaSourceContainer"))
+			and matchesClassFilter(inst, classFilter)
+
+		local childNodes: { any } = {}
+		if depth < maxDepth then
+			for _, child in kids do
+				if visited >= maxNodes then
+					truncated = true
+					break
+				end
+				local sub = walk(child, depth + 1)
+				if sub then
+					table.insert(childNodes, sub)
+				end
+			end
+		end
+
+		if (classFilter or scriptsOnly) and depth > 0 and not isLeafMatch and #childNodes == 0 then
+			return nil
+		end
+
+		visited += 1
+		local node: { [string]: any } = {
+			name = inst.Name,
+			class = inst.ClassName,
+			childCount = #kids,
+		}
+		if #childNodes > 0 then
+			node.children = childNodes
+		end
+		return node
+	end
+
+	local tree = walk(root, 0)
+	return {
+		ok = true,
+		path = if root == game then "game" else root:GetFullName(),
+		depth = maxDepth,
+		nodeCount = visited,
+		truncated = truncated,
+		tree = tree,
+	}
+end
+
+local function defaultPropertiesFor(inst: Instance): { string }
+	local props: { string } = {}
+	if inst:IsA("BasePart") then
+		props = { "Position", "Size", "Anchored", "CanCollide", "Transparency", "Color", "Material" }
+		if inst:IsA("MeshPart") then
+			table.insert(props, "MeshId")
+			table.insert(props, "TextureID")
+		end
+	elseif inst:IsA("Model") then
+		props = { "PrimaryPart", "WorldPivot" }
+	elseif inst:IsA("ScreenGui") then
+		props = { "Enabled", "ResetOnSpawn", "DisplayOrder", "IgnoreGuiInset", "ZIndexBehavior" }
+	elseif inst:IsA("GuiObject") then
+		props = {
+			"Position",
+			"Size",
+			"AnchorPoint",
+			"AbsolutePosition",
+			"AbsoluteSize",
+			"Visible",
+			"ZIndex",
+			"LayoutOrder",
+			"BackgroundColor3",
+			"BackgroundTransparency",
+		}
+		if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+			table.insert(props, "Text")
+			table.insert(props, "TextScaled")
+			table.insert(props, "TextColor3")
+			table.insert(props, "FontFace")
+		elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+			table.insert(props, "Image")
+			table.insert(props, "ImageColor3")
+			table.insert(props, "ScaleType")
+		end
+	elseif inst:IsA("UIStroke") then
+		props = { "Color", "Thickness", "Transparency", "ApplyStrokeMode", "LineJoinMode", "Enabled" }
+	elseif inst:IsA("UICorner") then
+		props = { "CornerRadius" }
+	elseif inst:IsA("UIGradient") then
+		props = { "Color", "Transparency", "Rotation", "Offset", "Enabled" }
+	elseif inst:IsA("UIListLayout") then
+		props = { "FillDirection", "HorizontalAlignment", "VerticalAlignment", "Padding", "SortOrder", "Wraps" }
+	elseif inst:IsA("UIGridLayout") then
+		props = { "CellSize", "CellPadding", "FillDirection", "HorizontalAlignment", "VerticalAlignment", "SortOrder" }
+	elseif inst:IsA("UIPadding") then
+		props = { "PaddingTop", "PaddingBottom", "PaddingLeft", "PaddingRight" }
+	elseif inst:IsA("Sound") then
+		props = { "SoundId", "Volume", "Playing", "Looped", "PlaybackSpeed" }
+	elseif inst:IsA("LuaSourceContainer") then
+		props = { "Enabled", "RunContext" }
+	elseif inst:IsA("SurfaceAppearance") then
+		props = { "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap", "AlphaMode" }
+	elseif inst:IsA("ValueBase") then
+		props = { "Value" }
+	elseif inst:IsA("ParticleEmitter") then
+		props = { "Enabled", "Texture", "Color", "Size", "Transparency", "Rate", "Lifetime", "Speed" }
+	elseif inst:IsA("Beam") then
+		props = { "Enabled", "Texture", "Color", "Transparency", "Width0", "Width1", "Attachment0", "Attachment1" }
+	elseif inst:IsA("Light") then
+		props = { "Enabled", "Brightness", "Color", "Range" }
+	end
+	return props
+end
+
+local function inspectSingleInstance(inst: Instance, data: any): { [string]: any }
+	local propNames: { string } = if type(data.properties) == "table" and #data.properties > 0
+		then data.properties
+		else defaultPropertiesFor(inst)
+
+	local props: { [string]: any } = {}
+	for _, propName in propNames do
+		local ok, val = pcall(function()
+			return (inst :: any)[propName]
+		end)
+		if ok then
+			props[propName] = formatValue(val)
+		end
+	end
+
+	-- Include Model bounding box for spatial awareness without polaris_exec
+	if inst:IsA("Model") then
+		local okBox, cf, size = pcall(function()
+			return inst:GetBoundingBox()
+		end)
+		if okBox and cf and size then
+			local p = cf.Position
+			props.WorldBounds = `size({round2(size.X)},{round2(size.Y)},{round2(size.Z)}) center({round2(p.X)},{round2(p.Y)},{round2(p.Z)})`
+		end
+	end
+
+	local attrsRaw = inst:GetAttributes()
+	local attrs: { [string]: any } = {}
+	local hasAttrs = false
+	for k, v in pairs(attrsRaw) do
+		attrs[k] = formatValue(v)
+		hasAttrs = true
+	end
+
+	local tags = CollectionService:GetTags(inst)
+	local kids = inst:GetChildren()
+
+	local result: { [string]: any } = {
+		ok = true,
+		name = inst.Name,
+		className = inst.ClassName,
+		fullName = if inst == game then "game" else inst:GetFullName(),
+		childCount = #kids,
+		properties = props,
+	}
+
+	if hasAttrs then
+		result.attributes = attrs
+	end
+	if #tags > 0 then
+		result.tags = tags
+	end
+	if data.includeChildren == true and #kids > 0 then
+		local childList: { string } = {}
+		local limit = math.min(#kids, 40)
+		for i = 1, limit do
+			table.insert(childList, `{kids[i].Name} [{kids[i].ClassName}]`)
+		end
+		result.children = childList
+		if #kids > limit then
+			result.childrenTruncated = #kids - limit
+		end
+	end
+
+	if inst:IsA("LuaSourceContainer") then
+		local readOk, sourceVal = Dom.readProperty(inst, "Source")
+		if readOk and type(sourceVal) == "string" then
+			local lines = string.split(sourceVal, "\n")
+			result.lineCount = #lines
+			local around = tonumber(data.aroundLine)
+			if data.includeSource == true or around ~= nil then
+				local s: number
+				local e: number
+				if around ~= nil then
+					local ctx = math.clamp(tonumber(data.contextLines) or 15, 1, 100)
+					s = math.clamp(math.floor(around) - ctx, 1, #lines)
+					e = math.clamp(math.floor(around) + ctx, s, #lines)
+				else
+					s = math.max(1, tonumber(data.startLine) or 1)
+					local maxEnd = math.min(#lines, s + 199)
+					e = math.clamp(tonumber(data.endLine) or maxEnd, s, math.min(#lines, s + 399))
+				end
+				local slice: { string } = {}
+				for i = s, e do
+					table.insert(slice, lines[i])
+				end
+				result.startLine = s
+				result.endLine = e
+				result.truncated = s > 1 or e < #lines
+				result.source = table.concat(slice, "\n")
+			end
+		end
+	end
+
+	return result
+end
+
+function StudioQuery.inspect(data: any): { [string]: any }
+	-- Batch mode: `paths: [...]` or `path == "@selection"` with multiple selected instances
+	local batchPaths: { string }? = if type(data.paths) == "table" and #data.paths > 0 then data.paths else nil
+	local singlePath = tostring(data.path or "")
+
+	if batchPaths or singlePath == "@selection" or singlePath == "@selected" then
+		local items: { any } = {}
+		local failed = 0
+
+		local targets = batchPaths or { singlePath }
+		for _, p in targets do
+			local pStr = tostring(p)
+			if pStr == "@selection" or pStr == "@selected" then
+				local sel = Selection:Get()
+				if #sel == 0 then
+					failed += 1
+					table.insert(items, notFoundPayload(pStr, "Selection", {}))
+				else
+					local limit = math.min(#sel, 25)
+					for i = 1, limit do
+						table.insert(items, inspectSingleInstance(sel[i], data))
+					end
+				end
+			else
+				local inst, lastValid, suggestions = StudioQuery.resolvePathDetailed(pStr)
+				if not inst then
+					failed += 1
+					table.insert(items, notFoundPayload(pStr, lastValid, suggestions))
+				else
+					table.insert(items, inspectSingleInstance(inst, data))
+				end
+			end
+		end
+
+		if not batchPaths and #items == 1 then
+			return items[1]
+		end
+
+		return {
+			ok = failed == 0,
+			count = #items,
+			failed = failed,
+			items = items,
+		}
+	end
+
+	local inst, lastValid, suggestions = StudioQuery.resolvePathDetailed(singlePath)
+	if not inst then
+		return notFoundPayload(singlePath, lastValid, suggestions)
+	end
+
+	return inspectSingleInstance(inst, data)
+end
+
+function StudioQuery.search(data: any): { [string]: any }
+	local pathStr = if type(data.path) == "string" and data.path ~= "" then data.path else "game"
+	local root, lastValid, suggestions = StudioQuery.resolvePathDetailed(pathStr)
+	if not root then
+		return notFoundPayload(pathStr, lastValid, suggestions)
+	end
+
+	local rawQuery = if type(data.query) == "string" and data.query ~= "" then data.query else nil
+	local caseSensitive = data.caseSensitive == true
+	local needle = if rawQuery then (if caseSensitive then rawQuery else string.lower(rawQuery)) else nil
+	local classFilter: { string }? = if type(data.classFilter) == "table" and #data.classFilter > 0
+		then data.classFilter
+		else nil
+	local tagFilter = if type(data.tag) == "string" and data.tag ~= "" then data.tag else nil
+	local inSource = data.inSource == true
+	local maxResults = math.clamp(tonumber(data.maxResults) or 30, 1, 150)
+
+	local matches: { any } = {}
+	local truncated = false
+	local scanned = 0
+
+	local function inspectCandidate(inst: Instance): boolean
+		scanned += 1
+		if scanned % 1200 == 0 then
+			task.wait()
+		end
+
+		if classFilter and not matchesClassFilter(inst, classFilter) then
+			return false
+		end
+		if tagFilter and not CollectionService:HasTag(inst, tagFilter) then
+			return false
+		end
+
+		if inSource then
+			if not inst:IsA("LuaSourceContainer") then
+				return false
+			end
+			if not needle then
+				return false
+			end
+			local readOk, sourceVal = Dom.readProperty(inst, "Source")
+			if not readOk or type(sourceVal) ~= "string" then
+				return false
+			end
+			local hay = if caseSensitive then sourceVal else string.lower(sourceVal)
+			if not string.find(hay, needle, 1, true) then
+				return false
+			end
+			local lines = string.split(sourceVal, "\n")
+			local lineHits: { any } = {}
+			for lineNo, lineText in lines do
+				local cmp = if caseSensitive then lineText else string.lower(lineText)
+				if string.find(cmp, needle, 1, true) then
+					local trimmed = string.match(lineText, "^%s*(.-)%s*$") or lineText
+					if #trimmed > 160 then
+						trimmed = string.sub(trimmed, 1, 160) .. "..."
+					end
+					table.insert(lineHits, { line = lineNo, text = trimmed })
+					if #lineHits >= 5 then
+						break
+					end
+				end
+			end
+			table.insert(matches, {
+				path = inst:GetFullName(),
+				class = inst.ClassName,
+				hits = lineHits,
+			})
+		else
+			if needle then
+				local hay = if caseSensitive then inst.Name else string.lower(inst.Name)
+				if not string.find(hay, needle, 1, true) then
+					return false
+				end
+			end
+			table.insert(matches, {
+				path = inst:GetFullName(),
+				class = inst.ClassName,
+			})
+		end
+
+		if #matches >= maxResults then
+			truncated = true
+			return true
+		end
+		return false
+	end
+
+	-- Fast-path: O(tagged) via CollectionService instead of scanning the entire DataModel
+	if tagFilter then
+		for _, inst in CollectionService:GetTagged(tagFilter) do
+			if root == game or inst == root or inst:IsDescendantOf(root) then
+				if inspectCandidate(inst) then
+					break
+				end
+			end
+		end
+	else
+		-- Iterative DFS with early exit so we never copy 50k descendants up front
+		local stack: { Instance } = {}
+		if root == game then
+			for i = #COMMON_ROOT_SERVICES, 1, -1 do
+				local ok, svc = pcall(function()
+					return game:GetService(COMMON_ROOT_SERVICES[i])
+				end)
+				if ok and svc then
+					table.insert(stack, svc)
+				end
+			end
+		else
+			table.insert(stack, root)
+		end
+
+		while #stack > 0 do
+			local inst = table.remove(stack) :: Instance
+			if inspectCandidate(inst) then
+				break
+			end
+			local kids = inst:GetChildren()
+			for i = #kids, 1, -1 do
+				table.insert(stack, kids[i])
+			end
+		end
+	end
+
+	return {
+		ok = true,
+		root = if root == game then "game" else root:GetFullName(),
+		count = #matches,
+		truncated = truncated,
+		matches = matches,
+	}
+end
+
+local function parseNumbers(raw: any): { number }?
+	if type(raw) == "table" then
+		if #raw > 0 then
+			local nums: { number } = {}
+			for i = 1, #raw do
+				local n = tonumber(raw[i])
+				if not n then
+					return nil
+				end
+				nums[i] = n
+			end
+			return nums
+		end
+	elseif type(raw) == "string" then
+		local nums: { number } = {}
+		for tok in string.gmatch(raw, "[-+]?%d*%.?%d+") do
+			local n = tonumber(tok)
+			if n then
+				table.insert(nums, n)
+			end
+		end
+		if #nums > 0 then
+			return nums
+		end
+	end
+	return nil
+end
+
+local function parseColor3(incoming: any): Color3?
+	if typeof(incoming) == "Color3" then
+		return incoming
+	end
+	if type(incoming) == "string" then
+		local hex = string.match(incoming, "^#?(%x%x%x%x%x%x)$")
+		if hex then
+			return Color3.fromHex(hex)
+		end
+	end
+	local nums = parseNumbers(incoming)
+	if nums and #nums >= 3 then
+		if nums[1] > 1 or nums[2] > 1 or nums[3] > 1 then
+			return Color3.fromRGB(nums[1], nums[2], nums[3])
+		end
+		return Color3.new(nums[1], nums[2], nums[3])
+	end
+	return nil
+end
+
+local function parseColorSequence(incoming: any): (boolean, any)
+	local single = parseColor3(incoming)
+	if single then
+		return true, ColorSequence.new(single)
+	end
+	if type(incoming) == "table" and #incoming > 0 then
+		local kps: { ColorSequenceKeypoint } = {}
+		local first = incoming[1]
+		if type(first) == "table" and (first.time ~= nil or first.t ~= nil) then
+			for _, item in incoming do
+				local t = math.clamp(tonumber(item.time or item.t) or 0, 0, 1)
+				local c = parseColor3(item.color or item.c or item.value)
+				if not c then
+					return false, "Invalid ColorSequence keypoint color"
+				end
+				table.insert(kps, ColorSequenceKeypoint.new(t, c))
+			end
+		else
+			local n = #incoming
+			for idx, rawCol in incoming do
+				local c = parseColor3(rawCol)
+				if not c then
+					return false, `Invalid ColorSequence color at index {idx}`
+				end
+				local t = if n == 1 then 0 else (idx - 1) / (n - 1)
+				table.insert(kps, ColorSequenceKeypoint.new(t, c))
+			end
+		end
+		table.sort(kps, function(a, b)
+			return a.Time < b.Time
+		end)
+		if #kps == 1 then
+			return true, ColorSequence.new(kps[1].Value)
+		end
+		if kps[1].Time > 0 then
+			table.insert(kps, 1, ColorSequenceKeypoint.new(0, kps[1].Value))
+		end
+		if kps[#kps].Time < 1 then
+			table.insert(kps, ColorSequenceKeypoint.new(1, kps[#kps].Value))
+		end
+		return true, ColorSequence.new(kps)
+	end
+	return false, "Expected ColorSequence as '#RRGGBB', ['#RRGGBB',...], or [{time,color},...]"
+end
+
+local function parseNumberSequence(incoming: any): (boolean, any)
+	if type(incoming) == "number" then
+		return true, NumberSequence.new(incoming)
+	end
+	if type(incoming) == "string" then
+		local nums = parseNumbers(incoming)
+		if nums and #nums == 1 then
+			return true, NumberSequence.new(nums[1])
+		elseif nums and #nums >= 2 then
+			local kps: { NumberSequenceKeypoint } = {}
+			for idx, v in nums do
+				table.insert(kps, NumberSequenceKeypoint.new((idx - 1) / (#nums - 1), v))
+			end
+			return true, NumberSequence.new(kps)
+		end
+	elseif type(incoming) == "table" and #incoming > 0 then
+		local kps: { NumberSequenceKeypoint } = {}
+		local first = incoming[1]
+		if type(first) == "table" and (first.time ~= nil or first.t ~= nil) then
+			for _, item in incoming do
+				local t = math.clamp(tonumber(item.time or item.t) or 0, 0, 1)
+				local v = tonumber(item.value or item.v)
+				local env = tonumber(item.envelope or item.e) or 0
+				if not v then
+					return false, "Invalid NumberSequence keypoint value"
+				end
+				table.insert(kps, NumberSequenceKeypoint.new(t, v, env))
+			end
+		else
+			local n = #incoming
+			for idx, rawVal in incoming do
+				local v = tonumber(rawVal)
+				if not v then
+					return false, `Invalid NumberSequence value at index {idx}`
+				end
+				local t = if n == 1 then 0 else (idx - 1) / (n - 1)
+				table.insert(kps, NumberSequenceKeypoint.new(t, v))
+			end
+		end
+		table.sort(kps, function(a, b)
+			return a.Time < b.Time
+		end)
+		if #kps == 1 then
+			return true, NumberSequence.new(kps[1].Value)
+		end
+		if kps[1].Time > 0 then
+			table.insert(kps, 1, NumberSequenceKeypoint.new(0, kps[1].Value, kps[1].Envelope))
+		end
+		if kps[#kps].Time < 1 then
+			table.insert(kps, NumberSequenceKeypoint.new(1, kps[#kps].Value, kps[#kps].Envelope))
+		end
+		return true, NumberSequence.new(kps)
+	end
+	return false, "Expected NumberSequence as number, [v0,v1,...], or [{time,value,envelope?},...]"
+end
+
+local function parseFont(incoming: any): (boolean, any)
+	if type(incoming) == "string" then
+		local short = string.match(incoming, "[^%.]+$") or incoming
+		local okEnum, fontEnum = pcall(function()
+			return (Enum.Font :: any)[short]
+		end)
+		if okEnum and fontEnum then
+			return true, Font.fromEnum(fontEnum)
+		end
+		if string.find(incoming, "rbxasset://", 1, true) then
+			return true, Font.new(incoming)
+		end
+		local okName, f = pcall(Font.fromName, incoming)
+		if okName and f then
+			return true, f
+		end
+		return false, `Unknown Font '{incoming}'`
+	elseif type(incoming) == "table" then
+		local family = tostring(incoming.family or incoming.name or "FredokaOne")
+		local weightName = tostring(incoming.weight or "Regular")
+		local styleName = tostring(incoming.style or "Normal")
+		local weight = (Enum.FontWeight :: any)[weightName] or Enum.FontWeight.Regular
+		local style = (Enum.FontStyle :: any)[styleName] or Enum.FontStyle.Normal
+		if string.find(family, "rbxasset://", 1, true) then
+			return true, Font.new(family, weight, style)
+		end
+		local okName, f = pcall(Font.fromName, family, weight, style)
+		if okName and f then
+			return true, f
+		end
+		local okEnum, fe = pcall(function()
+			return (Enum.Font :: any)[family]
+		end)
+		if okEnum and fe then
+			return true, Font.fromEnum(fe)
+		end
+		return false, `Unknown Font family '{family}'`
+	end
+	return false, "Expected Font as 'FredokaOne' or {family, weight?, style?}"
+end
+
+local function coercePropertyValue(current: any, incoming: any): (boolean, any)
+	local targetType = typeof(current)
+	if targetType == "nil" then
+		-- Nullable Instance properties (PrimaryPart, Adornee, Attachment0, Part0, etc.)
+		if incoming == nil or incoming == "" or incoming == "__NIL__" then
+			return true, nil
+		end
+		if type(incoming) == "string" then
+			local resolved = StudioQuery.resolvePath(incoming)
+			if resolved then
+				return true, resolved
+			end
+		end
+		return true, incoming
+	elseif targetType == "boolean" then
+		return true, incoming == true or incoming == "true"
+	elseif targetType == "number" then
+		local n = tonumber(incoming)
+		if n == nil then
+			return false, `Expected number, got {typeof(incoming)}`
+		end
+		return true, n
+	elseif targetType == "string" then
+		return true, tostring(incoming)
+	elseif targetType == "Vector3" then
+		if type(incoming) == "table" and incoming.X ~= nil then
+			return true, Vector3.new(tonumber(incoming.X) or 0, tonumber(incoming.Y) or 0, tonumber(incoming.Z) or 0)
+		end
+		local nums = parseNumbers(incoming)
+		if nums and #nums >= 3 then
+			return true, Vector3.new(nums[1], nums[2], nums[3])
+		end
+		return false, "Expected Vector3 as [x,y,z] or 'x,y,z'"
+	elseif targetType == "Vector2" then
+		local nums = parseNumbers(incoming)
+		if nums and #nums >= 2 then
+			return true, Vector2.new(nums[1], nums[2])
+		end
+		return false, "Expected Vector2 as [x,y] or 'x,y'"
+	elseif targetType == "UDim" then
+		local nums = parseNumbers(incoming)
+		if nums and #nums >= 2 then
+			return true, UDim.new(nums[1], nums[2])
+		end
+		return false, "Expected UDim as [scale,offset]"
+	elseif targetType == "UDim2" then
+		local nums = parseNumbers(incoming)
+		if nums and #nums >= 4 then
+			return true, UDim2.new(nums[1], nums[2], nums[3], nums[4])
+		end
+		return false, "Expected UDim2 as [xs,xo,ys,yo]"
+	elseif targetType == "Color3" then
+		local col = parseColor3(incoming)
+		if col then
+			return true, col
+		end
+		return false, "Expected Color3 as '#RRGGBB', 'rgb(r,g,b)', or [r,g,b]"
+	elseif targetType == "ColorSequence" then
+		return parseColorSequence(incoming)
+	elseif targetType == "NumberSequence" then
+		return parseNumberSequence(incoming)
+	elseif targetType == "NumberRange" then
+		if type(incoming) == "number" then
+			return true, NumberRange.new(incoming)
+		end
+		local nums = parseNumbers(incoming)
+		if nums and #nums >= 2 then
+			return true, NumberRange.new(nums[1], nums[2])
+		elseif nums and #nums == 1 then
+			return true, NumberRange.new(nums[1])
+		end
+		return false, "Expected NumberRange as number or [min,max]"
+	elseif targetType == "Rect" then
+		local nums = parseNumbers(incoming)
+		if nums and #nums >= 4 then
+			return true, Rect.new(nums[1], nums[2], nums[3], nums[4])
+		end
+		return false, "Expected Rect as [x0,y0,x1,y1]"
+	elseif targetType == "Font" then
+		return parseFont(incoming)
+	elseif targetType == "CFrame" then
+		local nums = parseNumbers(incoming)
+		if nums and #nums >= 6 then
+			return true,
+				CFrame.new(nums[1], nums[2], nums[3])
+					* CFrame.Angles(math.rad(nums[4]), math.rad(nums[5]), math.rad(nums[6]))
+		elseif nums and #nums >= 3 then
+			return true, CFrame.new(nums[1], nums[2], nums[3])
+		end
+		return false, "Expected CFrame as [x,y,z] or [x,y,z,rxDeg,ryDeg,rzDeg]"
+	elseif targetType == "BrickColor" then
+		return true, BrickColor.new(tostring(incoming))
+	elseif targetType == "EnumItem" then
+		local enumType = (current :: EnumItem).EnumType
+		local rawStr = tostring(incoming)
+		local shortName = string.match(rawStr, "[^%.]+$") or rawStr
+		local ok, item = pcall(function()
+			return (enumType :: any)[shortName]
+		end)
+		if ok and item then
+			return true, item
+		end
+		return false, `Invalid {tostring(enumType)} value '{rawStr}'`
+	elseif targetType == "Instance" then
+		if incoming == nil or incoming == "" or incoming == "__NIL__" then
+			return true, nil
+		end
+		local resolved = StudioQuery.resolvePath(tostring(incoming))
+		if resolved then
+			return true, resolved
+		end
+		return false, `Referenced instance not found: {tostring(incoming)}`
+	else
+		return true, incoming
+	end
+end
+
+local function applyMutationsToInstance(
+	inst: Instance,
+	spec: any,
+	updatedProps: { string },
+	updatedAttrs: { string },
+	tagsAdded: { string },
+	tagsRemoved: { string },
+	errors: { string }
+)
+	if type(spec.properties) == "table" then
+		for propName, rawVal in pairs(spec.properties) do
+			local readOk, current = pcall(function()
+				return (inst :: any)[propName]
+			end)
+			if not readOk then
+				table.insert(errors, `Unknown/unreadable property '{propName}'`)
+				continue
+			end
+			local coerceOk, coerced = coercePropertyValue(current, rawVal)
+			if not coerceOk then
+				table.insert(errors, `{propName}: {tostring(coerced)}`)
+				continue
+			end
+			local writeOk, writeErr = pcall(function()
+				(inst :: any)[propName] = coerced
+			end)
+			if writeOk then
+				table.insert(updatedProps, propName)
+			else
+				table.insert(errors, `{propName}: {tostring(writeErr)}`)
+			end
+		end
+	end
+
+	if type(spec.attributes) == "table" then
+		for attrName, rawVal in pairs(spec.attributes) do
+			local valToSet = if rawVal == "__NIL__" then nil else rawVal
+			local okAttr, errAttr = pcall(function()
+				inst:SetAttribute(attrName, valToSet)
+			end)
+			if okAttr then
+				table.insert(updatedAttrs, attrName)
+			else
+				table.insert(errors, `attr {attrName}: {tostring(errAttr)}`)
+			end
+		end
+	end
+
+	if type(spec.tagsAdd) == "table" then
+		for _, tag in spec.tagsAdd do
+			if type(tag) == "string" and tag ~= "" then
+				CollectionService:AddTag(inst, tag)
+				table.insert(tagsAdded, tag)
+			end
+		end
+	end
+
+	if type(spec.tagsRemove) == "table" then
+		for _, tag in spec.tagsRemove do
+			if type(tag) == "string" and tag ~= "" then
+				CollectionService:RemoveTag(inst, tag)
+				table.insert(tagsRemoved, tag)
+			end
+		end
+	end
+end
+
+local function createSubtree(spec: any, parentInst: Instance, errs: { string }): (Instance?, number)
+	local className = tostring(spec.className or "")
+	if className == "" then
+		table.insert(errs, "Missing className")
+		return nil, 0
+	end
+	local okNew, created = pcall(Instance.new, className)
+	if not okNew or not created then
+		table.insert(errs, `Cannot create class '{className}': {tostring(created)}`)
+		return nil, 0
+	end
+	if type(spec.name) == "string" and spec.name ~= "" then
+		created.Name = spec.name
+	end
+	local uProps: { string } = {}
+	local uAttrs: { string } = {}
+	local tAdd: { string } = {}
+	local tRem: { string } = {}
+	applyMutationsToInstance(created, spec, uProps, uAttrs, tAdd, tRem, errs)
+
+	local totalCreated = 1
+	if type(spec.children) == "table" then
+		for _, childSpec in spec.children do
+			local _, subCount = createSubtree(childSpec, created, errs)
+			totalCreated += subCount
+		end
+	end
+
+	created.Parent = parentInst
+	return created, totalCreated
+end
+
+local function focusCameraOn(inst: Instance, cframeSpec: any?): (boolean, string?)
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return false, "workspace.CurrentCamera is nil"
+	end
+	if cframeSpec ~= nil then
+		local okC, cf = coercePropertyValue(CFrame.new(), cframeSpec)
+		if not okC then
+			return false, tostring(cf)
+		end
+		cam.CFrame = cf
+		return true, nil
+	end
+
+	local center: Vector3? = nil
+	local radius = 12
+	if inst:IsA("BasePart") then
+		center = inst.Position
+		radius = math.max(inst.Size.Magnitude * 0.9, 6)
+	elseif inst:IsA("Model") then
+		local okBox, cf, size = pcall(function()
+			return inst:GetBoundingBox()
+		end)
+		if okBox and cf and size then
+			center = cf.Position
+			radius = math.max(size.Magnitude * 0.85, 8)
+		end
+	elseif inst:IsA("Attachment") then
+		center = inst.WorldPosition
+		radius = 8
+	end
+
+	if not center then
+		return false, `Cannot compute 3D bounds for {inst.ClassName}`
+	end
+	local offset = Vector3.new(radius * 0.8, radius * 0.55, radius * 0.8)
+	cam.Focus = CFrame.new(center)
+	cam.CFrame = CFrame.lookAt(center + offset, center)
+	return true, nil
+end
+
+function StudioQuery.setProps(data: any, isEditMode: boolean): { [string]: any }
+	-- Batch mutation mode: ops = [{ op: "set"|"create"|"delete"|"clone"|"reparent"|"select"|"focus", ... }]
+	if type(data.ops) == "table" and #data.ops > 0 then
+		local opResults: { any } = {}
+		local failedCount = 0
+
+		local function runBatch()
+			for idx, spec in data.ops do
+				local op = string.lower(tostring(spec.op or "set"))
+				local errs: { string } = {}
+				local uProps: { string } = {}
+				local uAttrs: { string } = {}
+				local tAdd: { string } = {}
+				local tRem: { string } = {}
+
+				if op == "create" then
+					local parentPath = tostring(spec.parent or spec.path or "")
+					local parentInst, lastValid, suggestions = StudioQuery.resolvePathDetailed(parentPath)
+					if not parentInst or parentInst == game then
+						table.insert(errs, `Parent not found: {parentPath}`)
+						local item: { [string]: any } = { index = idx, op = "create", ok = false, errors = errs }
+						if lastValid then
+							item.lastValidPath = lastValid
+						end
+						if suggestions and #suggestions > 0 then
+							item.closestChildren = suggestions
+						end
+						failedCount += 1
+						table.insert(opResults, item)
+					else
+						local created, totalCreated = createSubtree(spec, parentInst, errs)
+						if created then
+							local item: { [string]: any } = {
+								index = idx,
+								op = "create",
+								ok = #errs == 0,
+								path = created:GetFullName(),
+							}
+							if totalCreated > 1 then
+								item.createdCount = totalCreated
+							end
+							if #errs > 0 then
+								item.errors = errs
+								failedCount += 1
+							end
+							table.insert(opResults, item)
+						else
+							failedCount += 1
+							table.insert(opResults, { index = idx, op = "create", ok = false, errors = errs })
+						end
+					end
+				elseif op == "delete" then
+					local pathStr = tostring(spec.path or "")
+					local inst = StudioQuery.resolvePath(pathStr)
+					if not inst or inst == game or inst.Parent == game then
+						failedCount += 1
+						table.insert(opResults, {
+							index = idx,
+							op = "delete",
+							ok = false,
+							error = `Cannot delete root/missing instance: {pathStr}`,
+						})
+					else
+						local full = inst:GetFullName()
+						local okDel, errDel = pcall(function()
+							inst:Destroy()
+						end)
+						if okDel then
+							table.insert(opResults, { index = idx, op = "delete", ok = true, path = full })
+						else
+							failedCount += 1
+							table.insert(opResults, {
+								index = idx,
+								op = "delete",
+								ok = false,
+								path = full,
+								error = tostring(errDel),
+							})
+						end
+					end
+				elseif op == "clone" then
+					local pathStr = tostring(spec.path or "")
+					local inst = StudioQuery.resolvePath(pathStr)
+					local parentInst = if type(spec.parent) == "string" and spec.parent ~= ""
+						then StudioQuery.resolvePath(spec.parent)
+						else (if inst then inst.Parent else nil)
+					if not inst or inst == game then
+						failedCount += 1
+						table.insert(opResults, { index = idx, op = "clone", ok = false, error = `Instance not found: {pathStr}` })
+					elseif not parentInst or parentInst == game then
+						failedCount += 1
+						table.insert(opResults, { index = idx, op = "clone", ok = false, error = "Target parent not found" })
+					else
+						local okClone, cloned = pcall(function()
+							return inst:Clone()
+						end)
+						if not okClone or not cloned then
+							failedCount += 1
+							table.insert(opResults, { index = idx, op = "clone", ok = false, error = "Clone failed (Archivable=false?)" })
+						else
+							if type(spec.name) == "string" and spec.name ~= "" then
+								cloned.Name = spec.name
+							end
+							applyMutationsToInstance(cloned, spec, uProps, uAttrs, tAdd, tRem, errs)
+							cloned.Parent = parentInst
+							local item: { [string]: any } = {
+								index = idx,
+								op = "clone",
+								ok = #errs == 0,
+								path = cloned:GetFullName(),
+							}
+							if #errs > 0 then
+								item.errors = errs
+								failedCount += 1
+							end
+							table.insert(opResults, item)
+						end
+					end
+				elseif op == "reparent" then
+					local pathStr = tostring(spec.path or "")
+					local parentPath = tostring(spec.parent or "")
+					local inst = StudioQuery.resolvePath(pathStr)
+					local parentInst = StudioQuery.resolvePath(parentPath)
+					if not inst or inst == game or inst.Parent == game then
+						failedCount += 1
+						table.insert(opResults, { index = idx, op = "reparent", ok = false, error = `Invalid instance: {pathStr}` })
+					elseif not parentInst or parentInst == game then
+						failedCount += 1
+						table.insert(opResults, { index = idx, op = "reparent", ok = false, error = `Parent not found: {parentPath}` })
+					else
+						local okRep, errRep = pcall(function()
+							if type(spec.name) == "string" and spec.name ~= "" then
+								inst.Name = spec.name
+							end
+							inst.Parent = parentInst
+						end)
+						if okRep then
+							table.insert(opResults, { index = idx, op = "reparent", ok = true, path = inst:GetFullName() })
+						else
+							failedCount += 1
+							table.insert(opResults, { index = idx, op = "reparent", ok = false, error = tostring(errRep) })
+						end
+					end
+				elseif op == "select" then
+					local targets: { Instance } = {}
+					local rawPaths = if type(spec.paths) == "table" then spec.paths else (if spec.path then { spec.path } else {})
+					for _, p in rawPaths do
+						local inst = StudioQuery.resolvePath(tostring(p))
+						if inst and inst ~= game then
+							table.insert(targets, inst)
+						else
+							table.insert(errs, `Instance not found: {tostring(p)}`)
+						end
+					end
+					Selection:Set(targets)
+					local item: { [string]: any } = {
+						index = idx,
+						op = "select",
+						ok = #errs == 0,
+						selected = #targets,
+					}
+					if #errs > 0 then
+						item.errors = errs
+						failedCount += 1
+					end
+					table.insert(opResults, item)
+				elseif op == "focus" then
+					local pathStr = tostring(spec.path or "")
+					local inst = if pathStr ~= "" then StudioQuery.resolvePath(pathStr) else workspace
+					if not inst then
+						failedCount += 1
+						table.insert(opResults, { index = idx, op = "focus", ok = false, error = `Instance not found: {pathStr}` })
+					else
+						local okF, errF = focusCameraOn(inst, spec.cframe)
+						if okF then
+							table.insert(opResults, {
+								index = idx,
+								op = "focus",
+								ok = true,
+								path = if inst == game then "game" else inst:GetFullName(),
+							})
+						else
+							failedCount += 1
+							table.insert(opResults, { index = idx, op = "focus", ok = false, error = errF })
+						end
+					end
+				else
+					-- Default: "set"
+					local pathStr = tostring(spec.path or "")
+					local inst, lastValid, suggestions = StudioQuery.resolvePathDetailed(pathStr)
+					if not inst or inst == game then
+						failedCount += 1
+						local item: { [string]: any } = {
+							index = idx,
+							op = "set",
+							ok = false,
+							error = `Instance not found: {pathStr}`,
+						}
+						if lastValid then
+							item.lastValidPath = lastValid
+						end
+						if suggestions and #suggestions > 0 then
+							item.closestChildren = suggestions
+						end
+						table.insert(opResults, item)
+					else
+						applyMutationsToInstance(inst, spec, uProps, uAttrs, tAdd, tRem, errs)
+						local item: { [string]: any } = {
+							index = idx,
+							op = "set",
+							ok = #errs == 0,
+							path = inst:GetFullName(),
+						}
+						if #uProps > 0 then
+							item.updatedProperties = uProps
+						end
+						if #uAttrs > 0 then
+							item.updatedAttributes = uAttrs
+						end
+						if #errs > 0 then
+							item.errors = errs
+							failedCount += 1
+						end
+						table.insert(opResults, item)
+					end
+				end
+			end
+		end
+
+		if isEditMode then
+			recording.run(`Polaris: Batch Mutate ({#data.ops} ops)`, runBatch, false)
+		else
+			runBatch()
+		end
+
+		return {
+			ok = failedCount == 0,
+			count = #opResults,
+			failed = failedCount,
+			results = opResults,
+		}
+	end
+
+	local pathStr = tostring(data.path or "")
+	local inst, lastValid, suggestions = StudioQuery.resolvePathDetailed(pathStr)
+	if not inst or inst == game then
+		return notFoundPayload(pathStr, lastValid, suggestions)
+	end
+
+	local updatedProps: { string } = {}
+	local updatedAttrs: { string } = {}
+	local tagsAdded: { string } = {}
+	local tagsRemoved: { string } = {}
+	local errors: { string } = {}
+
+	local function applyAll()
+		applyMutationsToInstance(inst, data, updatedProps, updatedAttrs, tagsAdded, tagsRemoved, errors)
+	end
+
+	if isEditMode then
+		recording.run(`Polaris: SetProps {inst.Name}`, applyAll, false)
+	else
+		applyAll()
+	end
+
+	local out: { [string]: any } = {
+		ok = #errors == 0,
+		path = inst:GetFullName(),
+		updatedProperties = updatedProps,
+	}
+	if #updatedAttrs > 0 then
+		out.updatedAttributes = updatedAttrs
+	end
+	if #tagsAdded > 0 then
+		out.tagsAdded = tagsAdded
+	end
+	if #tagsRemoved > 0 then
+		out.tagsRemoved = tagsRemoved
+	end
+	if #errors > 0 then
+		out.errors = errors
+	end
+	return out
+end
+
+-- 1-shot Studio diagnostic audit (health, ui, perf, remotes, physics, all)
+function StudioQuery.diagnose(data: any): { [string]: any }
+	local scope = string.lower(tostring(data.scope or "all"))
+	local maxIssues = math.clamp(tonumber(data.maxIssues) or 25, 1, 100)
+	local customRoot: Instance? = nil
+	if type(data.path) == "string" and data.path ~= "" and data.path ~= "game" then
+		local inst, lastValid, suggestions = StudioQuery.resolvePathDetailed(data.path)
+		if not inst then
+			return notFoundPayload(data.path, lastValid, suggestions)
+		end
+		customRoot = inst
+	end
+
+	local wantHealth = scope == "all" or scope == "health"
+	local wantUi = scope == "all" or scope == "ui"
+	local wantPerf = scope == "all" or scope == "perf"
+	local wantRemotes = scope == "all" or scope == "remotes"
+	local wantPhysics = scope == "all" or scope == "physics"
+
+	local scanned = 0
+	local function yieldIfNeeded()
+		scanned += 1
+		if scanned % 1500 == 0 then
+			task.wait()
+		end
+	end
+
+	local studioMode = if not RunService:IsRunning()
+		then "edit"
+		elseif RunService:IsServer() then "server"
+		else "client"
+
+	local result: { [string]: any } = {
+		ok = true,
+		scope = scope,
+		studioMode = studioMode,
+		placeId = game.PlaceId,
+		gameId = game.GameId,
+		placeName = game.Name,
+	}
+
+	-- Collect top-level services once
+	local function getServiceSafe(name: string): Instance?
+		local ok, svc = pcall(function()
+			return game:GetService(name)
+		end)
+		return if ok then svc else nil
+	end
+
+	if wantHealth or wantPerf then
+		local totalMb = 0
+		pcall(function()
+			totalMb = round2(Stats:GetTotalMemoryUsageMb())
+		end)
+		result.memoryMb = totalMb
+		result.instanceCount = Stats.InstanceCount
+	end
+
+	-- Health + script/remote inventory pass
+	if wantHealth or wantRemotes then
+		local scriptCounts = { server = 0, client = 0, module = 0, disabled = 0 }
+		local remoteList: { { name: string, class: string, path: string, serverRefs: number, clientRefs: number } } = {}
+		local remoteByName: { [string]: { any } } = {}
+		local allScripts: { { inst: LuaSourceContainer, side: string } } = {}
+		local partCount = 0
+		local guiCount = 0
+
+		local roots: { Instance } = {}
+		if customRoot then
+			table.insert(roots, customRoot)
+		else
+			for _, svcName in COMMON_ROOT_SERVICES do
+				local svc = getServiceSafe(svcName)
+				if svc then
+					table.insert(roots, svc)
+				end
+			end
+		end
+
+		local function walkInventory(inst: Instance)
+			yieldIfNeeded()
+			if inst:IsA("BasePart") then
+				partCount += 1
+			elseif inst:IsA("ScreenGui") then
+				guiCount += 1
+			elseif inst:IsA("Script") and not inst:IsA("LocalScript") then
+				scriptCounts.server += 1
+				if not inst.Enabled then
+					scriptCounts.disabled += 1
+				end
+				if wantRemotes then
+					table.insert(allScripts, { inst = inst, side = "server" })
+				end
+			elseif inst:IsA("LocalScript") then
+				scriptCounts.client += 1
+				if not inst.Enabled then
+					scriptCounts.disabled += 1
+				end
+				if wantRemotes then
+					table.insert(allScripts, { inst = inst, side = "client" })
+				end
+			elseif inst:IsA("ModuleScript") then
+				scriptCounts.module += 1
+				if wantRemotes then
+					table.insert(allScripts, { inst = inst, side = "module" })
+				end
+			elseif
+				inst:IsA("RemoteEvent")
+				or inst:IsA("RemoteFunction")
+				or inst:IsA("UnreliableRemoteEvent")
+				or inst:IsA("BindableEvent")
+				or inst:IsA("BindableFunction")
+			then
+				local entry = {
+					name = inst.Name,
+					class = inst.ClassName,
+					path = inst:GetFullName(),
+					serverRefs = 0,
+					clientRefs = 0,
+				}
+				table.insert(remoteList, entry)
+				local bucket = remoteByName[inst.Name]
+				if not bucket then
+					bucket = {}
+					remoteByName[inst.Name] = bucket
+				end
+				table.insert(bucket, entry)
+			end
+
+			for _, child in inst:GetChildren() do
+				walkInventory(child)
+			end
+		end
+
+		for _, r in roots do
+			walkInventory(r)
+		end
+
+		if wantHealth then
+			local logSummary = LogCapture.summary(8)
+			local lightingTech = "Unknown"
+			pcall(function()
+				lightingTech = Lighting.Technology.Name
+			end)
+			result.health = {
+				scripts = scriptCounts,
+				parts = partCount,
+				screenGuis = guiCount,
+				remotes = #remoteList,
+				lightingTech = lightingTech,
+				streamingEnabled = workspace.StreamingEnabled,
+				logs = logSummary,
+			}
+		end
+
+		if wantRemotes then
+			-- Scan script sources for references to remote names
+			for _, sEntry in allScripts do
+				yieldIfNeeded()
+				local okSrc, src = Dom.readProperty(sEntry.inst, "Source")
+				if okSrc and type(src) == "string" and #src > 0 then
+					for rName, entries in pairs(remoteByName) do
+						if #rName >= 2 and string.find(src, rName, 1, true) then
+							for _, rEntry in entries do
+								if sEntry.side == "server" then
+									rEntry.serverRefs += 1
+								elseif sEntry.side == "client" then
+									rEntry.clientRefs += 1
+								else
+									-- ModuleScript can serve either side; count lightly on both if referenced
+									if string.find(src, "OnServerEvent", 1, true) or string.find(src, "OnServerInvoke", 1, true) or string.find(src, "FireClient", 1, true) or string.find(src, "FireAllClients", 1, true) then
+										rEntry.serverRefs += 1
+									end
+									if string.find(src, "FireServer", 1, true) or string.find(src, "InvokeServer", 1, true) or string.find(src, "OnClientEvent", 1, true) then
+										rEntry.clientRefs += 1
+									end
+									if rEntry.serverRefs == 0 and rEntry.clientRefs == 0 then
+										rEntry.serverRefs += 1
+										rEntry.clientRefs += 1
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+
+			local orphans: { any } = {}
+			local cappedRemotes: { any } = {}
+			for idx, rEntry in remoteList do
+				if idx <= maxIssues then
+					table.insert(cappedRemotes, rEntry)
+				end
+				local isRemote = rEntry.class == "RemoteEvent"
+					or rEntry.class == "RemoteFunction"
+					or rEntry.class == "UnreliableRemoteEvent"
+				if isRemote and (rEntry.serverRefs == 0 or rEntry.clientRefs == 0) then
+					if #orphans < maxIssues then
+						local reason = if rEntry.serverRefs == 0 and rEntry.clientRefs == 0
+							then "unused"
+							elseif rEntry.serverRefs == 0 then "no-server-ref"
+							else "no-client-ref"
+						table.insert(orphans, {
+							path = rEntry.path,
+							class = rEntry.class,
+							reason = reason,
+						})
+					end
+				end
+			end
+			result.remotes = {
+				total = #remoteList,
+				orphanCount = #orphans,
+				orphans = orphans,
+				items = if scope == "remotes" then cappedRemotes else nil,
+			}
+		end
+	end
+
+	-- UI QA pass
+	if wantUi then
+		local uiRoot: Instance? = customRoot
+		if not uiRoot then
+			if studioMode == "client" and Players.LocalPlayer then
+				uiRoot = Players.LocalPlayer:FindFirstChildOfClass("PlayerGui")
+			end
+			if not uiRoot then
+				uiRoot = getServiceSafe("StarterGui")
+			end
+		end
+
+		local uiStats = {
+			screenGuis = 0,
+			disabledGuis = 0,
+			guiObjects = 0,
+			offsetCount = 0,
+			textClippedCount = 0,
+			emptyImageCount = 0,
+			zeroSizeCount = 0,
+		}
+		local uiIssues: { { kind: string, path: string, detail: string } } = {}
+		local function pushUiIssue(kind: string, inst: Instance, detail: string)
+			if #uiIssues < maxIssues then
+				table.insert(uiIssues, {
+					kind = kind,
+					path = inst:GetFullName(),
+					detail = detail,
+				})
+			end
+		end
+
+		if uiRoot then
+			local function walkUi(inst: Instance)
+				yieldIfNeeded()
+				if inst:IsA("ScreenGui") then
+					uiStats.screenGuis += 1
+					if not inst.Enabled then
+						uiStats.disabledGuis += 1
+					end
+				elseif inst:IsA("GuiObject") then
+					uiStats.guiObjects += 1
+					if inst.Visible then
+						local sz = inst.Size
+						local pos = inst.Position
+						if sz.X.Offset ~= 0 or sz.Y.Offset ~= 0 or pos.X.Offset ~= 0 or pos.Y.Offset ~= 0 then
+							uiStats.offsetCount += 1
+							pushUiIssue(
+								"offset",
+								inst,
+								`Size=({round2(sz.X.Scale)},{sz.X.Offset},{round2(sz.Y.Scale)},{sz.Y.Offset}) Pos=({round2(pos.X.Scale)},{pos.X.Offset},{round2(pos.Y.Scale)},{pos.Y.Offset})`
+							)
+						end
+						if sz.X.Scale == 0 and sz.X.Offset == 0 and sz.Y.Scale == 0 and sz.Y.Offset == 0 then
+							uiStats.zeroSizeCount += 1
+							pushUiIssue("zero-size", inst, "Size is (0,0,0,0) while Visible=true")
+						end
+						if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+							if inst.Text ~= "" and not inst.TextScaled and not inst.TextFits then
+								uiStats.textClippedCount += 1
+								pushUiIssue("text-clipped", inst, `TextFits=false ("{string.sub(inst.Text, 1, 32)}")`)
+							end
+						elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+							if inst.Image == "" or inst.Image == "rbxassetid://0" then
+								uiStats.emptyImageCount += 1
+								pushUiIssue("empty-image", inst, "Visible ImageLabel/Button has empty Image")
+							end
+						end
+					end
+				end
+				for _, child in inst:GetChildren() do
+					walkUi(child)
+				end
+			end
+			walkUi(uiRoot)
+		end
+
+		result.ui = {
+			root = if uiRoot then uiRoot:GetFullName() else "StarterGui",
+			stats = uiStats,
+			issues = uiIssues,
+		}
+	end
+
+	-- Performance & Physics pass
+	if wantPerf or wantPhysics then
+		local perfRoot: Instance = customRoot or workspace
+		local totalParts = 0
+		local unanchoredParts = 0
+		local shadowParts = 0
+		local preciseMeshes = 0
+		local meshParts = 0
+		local activeParticles = 0
+		local totalParticleRate = 0
+		local shadowLights = 0
+		local humanoids = 0
+		local constraints = 0
+		local preciseSamples: { string } = {}
+		local unanchoredSamples: { string } = {}
+
+		local function walkWorld(inst: Instance)
+			yieldIfNeeded()
+			if inst:IsA("BasePart") then
+				totalParts += 1
+				if not inst.Anchored then
+					unanchoredParts += 1
+					if #unanchoredSamples < 10 then
+						table.insert(unanchoredSamples, inst:GetFullName())
+					end
+				end
+				if inst.CastShadow then
+					shadowParts += 1
+				end
+				if inst:IsA("MeshPart") then
+					meshParts += 1
+					if inst.CollisionFidelity == Enum.CollisionFidelity.PreciseConvexDecomposition then
+						preciseMeshes += 1
+						if #preciseSamples < 10 then
+							table.insert(preciseSamples, inst:GetFullName())
+						end
+					end
+				end
+			elseif inst:IsA("ParticleEmitter") then
+				if inst.Enabled then
+					activeParticles += 1
+					totalParticleRate += inst.Rate
+				end
+			elseif inst:IsA("Light") then
+				if inst.Enabled and inst.Shadows then
+					shadowLights += 1
+				end
+			elseif inst:IsA("Humanoid") then
+				humanoids += 1
+			elseif inst:IsA("Constraint") then
+				constraints += 1
+			end
+
+			for _, child in inst:GetChildren() do
+				walkWorld(child)
+			end
+		end
+
+		walkWorld(perfRoot)
+
+		if wantPerf then
+			result.perf = {
+				root = perfRoot:GetFullName(),
+				parts = totalParts,
+				unanchored = unanchoredParts,
+				castShadowParts = shadowParts,
+				meshParts = meshParts,
+				preciseCollisionMeshes = preciseMeshes,
+				preciseSamples = if #preciseSamples > 0 then preciseSamples else nil,
+				activeParticles = activeParticles,
+				totalParticleRate = round2(totalParticleRate),
+				shadowLights = shadowLights,
+				humanoids = humanoids,
+				contacts = Stats.ContactsCount,
+				movingPrimitives = Stats.MovingPrimitivesCount,
+			}
+		end
+
+		if wantPhysics then
+			local groups: { string } = {}
+			pcall(function()
+				for _, g in PhysicsService:GetRegisteredCollisionGroups() do
+					table.insert(groups, g.name)
+				end
+			end)
+			result.physics = {
+				gravity = round2(workspace.Gravity),
+				streamingEnabled = workspace.StreamingEnabled,
+				unanchoredParts = unanchoredParts,
+				unanchoredSamples = if #unanchoredSamples > 0 then unanchoredSamples else nil,
+				constraints = constraints,
+				collisionGroups = groups,
+			}
+		end
+	end
+
+	return result
+end
+
+return StudioQuery

@@ -40,6 +40,10 @@ pub struct Push {
 	#[arg(long)]
 	force: bool,
 
+	/// SHA-256 verification scope in Studio: auto, changed, all, or none
+	#[arg(long, default_value = "auto")]
+	verify_scope: String,
+
 	/// Timeout in seconds waiting for Studio acknowledgement
 	#[arg(short = 't', long, default_value_t = 15)]
 	timeout: u64,
@@ -66,6 +70,7 @@ struct PushPayload {
 	dry_run: bool,
 	force_full: bool,
 	mode: String,
+	verify_scope: String,
 	timeout_ms: u64,
 }
 
@@ -76,13 +81,14 @@ impl Push {
 		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
 		let timeout_ms = self.timeout.saturating_mul(1000).clamp(1000, 120_000);
 
-		let value = run_push(
+		let value = run_push_with_scope(
 			&target,
 			self.scripts_only.then_some(true),
 			!self.no_validate,
 			self.dry_run,
 			self.force,
 			self.mode.as_str(),
+			&self.verify_scope,
 			timeout_ms,
 		)?;
 
@@ -141,6 +147,7 @@ impl Push {
 	}
 }
 
+#[allow(dead_code)]
 pub fn run_push(
 	target: &client_util::TargetSession,
 	scripts_only: Option<bool>,
@@ -150,17 +157,33 @@ pub fn run_push(
 	mode: &str,
 	timeout_ms: u64,
 ) -> Result<Value> {
-	let client = client_util::http_client(timeout_ms + 5000)?;
-	let resp = client_util::with_headers(
+	run_push_with_scope(target, scripts_only, validate, dry_run, force_full, mode, "auto", timeout_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_push_with_scope(
+	target: &client_util::TargetSession,
+	scripts_only: Option<bool>,
+	validate: bool,
+	dry_run: bool,
+	force_full: bool,
+	mode: &str,
+	verify_scope: &str,
+	timeout_ms: u64,
+) -> Result<Value> {
+	let client = client_util::shared_client();
+	let resp = client_util::with_headers_timeout(
 		client.post(format!("{}/push", target.address)).json(&PushPayload {
 			scripts_only,
 			validate,
 			dry_run,
 			force_full,
 			mode: mode.to_owned(),
+			verify_scope: verify_scope.to_owned(),
 			timeout_ms,
 		}),
 		target,
+		timeout_ms + 5000,
 	)
 	.send()?;
 

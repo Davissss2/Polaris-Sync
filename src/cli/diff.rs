@@ -110,13 +110,14 @@ impl Diff {
 }
 
 pub fn run_diff(target: &client_util::TargetSession, scripts_only: Option<bool>, timeout_ms: u64) -> Result<Value> {
-	let client = client_util::http_client(timeout_ms + 5000)?;
-	let resp = client_util::with_headers(
+	let client = client_util::shared_client();
+	let resp = client_util::with_headers_timeout(
 		client.post(format!("{}/diff", target.address)).json(&DiffPayload {
 			scripts_only,
 			timeout_ms,
 		}),
 		target,
+		timeout_ms + 5000,
 	)
 	.send()?;
 

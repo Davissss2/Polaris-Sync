@@ -7,7 +7,7 @@ local Types = require(Polaris.Types)
 local Config = require(Polaris.Config)
 
 local equals = require(Polaris.Helpers.equals)
-local setWaypoint = require(Polaris.Helpers.setWaypoint)
+local recording = require(Polaris.Helpers.recording)
 
 local Error = require(script.Parent.Parent.Error)
 
@@ -94,22 +94,23 @@ end
 function WriteProcessor:applyChanges(changes: Types.Changes, initial: boolean?)
 	Log.trace("Applying changes..")
 
-	setWaypoint("Sync")
+	local label = if initial then "Polaris: Initial Sync" else "Polaris: Sync"
+	local ok, err = recording.run(label, function()
+		for _, snapshot in changes.additions do
+			self:applyAddition(snapshot, initial)
+		end
 
-	for _, snapshot in changes.additions do
-		self:applyAddition(snapshot, initial)
-	end
+		for _, snapshot in changes.updates do
+			self:applyUpdate(snapshot, initial)
+		end
 
-	for _, snapshot in changes.updates do
-		self:applyUpdate(snapshot, initial)
-	end
+		for _, object in changes.removals do
+			self:applyRemoval(object, initial)
+		end
+	end, false)
 
-	for _, object in changes.removals do
-		self:applyRemoval(object, initial)
-	end
-
-	if initial then
-		setWaypoint("Initial Sync")
+	if not ok then
+		error(err)
 	end
 end
 
@@ -209,10 +210,6 @@ function WriteProcessor:applyAddition(
 	for _, child in snapshot.children do
 		child.parent = snapshot.id
 		self:applyAddition(child, initial)
-	end
-
-	if not initial then
-		setWaypoint("Add", instance.Name)
 	end
 
 	return instance

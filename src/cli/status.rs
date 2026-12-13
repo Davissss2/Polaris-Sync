@@ -70,6 +70,8 @@ pub struct StatusReport {
 	pub studio_mode: String,
 	pub team_create: bool,
 	pub scripts_only: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub live_only: bool,
 	pub clients: Vec<String>,
 	pub pending_consent: Option<Pending>,
 	pub unsynced_changes: usize,
@@ -196,7 +198,11 @@ pub fn collect_status(
 		));
 	}
 
-	let place_match = if bound_game_id.is_none() && bound_place_ids.is_empty() {
+	let live_only = daemon_status.as_ref().is_some_and(|s| s.live_only);
+
+	let place_match = if live_only {
+		String::from("live")
+	} else if bound_game_id.is_none() && bound_place_ids.is_empty() {
 		warnings.push(String::from(
 			"Project has neither gameId nor placeIds configured in default.project.json (any place accepted).",
 		));
@@ -268,6 +274,7 @@ pub fn collect_status(
 		studio_mode,
 		team_create: daemon_status.as_ref().is_some_and(|s| s.team_create),
 		scripts_only: daemon_status.as_ref().is_some_and(|s| s.scripts_only),
+		live_only,
 		clients,
 		pending_consent,
 		unsynced_changes,

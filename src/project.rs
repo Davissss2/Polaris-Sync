@@ -150,6 +150,29 @@ impl Project {
 		}
 	}
 
+	/// Creates an in-memory live-only place project for inspecting/diagnosing any
+	/// open Roblox Studio window without requiring a `default.project.json` on disk.
+	pub fn live_only() -> Self {
+		Self {
+			name: String::from("Studio Live"),
+			node: ProjectNode {
+				class_name: Some(Ustr::from("DataModel")),
+				keep_unknowns: Some(true),
+				..ProjectNode::default()
+			},
+			host: None,
+			port: None,
+			game_id: None,
+			place_ids: Vec::new(),
+			ignore_globs: Vec::new(),
+			sync_rules: Vec::new(),
+			syncback: None,
+			legacy_scripts: None,
+			path: PathBuf::new(),
+			workspace_dir: PathBuf::new(),
+		}
+	}
+
 	/// Whether this project accepts an editor working on a given place. The
 	/// plugin asks before applying anything; this is the second line, so the
 	/// server itself refuses to serve a project that belongs somewhere else
@@ -254,6 +277,8 @@ pub struct ProjectDetails {
 	root_refs: Vec<Ref>,
 	#[serde(default)]
 	scripts_only: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	live_only: bool,
 	#[serde(default)]
 	occupied: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +336,7 @@ impl ProjectDetails {
 				vec![tree.root_ref()]
 			},
 			scripts_only: false,
+			live_only: false,
 			occupied: false,
 			connected_client: None,
 			plugin_target: None,
@@ -319,6 +345,11 @@ impl ProjectDetails {
 
 	pub fn with_scripts_only(mut self, scripts_only: bool) -> Self {
 		self.scripts_only = scripts_only;
+		self
+	}
+
+	pub fn with_live_only(mut self, live_only: bool) -> Self {
+		self.live_only = live_only;
 		self
 	}
 

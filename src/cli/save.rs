@@ -94,13 +94,14 @@ pub fn run_save(
 	allow_shortcut: bool,
 	timeout_ms: u64,
 ) -> Result<Value> {
-	let client = client_util::http_client(timeout_ms + 5000)?;
-	let resp = client_util::with_headers(
+	let client = client_util::shared_client();
+	let resp = client_util::with_headers_timeout(
 		client.post(format!("{}/save", target.address)).json(&SavePayload {
 			notes: notes.map(str::to_owned),
 			timeout_ms,
 		}),
 		target,
+		timeout_ms + 5000,
 	)
 	.send()?;
 

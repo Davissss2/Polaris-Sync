@@ -175,6 +175,7 @@ struct Request<'a> {
 	timeout_ms: u64,
 	wait: bool,
 	validate: bool,
+	rollback: bool,
 }
 
 pub fn run_exec(
@@ -186,6 +187,20 @@ pub fn run_exec(
 	validate: bool,
 	focus: bool,
 ) -> Result<ExecResult> {
+	run_exec_with_rollback(target, code, mode, timeout_ms, wait, validate, focus, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_exec_with_rollback(
+	target: &client_util::TargetSession,
+	code: &str,
+	mode: &str,
+	timeout_ms: u64,
+	wait: bool,
+	validate: bool,
+	focus: bool,
+	rollback: bool,
+) -> Result<ExecResult> {
 	let url = format!("{}/exec", target.address);
 	let body = rmp_serde::to_vec_named(&Request {
 		code,
@@ -194,12 +209,14 @@ pub fn run_exec(
 		timeout_ms,
 		wait,
 		validate,
+		rollback,
 	})?;
 
-	let client = client_util::http_client(timeout_ms + 5000)?;
-	let response = client_util::with_headers(
+	let client = client_util::shared_client();
+	let response = client_util::with_headers_timeout(
 		client.post(url).header(CONTENT_TYPE, "application/msgpack").body(body),
 		target,
+		timeout_ms + 5000,
 	)
 	.send()?;
 

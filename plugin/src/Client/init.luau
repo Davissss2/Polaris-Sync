@@ -241,6 +241,17 @@ function Client:sendHeartbeat(mode: string, inPlaytest: boolean, teamCreate: boo
 	}, 4)
 end
 
+function Client:sendPlaytestLogs(role: string, entries: { { [string]: any } }, clearFirst: boolean?): Promise.Promise
+	local url = self:getUrl("logs/ingest")
+
+	return Http.postJson(url, {
+		clientId = self.clientId,
+		role = role,
+		clear = clearFirst == true,
+		entries = entries,
+	}, 3)
+end
+
 function Client:forcePush(validate: boolean?): Promise.TypedPromise<{ [string]: any }>
 	local url = self:getUrl("push")
 

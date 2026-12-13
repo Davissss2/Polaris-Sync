@@ -98,14 +98,15 @@ pub fn run_pull(
 	dry_run: bool,
 	timeout_ms: u64,
 ) -> Result<Value> {
-	let client = client_util::http_client(timeout_ms + 5000)?;
-	let resp = client_util::with_headers(
+	let client = client_util::shared_client();
+	let resp = client_util::with_headers_timeout(
 		client.post(format!("{}/pull", target.address)).json(&PullPayload {
 			scripts_only,
 			dry_run,
 			timeout_ms,
 		}),
 		target,
+		timeout_ms + 5000,
 	)
 	.send()?;
 

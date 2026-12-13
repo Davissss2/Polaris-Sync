@@ -121,8 +121,8 @@ pub fn run_consent(target: &client_util::TargetSession, decision: Option<&str>) 
 }
 
 fn fetch_pending(target: &client_util::TargetSession) -> Result<Option<Pending>> {
-	let client = client_util::http_client(1500)?;
-	let response = client_util::with_headers(client.get(format!("{}/status", target.address)), target).send()?;
+	let client = client_util::shared_client();
+	let response = client_util::with_headers_timeout(client.get(format!("{}/status", target.address)), target, 1500).send()?;
 
 	if !response.status().is_success() {
 		bail!("The session did not answer: {}", response.status());
@@ -134,13 +134,14 @@ fn fetch_pending(target: &client_util::TargetSession) -> Result<Option<Pending>>
 fn decide(target: &client_util::TargetSession, client_id: u32, accept: bool) -> Result<()> {
 	let body = rmp_serde::to_vec(&DecideRequest { client_id, accept })?;
 
-	let client = client_util::http_client(5000)?;
-	let response = client_util::with_headers(
+	let client = client_util::shared_client();
+	let response = client_util::with_headers_timeout(
 		client
 			.post(format!("{}/consent/decide", target.address))
 			.header(CONTENT_TYPE, "application/msgpack")
 			.body(body),
 		target,
+		5000,
 	)
 	.send()?;
 

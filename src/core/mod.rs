@@ -7,6 +7,7 @@ use rbx_dom_weak::{
 use serde::Serialize;
 use snapshot::AddedSnapshot;
 use std::{
+	collections::HashMap,
 	fs::File,
 	io::BufWriter,
 	path::{Path, PathBuf},
@@ -47,6 +48,27 @@ pub mod rpc;
 pub mod snapshot;
 pub mod tree;
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaytestLogEntry {
+	#[serde(default)]
+	pub ts: u64,
+	#[serde(default)]
+	pub role: String,
+	#[serde(default)]
+	pub level: String,
+	#[serde(default)]
+	pub msg: String,
+	#[serde(default = "default_log_count")]
+	pub count: usize,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stack: Option<String>,
+}
+
+fn default_log_count() -> usize {
+	1
+}
+
 pub struct Core {
 	project: Arc<Mutex<Project>>,
 	tree: Arc<Mutex<Tree>>,
@@ -64,10 +86,14 @@ pub struct Core {
 	team_create: AtomicBool,
 	/// Whether this session restricts sync to scripts only
 	scripts_only: Arc<AtomicBool>,
+	/// Whether this session runs as a live-only Studio bridge with no local project on disk
+	live_only: bool,
 	/// Whether Luau syntax validation blocks broken scripts before push
 	validate_luau: Arc<AtomicBool>,
 	/// Latest Luau syntax errors preventing sync
 	validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
+	/// Persistent warn/error log ring buffer captured from Playtest server/client bridges
+	playtest_logs: Mutex<Vec<PlaytestLogEntry>>,
 	vfs: Arc<Vfs>,
 }
 
@@ -134,10 +160,59 @@ impl Core {
 			studio_mode: Mutex::new(String::from("edit")),
 			team_create: AtomicBool::new(false),
 			scripts_only,
+			live_only: false,
 			validate_luau,
 			validation_errors,
+			playtest_logs: Mutex::new(Vec::new()),
 			vfs,
 		})
+	}
+
+	/// Creates a zero-config live-only Core attached to Studio with no local project on disk.
+	pub fn new_live() -> Result<Self> {
+		let project = Project::live_only();
+		let vfs = Arc::new(Vfs::new(false));
+		let snapshot = Snapshot::new().with_name(&project.name).with_class("DataModel");
+		let tree = Arc::new(Mutex::new(Tree::new(snapshot)));
+		let queue = Arc::new(Queue::new());
+		let consent = Arc::new(Consent::new());
+		let rpc = Arc::new(RpcBroker::new());
+		let scripts_only = Arc::new(AtomicBool::new(true));
+		let validate_luau = Arc::new(AtomicBool::new(true));
+		let validation_errors = Arc::new(Mutex::new(Vec::new()));
+		let project = Arc::new(Mutex::new(project));
+		let processor = Arc::new(Processor::new(
+			queue.clone(),
+			tree.clone(),
+			vfs.clone(),
+			project.clone(),
+			scripts_only.clone(),
+			validate_luau.clone(),
+			validation_errors.clone(),
+		));
+
+		Ok(Core {
+			project,
+			tree,
+			queue,
+			processor,
+			consent,
+			rpc,
+			place: Mutex::new(None),
+			game_id: Mutex::new(None),
+			studio_mode: Mutex::new(String::from("edit")),
+			team_create: AtomicBool::new(false),
+			scripts_only,
+			live_only: true,
+			validate_luau,
+			validation_errors,
+			playtest_logs: Mutex::new(Vec::new()),
+			vfs,
+		})
+	}
+
+	pub fn live_only(&self) -> bool {
+		self.live_only
 	}
 
 	pub fn name(&self) -> String {
@@ -259,6 +334,268 @@ impl Core {
 		*lock!(self.validation_errors) = issues;
 	}
 
+	pub fn record_playtest_logs(&self, role: &str, entries: Vec<PlaytestLogEntry>, clear_first: bool) {
+		const MAX_PLAYTEST_LOGS: usize = 250;
+		let mut buf = lock!(self.playtest_logs);
+		if clear_first {
+			buf.clear();
+		}
+		for mut entry in entries {
+			if entry.role.is_empty() {
+				entry.role = role.to_owned();
+			}
+			if entry.count == 0 {
+				entry.count = 1;
+			}
+			if let Some(pos) = buf
+				.iter()
+				.position(|e| e.role == entry.role && e.level == entry.level && e.msg == entry.msg)
+			{
+				let mut existing = buf.remove(pos);
+				existing.count = existing.count.saturating_add(entry.count);
+				if entry.ts > existing.ts {
+					existing.ts = entry.ts;
+				}
+				if existing.stack.is_none() && entry.stack.is_some() {
+					existing.stack = entry.stack;
+				}
+				buf.push(existing);
+			} else {
+				buf.push(entry);
+				if buf.len() > MAX_PLAYTEST_LOGS {
+					let drop_n = buf.len() - MAX_PLAYTEST_LOGS;
+					buf.drain(0..drop_n);
+				}
+			}
+		}
+	}
+
+	pub fn has_playtest_logs(&self) -> bool {
+		!lock!(self.playtest_logs).is_empty()
+	}
+
+	pub fn query_playtest_logs(
+		&self,
+		level: &str,
+		limit: usize,
+		contains: Option<&str>,
+		role_filter: Option<&str>,
+		clear: bool,
+	) -> serde_json::Value {
+		let lvl = level.to_lowercase();
+		let needle = contains.filter(|s| !s.is_empty()).map(str::to_lowercase);
+		let max_items = limit.clamp(1, 250);
+
+		let mut buf = lock!(self.playtest_logs);
+		let total_buffered = buf.len();
+		let matched: Vec<&PlaytestLogEntry> = buf
+			.iter()
+			.filter(|entry| {
+				if let Some(rf) = role_filter {
+					if !entry.role.eq_ignore_ascii_case(rf) {
+						return false;
+					}
+				}
+				let pass_level = match lvl.as_str() {
+					"error" => entry.level == "error",
+					"warn" => entry.level == "warn" || entry.level == "error",
+					_ => true,
+				};
+				if !pass_level {
+					return false;
+				}
+				if let Some(ref n) = needle {
+					let in_msg = entry.msg.to_lowercase().contains(n);
+					let in_stack = entry.stack.as_deref().is_some_and(|s| s.to_lowercase().contains(n));
+					if !in_msg && !in_stack {
+						return false;
+					}
+				}
+				true
+			})
+			.collect();
+
+		let total_matched = matched.len();
+		let start = total_matched.saturating_sub(max_items);
+		let logs: Vec<serde_json::Value> = matched[start..]
+			.iter()
+			.map(|e| {
+				let mut obj = serde_json::Map::new();
+				obj.insert("ts".into(), serde_json::json!(e.ts));
+				obj.insert("role".into(), serde_json::json!(e.role));
+				obj.insert("level".into(), serde_json::json!(e.level));
+				obj.insert("msg".into(), serde_json::json!(e.msg));
+				if e.count > 1 {
+					obj.insert("count".into(), serde_json::json!(e.count));
+				}
+				if let Some(ref st) = e.stack {
+					obj.insert("stack".into(), serde_json::json!(st));
+				}
+				serde_json::Value::Object(obj)
+			})
+			.collect();
+
+		let truncated = total_matched > logs.len();
+		if clear {
+			buf.clear();
+		}
+
+		let mut out = serde_json::json!({
+			"ok": true,
+			"source": "lastPlaytest",
+			"level": lvl,
+			"totalBuffered": total_buffered,
+			"totalMatched": total_matched,
+			"truncated": truncated,
+			"logs": logs,
+		});
+		drop(buf);
+		self.enrich_log_value(&mut out);
+		out
+	}
+
+	/// Maps a Roblox DataModel path (e.g. `ServerScriptService.Combat.Hitbox`) to its
+	/// relative workspace file path (e.g. `src/Server/Combat/Hitbox.server.luau`).
+	pub fn resolve_studio_path_to_file(&self, studio_path: &str) -> Option<String> {
+		if self.live_only {
+			return None;
+		}
+		let cleaned = studio_path
+			.trim()
+			.trim_start_matches("game.")
+			.trim_start_matches("game/");
+		if cleaned.is_empty() {
+			return None;
+		}
+		let tree = self.tree();
+		let workspace_dir = self.project().workspace_dir.clone();
+		let mut cur = tree.root_ref();
+		for seg in cleaned.split('.') {
+			let inst = tree.get_instance(cur)?;
+			let next = inst
+				.children()
+				.iter()
+				.copied()
+				.find(|&cid| tree.get_instance(cid).is_some_and(|c| c.name == seg))?;
+			cur = next;
+		}
+		let meta = tree.get_meta(cur)?;
+		let paths = meta.source.paths();
+		let path = paths.first()?;
+		let rel = path
+			.strip_prefix(&workspace_dir)
+			.unwrap_or(path)
+			.to_string_lossy()
+			.replace('\\', "/");
+		Some(rel)
+	}
+
+	/// Scans a Roblox log message or stack frame for `Service.Path.Script:Line` or
+	/// `Script 'Service.Path.Script', Line N` and returns `local/file.luau:Line`.
+	pub fn extract_local_file_hint(&self, text: &str) -> Option<String> {
+		if self.live_only || text.is_empty() {
+			return None;
+		}
+		// Pattern 1: Script 'ServerScriptService.Foo.Bar', Line 42
+		if let Some(start) = text.find("Script '") {
+			let rest = &text[start + 8..];
+			if let Some(end) = rest.find('\'') {
+				let path = &rest[..end];
+				if let Some(local) = self.resolve_studio_path_to_file(path) {
+					let line_suffix = rest[end + 1..]
+						.find("Line ")
+						.and_then(|pos| {
+							let digits: String = rest[end + 1 + pos + 5..]
+								.chars()
+								.take_while(|c| c.is_ascii_digit())
+								.collect();
+							if digits.is_empty() { None } else { Some(format!(":{digits}")) }
+						})
+						.unwrap_or_default();
+					return Some(format!("{local}{line_suffix}"));
+				}
+			}
+		}
+		// Pattern 2: ServerScriptService.Foo.Bar:42: message
+		for root in [
+			"ServerScriptService.",
+			"ReplicatedStorage.",
+			"ReplicatedFirst.",
+			"StarterPlayer.",
+			"StarterGui.",
+			"StarterPack.",
+			"ServerStorage.",
+			"Workspace.",
+		] {
+			if let Some(pos) = text.find(root) {
+				let rest = &text[pos..];
+				let end = rest
+					.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
+					.unwrap_or(rest.len());
+				let candidate = &rest[..end];
+				if let Some(local) = self.resolve_studio_path_to_file(candidate) {
+					let after = &rest[end..];
+					let line_suffix = if let Some(after_colon) = after.strip_prefix(':') {
+						let digits: String = after_colon.chars().take_while(|c| c.is_ascii_digit()).collect();
+						if digits.is_empty() { String::new() } else { format!(":{digits}") }
+					} else {
+						String::new()
+					};
+					return Some(format!("{local}{line_suffix}"));
+				}
+			}
+		}
+		None
+	}
+
+	/// Enriches `logs` / `recentErrors` / `health.logs.recent` JSON arrays in-place with
+	/// local disk `file` paths resolved from the in-memory Tree.
+	pub fn enrich_log_value(&self, val: &mut serde_json::Value) {
+		if self.live_only {
+			return;
+		}
+		let enrich_array = |arr: &mut Vec<serde_json::Value>| {
+			for item in arr.iter_mut() {
+				if let Some(obj) = item.as_object_mut() {
+					if obj.contains_key("file") {
+						continue;
+					}
+					let msg_hint = obj
+						.get("msg")
+						.and_then(|v| v.as_str())
+						.and_then(|s| self.extract_local_file_hint(s));
+					let stack_hint = if msg_hint.is_none() {
+						obj.get("stack")
+							.and_then(|v| v.as_str())
+							.and_then(|s| self.extract_local_file_hint(s))
+					} else {
+						None
+					};
+					if let Some(file) = msg_hint.or(stack_hint) {
+						obj.insert("file".into(), serde_json::Value::String(file));
+					}
+				}
+			}
+		};
+
+		if let Some(obj) = val.as_object_mut() {
+			if let Some(arr) = obj.get_mut("logs").and_then(|v| v.as_array_mut()) {
+				enrich_array(arr);
+			}
+			if let Some(arr) = obj.get_mut("recentErrors").and_then(|v| v.as_array_mut()) {
+				enrich_array(arr);
+			}
+			if let Some(recent) = obj
+				.get_mut("health")
+				.and_then(|h| h.get_mut("logs"))
+				.and_then(|l| l.get_mut("recent"))
+				.and_then(|v| v.as_array_mut())
+			{
+				enrich_array(recent);
+			}
+		}
+	}
+
 	pub fn processor(&self) -> Arc<Processor> {
 		self.processor.clone()
 	}
@@ -269,6 +606,142 @@ impl Core {
 		let mut issues = Vec::new();
 		validate_tree_walk(&tree, tree.root_ref(), &mut issues);
 		issues
+	}
+
+	/// Runs offline Roblox lints (client->server access, server client-only APIs,
+	/// deprecated APIs, unbounded loops, broken static requires, and require cycles).
+	pub fn lint_project_luau(&self) -> Vec<crate::luau_check::LintWarning> {
+		let workspace_dir = self.project().workspace_dir.clone();
+		let tree = self.tree();
+		let mut warnings = Vec::new();
+		let mut req_graph: HashMap<Ref, Vec<(Ref, usize, Option<String>)>> = HashMap::new();
+		lint_tree_walk(&tree, tree.root_ref(), &workspace_dir, &mut warnings, &mut req_graph);
+		detect_require_cycles(&tree, &req_graph, &workspace_dir, &mut warnings);
+		warnings
+	}
+
+	/// Builds a compact `file <-> robloxPath` project map for AI tools.
+	pub fn collect_project_map(
+		&self,
+		scripts_only: bool,
+		filter: Option<&str>,
+		max_entries: usize,
+		compact: bool,
+	) -> serde_json::Value {
+		let workspace_dir = self.project().workspace_dir.clone();
+		let project_name = self.project().name.clone();
+		let tree = self.tree();
+		let needle = filter.map(|s| s.to_ascii_lowercase());
+		let mut entries = Vec::new();
+		let mut lines = Vec::new();
+		let mut total = 0usize;
+
+		#[allow(clippy::too_many_arguments)]
+		fn walk_map(
+			tree: &Tree,
+			id: Ref,
+			prefix: &str,
+			workspace_dir: &Path,
+			scripts_only: bool,
+			needle: Option<&str>,
+			max_entries: usize,
+			compact: bool,
+			total: &mut usize,
+			entries: &mut Vec<serde_json::Value>,
+			lines: &mut Vec<String>,
+		) {
+			let Some(inst) = tree.get_instance(id) else {
+				return;
+			};
+
+			let next_prefix = if id == tree.root_ref() {
+				String::new()
+			} else if prefix.is_empty() {
+				inst.name.clone()
+			} else {
+				format!("{prefix}.{}", inst.name)
+			};
+
+			if id != tree.root_ref() && (!scripts_only || util::is_script(&inst.class)) {
+				if let Some(meta) = tree.get_meta(id) {
+					if let Some(path) = meta.source.paths().first() {
+						let file = path
+							.strip_prefix(workspace_dir)
+							.unwrap_or(path)
+							.to_string_lossy()
+							.replace('\\', "/");
+						let matched = needle.is_none_or(|n| {
+							file.to_ascii_lowercase().contains(n) || next_prefix.to_ascii_lowercase().contains(n)
+						});
+						if matched {
+							*total += 1;
+							if compact {
+								if lines.len() < max_entries {
+									lines.push(format!("{file} -> {next_prefix} [{}]", inst.class.as_str()));
+								}
+							} else if entries.len() < max_entries {
+								entries.push(serde_json::json!({
+									"file": file,
+									"robloxPath": next_prefix,
+									"class": inst.class.as_str(),
+								}));
+							}
+						}
+					}
+				}
+			}
+
+			for &child in inst.children() {
+				walk_map(
+					tree,
+					child,
+					&next_prefix,
+					workspace_dir,
+					scripts_only,
+					needle,
+					max_entries,
+					compact,
+					total,
+					entries,
+					lines,
+				);
+			}
+		}
+
+		walk_map(
+			&tree,
+			tree.root_ref(),
+			"",
+			&workspace_dir,
+			scripts_only,
+			needle.as_deref(),
+			max_entries,
+			compact,
+			&mut total,
+			&mut entries,
+			&mut lines,
+		);
+
+		if compact {
+			let shown = lines.len();
+			let mut obj = serde_json::Map::new();
+			obj.insert("ok".into(), serde_json::json!(true));
+			obj.insert("project".into(), serde_json::json!(project_name));
+			obj.insert("total".into(), serde_json::json!(total));
+			if total > shown {
+				obj.insert("truncated".into(), serde_json::json!(true));
+			}
+			obj.insert("map".into(), serde_json::json!(lines.join("\n")));
+			serde_json::Value::Object(obj)
+		} else {
+			serde_json::json!({
+				"ok": true,
+				"project": project_name,
+				"total": total,
+				"truncated": total > entries.len(),
+				"entries": entries,
+			})
+		}
 	}
 
 	/// Re-scans the project from disk against the in-memory Tree and computes
@@ -296,10 +769,10 @@ impl Core {
 		Ok((changes, issues))
 	}
 
-	/// Finds the instance Ref corresponding to a file path on disk.
+	/// Finds the instance Ref corresponding to a file path on disk in O(1) without
+	/// per-entry filesystem syscalls.
 	pub fn find_ref_for_path(&self, target: &Path) -> Option<Ref> {
 		let tree = self.tree();
-		let canonical_target = target.canonicalize().ok();
 
 		if let Some(ids) = tree.get_ids(target) {
 			if let Some(&id) = ids.first() {
@@ -307,17 +780,17 @@ impl Core {
 			}
 		}
 
-		for (path, ids) in tree.id_map().iter_all() {
-			if path == target {
+		if let Some(ids) = tree.get_ids_normalized(target) {
+			if let Some(&id) = ids.first() {
+				return Some(id);
+			}
+		}
+
+		// Symlink / junction fallback: canonicalize target once and retry O(1) index
+		if let Ok(canonical_target) = target.canonicalize() {
+			if let Some(ids) = tree.get_ids_normalized(&canonical_target) {
 				if let Some(&id) = ids.first() {
 					return Some(id);
-				}
-			}
-			if let (Some(ref c_target), Ok(c_path)) = (&canonical_target, path.canonicalize()) {
-				if c_target == &c_path {
-					if let Some(&id) = ids.first() {
-						return Some(id);
-					}
 				}
 			}
 		}
@@ -381,6 +854,43 @@ impl Core {
 
 		walk(&tree, tree.root_ref(), "", &workspace_dir, &mut out);
 		out
+	}
+
+	/// Collects SHA-256 verification entries ONLY for scripts touched in `changes`
+	/// so incremental pushes avoid re-hashing/re-compiling the entire project.
+	pub fn collect_changes_script_hashes(&self, changes: &Changes) -> Vec<crate::server::VerifySyncEntry> {
+		use std::collections::HashSet;
+
+		fn collect_snap_ids(snap: &Snapshot, ids: &mut HashSet<Ref>) {
+			if util::is_script(&snap.class) {
+				ids.insert(snap.id);
+			}
+			for child in &snap.children {
+				collect_snap_ids(child, ids);
+			}
+		}
+
+		let mut touched = HashSet::new();
+		for added in &changes.additions {
+			if util::is_script(&added.class) {
+				touched.insert(added.id);
+			}
+			for child in &added.children {
+				collect_snap_ids(child, &mut touched);
+			}
+		}
+		for updated in &changes.updates {
+			touched.insert(updated.id);
+		}
+
+		if touched.is_empty() {
+			return Vec::new();
+		}
+
+		self.collect_script_hashes()
+			.into_iter()
+			.filter(|entry| touched.contains(&entry.id))
+			.collect()
 	}
 
 	/// Collects all Luau script sources present in a `Changes` batch so Studio can
@@ -676,6 +1186,176 @@ fn validate_tree_walk(tree: &Tree, id: Ref, issues: &mut Vec<SyntaxIssue>) {
 
 	for &child in instance.children() {
 		validate_tree_walk(tree, child, issues);
+	}
+}
+
+fn lint_tree_walk(
+	tree: &Tree,
+	id: Ref,
+	workspace_dir: &Path,
+	warnings: &mut Vec<crate::luau_check::LintWarning>,
+	req_graph: &mut HashMap<Ref, Vec<(Ref, usize, Option<String>)>>,
+) {
+	let Some(inst) = tree.get_instance(id) else {
+		return;
+	};
+
+	if util::is_script(&inst.class) {
+		if let Some(Variant::String(source)) = inst.properties.get(&ustr("Source")) {
+			let file = tree.get_meta(id).and_then(|m| {
+				m.source.paths().first().map(|p| {
+					p.strip_prefix(workspace_dir)
+						.unwrap_or(p)
+						.to_string_lossy()
+						.replace('\\', "/")
+				})
+			});
+			let is_client = inst.class == "LocalScript";
+			let is_server = inst.class == "Script";
+			warnings.extend(luau_check::lint_luau_source_with_role(
+				source,
+				file.as_deref(),
+				is_client,
+				is_server,
+			));
+
+			for req in luau_check::extract_static_requires(source) {
+				let mut cur = if req.root_is_script { id } else { tree.root_ref() };
+				let mut missing_seg: Option<&str> = None;
+				let mut resolved_ok = true;
+
+				for seg in &req.segments {
+					if seg == "Parent" {
+						let Some(cur_inst) = tree.get_instance(cur) else {
+							missing_seg = None;
+							resolved_ok = false;
+							break;
+						};
+						let parent = cur_inst.parent();
+						if parent.is_none() || parent == tree.root_ref() {
+							missing_seg = None;
+							resolved_ok = false;
+							break;
+						}
+						cur = parent;
+						continue;
+					}
+
+					let Some(cur_inst) = tree.get_instance(cur) else {
+						resolved_ok = false;
+						break;
+					};
+					let found = cur_inst.children().iter().copied().find(|&child_id| {
+						tree.get_instance(child_id)
+							.is_some_and(|c| c.name == *seg)
+					});
+					if let Some(next_id) = found {
+						cur = next_id;
+					} else {
+						resolved_ok = false;
+						let is_disk_managed = tree
+							.get_meta(cur)
+							.is_some_and(|m| !m.source.paths().is_empty());
+						if is_disk_managed {
+							missing_seg = Some(seg.as_str());
+						}
+						break;
+					}
+				}
+
+				if resolved_ok && cur != id {
+					req_graph.entry(id).or_default().push((cur, req.line, file.clone()));
+				} else if let Some(seg) = missing_seg {
+					warnings.push(crate::luau_check::LintWarning {
+						file: file.clone(),
+						line: req.line,
+						rule: String::from("unresolved-require"),
+						message: format!(
+							"Static require '{}' references missing child '{}' not found in project tree",
+							req.raw, seg
+						),
+					});
+				}
+			}
+		}
+	}
+
+	for &child in inst.children() {
+		lint_tree_walk(tree, child, workspace_dir, warnings, req_graph);
+	}
+}
+
+fn detect_require_cycles(
+	tree: &Tree,
+	graph: &HashMap<Ref, Vec<(Ref, usize, Option<String>)>>,
+	workspace_dir: &Path,
+	warnings: &mut Vec<crate::luau_check::LintWarning>,
+) {
+	let mut state: HashMap<Ref, u8> = HashMap::new();
+	let mut stack: Vec<Ref> = Vec::new();
+	let mut reported: std::collections::HashSet<(Ref, Ref)> = std::collections::HashSet::new();
+
+	#[allow(clippy::too_many_arguments)]
+	fn dfs(
+		u: Ref,
+		tree: &Tree,
+		graph: &HashMap<Ref, Vec<(Ref, usize, Option<String>)>>,
+		workspace_dir: &Path,
+		state: &mut HashMap<Ref, u8>,
+		stack: &mut Vec<Ref>,
+		reported: &mut std::collections::HashSet<(Ref, Ref)>,
+		warnings: &mut Vec<crate::luau_check::LintWarning>,
+	) {
+		state.insert(u, 1);
+		stack.push(u);
+		if let Some(edges) = graph.get(&u) {
+			for (v, line, file) in edges {
+				match state.get(v).copied().unwrap_or(0) {
+					0 => dfs(*v, tree, graph, workspace_dir, state, stack, reported, warnings),
+					1 => {
+						if reported.insert((u, *v)) {
+							let cycle_names: Vec<String> = stack
+								.iter()
+								.skip_while(|&&node| node != *v)
+								.chain(std::iter::once(v))
+								.map(|&node| {
+									tree.get_instance(node)
+										.map(|i| i.name.clone())
+										.unwrap_or_else(|| String::from("?"))
+								})
+								.collect();
+							let file_hint = file.clone().or_else(|| {
+								tree.get_meta(u).and_then(|m| {
+									m.source.paths().first().map(|p| {
+										p.strip_prefix(workspace_dir)
+											.unwrap_or(p)
+											.to_string_lossy()
+											.replace('\\', "/")
+									})
+								})
+							});
+							warnings.push(crate::luau_check::LintWarning {
+								file: file_hint,
+								line: *line,
+								rule: String::from("require-cycle"),
+								message: format!("Circular require detected: {}", cycle_names.join(" -> ")),
+							});
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		stack.pop();
+		state.insert(u, 2);
+	}
+
+	let mut roots: Vec<Ref> = graph.keys().copied().collect();
+	roots.sort_by_key(|r| tree.get_instance(*r).map(|i| i.name.clone()).unwrap_or_default());
+	for node in roots {
+		if state.get(&node).copied().unwrap_or(0) == 0 {
+			dfs(node, tree, graph, workspace_dir, &mut state, &mut stack, &mut reported, warnings);
+		}
 	}
 }
 

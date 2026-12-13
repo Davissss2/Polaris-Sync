@@ -60,6 +60,7 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 
 	let details = ProjectDetails::from_project(&core.project(), &core.tree())
 		.with_scripts_only(core.scripts_only())
+		.with_live_only(core.live_only())
 		.with_occupancy(occupied, connected_client)
 		.with_plugin_target(plugin_target::read_active_for(
 			req_place_id,

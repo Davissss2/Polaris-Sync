@@ -19,6 +19,24 @@ pub struct SyntaxIssue {
 	pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LintWarning {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub file: Option<String>,
+	pub line: usize,
+	pub rule: String,
+	pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticRequire {
+	pub line: usize,
+	pub root_is_script: bool,
+	pub segments: Vec<String>,
+	pub raw: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {
 	Ident(String),
@@ -71,6 +89,9 @@ pub fn validate_luau(source: &str, file: Option<&str>) -> Vec<SyntaxIssue> {
 	}
 
 	check_structure(&tokens, file, &mut issues);
+	if issues.is_empty() {
+		check_local_register_limit(&tokens, file, &mut issues);
+	}
 	issues
 }
 
@@ -1106,6 +1127,544 @@ fn check_structure(tokens: &[Token], file: Option<&str>, issues: &mut Vec<Syntax
 	}
 }
 
+/// Checks Roblox Luau's hard bytecode limit of 200 simultaneous local registers per function scope.
+fn check_local_register_limit(tokens: &[Token], file: Option<&str>, issues: &mut Vec<SyntaxIssue>) {
+	struct FuncScope {
+		active_locals: usize,
+		blocks: Vec<usize>,
+		reported: bool,
+	}
+
+	const MAX_LOCALS: usize = 200;
+
+	let mut funcs = vec![FuncScope {
+		active_locals: 0,
+		blocks: Vec::new(),
+		reported: false,
+	}];
+
+	let mut i = 0;
+	let len = tokens.len();
+
+	while i < len {
+		let tok = &tokens[i];
+		let prev = if i > 0 { Some(&tokens[i - 1]) } else { None };
+
+		if is_field_access_prev(prev) {
+			i += 1;
+			continue;
+		}
+
+		if let TokenKind::Ident(ref kw) = tok.kind {
+			match kw.as_str() {
+				"function" => {
+					let mut params = 0usize;
+					// Skip optional function name / method name until '('
+					let mut j = i + 1;
+					while j < len && !matches!(tokens[j].kind, TokenKind::LParen) {
+						if matches!(tokens[j].kind, TokenKind::Ident(ref s) if s == "end") {
+							break;
+						}
+						if matches!(tokens[j].kind, TokenKind::Symbol(ref s) if s == ":") {
+							// Method definition `function Foo:bar(...)` has implicit `self` local
+							params += 1;
+						}
+						j += 1;
+					}
+					if j < len && matches!(tokens[j].kind, TokenKind::LParen) {
+						let mut depth = 1usize;
+						j += 1;
+						let mut expect_param = true;
+						while j < len && depth > 0 {
+							match &tokens[j].kind {
+								TokenKind::LParen => depth += 1,
+								TokenKind::RParen => depth -= 1,
+								TokenKind::Symbol(s) if s == "," && depth == 1 => {
+									expect_param = true;
+								}
+								TokenKind::Ident(_) if depth == 1 && expect_param => {
+									params += 1;
+									expect_param = false;
+								}
+								_ => {}
+							}
+							j += 1;
+						}
+					}
+					funcs.push(FuncScope {
+						active_locals: params,
+						blocks: Vec::new(),
+						reported: false,
+					});
+					i += 1;
+					continue;
+				}
+				"local" => {
+					if let Some(next) = tokens.get(i + 1) {
+						let added = if matches!(&next.kind, TokenKind::Ident(s) if s == "function") {
+							1
+						} else {
+							let mut count = 0usize;
+							let mut j = i + 1;
+							let mut expect_name = true;
+							let mut paren_depth = 0usize;
+							let mut brace_depth = 0usize;
+							while j < len {
+								match &tokens[j].kind {
+									TokenKind::Symbol(s) if s == "=" && paren_depth == 0 && brace_depth == 0 => break,
+									TokenKind::LParen => paren_depth += 1,
+									TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+									TokenKind::LBrace => brace_depth += 1,
+									TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+									TokenKind::Symbol(s) if s == "," && paren_depth == 0 && brace_depth == 0 => {
+										expect_name = true;
+									}
+									TokenKind::Ident(name) if paren_depth == 0 && brace_depth == 0 && expect_name => {
+										// Stop if a new statement keyword started on a later line
+										if count > 0
+											&& matches!(
+												name.as_str(),
+												"local" | "if" | "for" | "while" | "repeat" | "return" | "end" | "function" | "do"
+											) {
+											break;
+										}
+										count += 1;
+										expect_name = false;
+									}
+									_ => {
+										// End of bare `local x` declaration if a new line starts without ',' or ':'
+										if count > 0 && paren_depth == 0 && brace_depth == 0 && !expect_name {
+											if let Some(prev_tok) = tokens.get(j - 1) {
+												if tokens[j].line > prev_tok.line
+													&& !matches!(&tokens[j].kind, TokenKind::Symbol(s) if s == "=" || s == "," || s == ":")
+												{
+													break;
+												}
+											}
+										}
+									}
+								}
+								j += 1;
+							}
+							count.max(1)
+						};
+						if let Some(scope) = funcs.last_mut() {
+							scope.active_locals += added;
+							if scope.active_locals > MAX_LOCALS && !scope.reported {
+								scope.reported = true;
+								push_issue(
+									issues,
+									file,
+									tok.line,
+									tok.col,
+									format!(
+										"Function exceeds Roblox Luau limit of {MAX_LOCALS} local registers ({} active locals)",
+										scope.active_locals
+									),
+								);
+							}
+						}
+					}
+				}
+				"if" => {
+					if !is_value_or_expr_start_prev(prev, false) {
+						if let Some(scope) = funcs.last_mut() {
+							scope.blocks.push(scope.active_locals);
+						}
+					}
+				}
+				"for" => {
+					if let Some(scope) = funcs.last_mut() {
+						scope.blocks.push(scope.active_locals);
+						// Count loop variables before `=` or `in`
+						let mut vars = 0usize;
+						let mut j = i + 1;
+						let mut expect_name = true;
+						while j < len {
+							match &tokens[j].kind {
+								TokenKind::Symbol(s) if s == "=" => break,
+								TokenKind::Ident(s) if s == "in" || s == "do" => break,
+								TokenKind::Symbol(s) if s == "," => expect_name = true,
+								TokenKind::Ident(_) if expect_name => {
+									vars += 1;
+									expect_name = false;
+								}
+								_ => {}
+							}
+							j += 1;
+						}
+						scope.active_locals += vars.max(1);
+					}
+				}
+				"while" | "repeat" => {
+					if let Some(scope) = funcs.last_mut() {
+						scope.blocks.push(scope.active_locals);
+					}
+				}
+				"do" => {
+					// Bare `do ... end` block (not `for/while ... do`)
+					// Only push when `do` opens a standalone block (prev is statement boundary/newline)
+					let is_standalone_do = prev.is_none()
+						|| prev.is_some_and(|p| {
+							p.line < tok.line
+								|| matches!(
+									&p.kind,
+									TokenKind::Symbol(s) if s == ";"
+								) || matches!(
+									&p.kind,
+									TokenKind::Ident(s) if matches!(s.as_str(), "then" | "else" | "do" | "repeat")
+								)
+						});
+					if is_standalone_do {
+						if let Some(scope) = funcs.last_mut() {
+							scope.blocks.push(scope.active_locals);
+						}
+					}
+				}
+				"end" | "until" => {
+					if let Some(scope) = funcs.last_mut() {
+						if let Some(saved) = scope.blocks.pop() {
+							scope.active_locals = saved;
+						} else if kw == "end" && funcs.len() > 1 {
+							funcs.pop();
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+
+		i += 1;
+	}
+}
+
+/// Runs fast offline Roblox-specific lint checks (non-blocking warnings):
+/// - Client scripts (`*.client.luau` / `LocalScript`) referencing `ServerStorage` or `ServerScriptService`.
+/// - Server scripts (`*.server.luau` / `Script`) referencing `LocalPlayer`, `UserInputService`, `ContextActionService`, or `RenderStepped`.
+/// - Deprecated legacy APIs (`wait(`, `spawn(`, `delay(`, `BodyVelocity`/`BodyPosition`/`BodyGyro`).
+/// - Unbounded `while true do` loops missing `wait`/`break`/`return`/`yield`.
+pub fn lint_luau_source(source: &str, file: Option<&str>, is_client: bool) -> Vec<LintWarning> {
+	let is_server = file.is_some_and(|f| {
+		let lower = f.to_ascii_lowercase();
+		lower.ends_with(".server.luau") || lower.ends_with(".server.lua")
+	});
+	lint_luau_source_with_role(source, file, is_client, is_server)
+}
+
+fn has_bare_call(line: &str, name: &str) -> bool {
+	let needle = format!("{name}(");
+	let mut from = 0usize;
+	while let Some(rel) = line[from..].find(&needle) {
+		let pos = from + rel;
+		if pos == 0 {
+			return true;
+		}
+		let prev = line.as_bytes()[pos - 1];
+		if !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' || prev == b':') {
+			return true;
+		}
+		from = pos + needle.len();
+	}
+	false
+}
+
+pub fn lint_luau_source_with_role(
+	source: &str,
+	file: Option<&str>,
+	is_client: bool,
+	is_server: bool,
+) -> Vec<LintWarning> {
+	let mut warnings = Vec::new();
+	let is_client_file = is_client
+		|| file.is_some_and(|f| {
+			let lower = f.to_ascii_lowercase();
+			lower.ends_with(".client.luau") || lower.ends_with(".client.lua")
+		});
+	let is_server_file = is_server
+		|| file.is_some_and(|f| {
+			let lower = f.to_ascii_lowercase();
+			lower.ends_with(".server.luau") || lower.ends_with(".server.lua")
+		});
+
+	let mut clean_lines: Vec<(usize, String)> = Vec::new();
+	let mut in_block_comment = false;
+	let mut deprecated_reported = 0usize;
+
+	for (idx, raw_line) in source.lines().enumerate() {
+		let line_no = idx + 1;
+		let line = if in_block_comment {
+			if let Some(pos) = raw_line.find("]]") {
+				in_block_comment = false;
+				&raw_line[pos + 2..]
+			} else {
+				continue;
+			}
+		} else {
+			raw_line
+		};
+
+		let trimmed = line.trim_start();
+		if trimmed.starts_with("--[[") {
+			if !trimmed.contains("]]") {
+				in_block_comment = true;
+			}
+			continue;
+		}
+		// Strip single-line comment outside strings (approximate, fast)
+		let code_part = line.split("--").next().unwrap_or(line);
+		if code_part.trim().is_empty() {
+			continue;
+		}
+		clean_lines.push((line_no, code_part.to_owned()));
+
+		if is_client_file {
+			for service in ["ServerStorage", "ServerScriptService"] {
+				let has_get_service = code_part.contains(&format!("GetService(\"{service}\")"))
+					|| code_part.contains(&format!("GetService('{service}')"));
+				let has_dot_access = code_part.contains(&format!("game.{service}"));
+				if has_get_service || has_dot_access {
+					warnings.push(LintWarning {
+						file: file.map(str::to_owned),
+						line: line_no,
+						rule: String::from("client-server-service"),
+						message: format!(
+							"Client script references server-only service '{service}' (not replicated to clients)"
+						),
+					});
+				}
+			}
+		}
+
+		if is_server_file {
+			for (pattern, desc) in [
+				("LocalPlayer", "Players.LocalPlayer is always nil on the server"),
+				("UserInputService", "UserInputService only works on the client"),
+				("ContextActionService", "ContextActionService only works on the client"),
+				("RenderStepped", "RunService.RenderStepped only fires on the client (use Heartbeat)"),
+			] {
+				if code_part.contains(pattern) {
+					warnings.push(LintWarning {
+						file: file.map(str::to_owned),
+						line: line_no,
+						rule: String::from("server-client-only"),
+						message: format!("Server script uses '{pattern}': {desc}"),
+					});
+				}
+			}
+		}
+
+		if deprecated_reported < 5 {
+			for (legacy, modern) in [
+				("wait", "task.wait"),
+				("spawn", "task.spawn"),
+				("delay", "task.delay"),
+			] {
+				if has_bare_call(code_part, legacy) {
+					deprecated_reported += 1;
+					warnings.push(LintWarning {
+						file: file.map(str::to_owned),
+						line: line_no,
+						rule: String::from("deprecated-api"),
+						message: format!("Legacy '{legacy}()' is deprecated; prefer '{modern}()'"),
+					});
+					break;
+				}
+			}
+			for legacy_mover in ["\"BodyVelocity\"", "'BodyVelocity'", "\"BodyPosition\"", "'BodyPosition'", "\"BodyGyro\"", "'BodyGyro'"] {
+				if code_part.contains(legacy_mover) {
+					deprecated_reported += 1;
+					warnings.push(LintWarning {
+						file: file.map(str::to_owned),
+						line: line_no,
+						rule: String::from("deprecated-api"),
+						message: format!(
+							"Legacy BodyMover {legacy_mover} is deprecated; prefer LinearVelocity/AlignPosition/AlignOrientation"
+						),
+					});
+					break;
+				}
+			}
+		}
+	}
+
+	// Detect `while true do` loops with no yield or exit inside their body
+	let mut i = 0usize;
+	while i < clean_lines.len() {
+		let (loop_line, ref text) = clean_lines[i];
+		let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+		if compact.contains("while true do") {
+			let mut depth = 1i32;
+			let mut has_escape_or_yield = false;
+			let mut j = i + 1;
+			while j < clean_lines.len() && depth > 0 {
+				let body_line = &clean_lines[j].1;
+				if body_line.contains("wait")
+					|| body_line.contains("Wait(")
+					|| body_line.contains("break")
+					|| body_line.contains("return")
+					|| body_line.contains("yield")
+				{
+					has_escape_or_yield = true;
+				}
+				for tok in body_line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+					match tok {
+						"do" | "then" | "function" => depth += 1,
+						"end" => depth -= 1,
+						_ => {}
+					}
+				}
+				j += 1;
+			}
+			if depth <= 0 && !has_escape_or_yield {
+				warnings.push(LintWarning {
+					file: file.map(str::to_owned),
+					line: loop_line,
+					rule: String::from("unbounded-loop"),
+					message: String::from(
+						"`while true do` loop has no task.wait()/Wait()/break/return and will freeze Studio",
+					),
+				});
+			}
+		}
+		i += 1;
+	}
+
+	warnings
+}
+
+/// Extracts simple static `require(...)` chains like `require(script.Parent.Foo)`
+/// or `require(game:GetService("ReplicatedStorage").Shared.Config)` for tree validation.
+pub fn extract_static_requires(source: &str) -> Vec<StaticRequire> {
+	let mut out = Vec::new();
+	let mut in_block_comment = false;
+
+	for (idx, raw_line) in source.lines().enumerate() {
+		let line_no = idx + 1;
+		let line = if in_block_comment {
+			if let Some(pos) = raw_line.find("]]") {
+				in_block_comment = false;
+				&raw_line[pos + 2..]
+			} else {
+				continue;
+			}
+		} else {
+			raw_line
+		};
+
+		let trimmed = line.trim_start();
+		if trimmed.starts_with("--[[") {
+			if !trimmed.contains("]]") {
+				in_block_comment = true;
+			}
+			continue;
+		}
+		let code_part = line.split("--").next().unwrap_or(line);
+
+		let mut search_from = 0usize;
+		while let Some(rel) = code_part[search_from..].find("require(") {
+			let start = search_from + rel;
+			// Ensure `require(` isn't part of another identifier like `my_require(`
+			if start > 0 {
+				let prev_b = code_part.as_bytes()[start - 1];
+				if prev_b.is_ascii_alphanumeric() || prev_b == b'_' || prev_b == b'.' || prev_b == b':' {
+					search_from = start + 8;
+					continue;
+				}
+			}
+
+			let arg_start = start + 8;
+			let bytes = code_part.as_bytes();
+			let mut depth = 1usize;
+			let mut pos = arg_start;
+			while pos < bytes.len() && depth > 0 {
+				match bytes[pos] {
+					b'(' => depth += 1,
+					b')' => depth -= 1,
+					_ => {}
+				}
+				pos += 1;
+			}
+			if depth != 0 {
+				break;
+			}
+			let inner = code_part[arg_start..pos - 1].trim();
+			search_from = pos;
+
+			if let Some(parsed) = parse_static_require_expr(inner, line_no) {
+				out.push(parsed);
+			}
+		}
+	}
+
+	out
+}
+
+fn parse_static_require_expr(expr: &str, line: usize) -> Option<StaticRequire> {
+	// Reject dynamic expressions (WaitForChild, FindFirstChild, indexing, calls other than GetService)
+	if expr.contains('[') || expr.contains("WaitForChild") || expr.contains("FindFirstChild") || expr.contains(' ') {
+		return None;
+	}
+
+	let is_ident = |s: &str| {
+		!s.is_empty()
+			&& s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+			&& !s.as_bytes()[0].is_ascii_digit()
+	};
+
+	if let Some(rest) = expr.strip_prefix("script.") {
+		let segments: Vec<String> = rest.split('.').map(str::to_owned).collect();
+		if !segments.is_empty() && segments.iter().all(|s| is_ident(s)) {
+			return Some(StaticRequire {
+				line,
+				root_is_script: true,
+				segments,
+				raw: expr.to_owned(),
+			});
+		}
+		return None;
+	}
+
+	if let Some(rest) = expr.strip_prefix("game.") {
+		let segments: Vec<String> = rest.split('.').map(str::to_owned).collect();
+		if segments.len() >= 2 && segments.iter().all(|s| is_ident(s)) {
+			return Some(StaticRequire {
+				line,
+				root_is_script: false,
+				segments,
+				raw: expr.to_owned(),
+			});
+		}
+		return None;
+	}
+
+	if let Some(after) = expr.strip_prefix("game:GetService(") {
+		let close = after.find(").")?;
+		let svc_quoted = &after[..close];
+		let svc = svc_quoted
+			.strip_prefix('"')
+			.and_then(|s| s.strip_suffix('"'))
+			.or_else(|| svc_quoted.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+		let rest = &after[close + 2..];
+		let mut segments = vec![svc.to_owned()];
+		for part in rest.split('.') {
+			if !is_ident(part) {
+				return None;
+			}
+			segments.push(part.to_owned());
+		}
+		if segments.len() >= 2 && is_ident(svc) {
+			return Some(StaticRequire {
+				line,
+				root_is_script: false,
+				segments,
+				raw: expr.to_owned(),
+			});
+		}
+	}
+
+	None
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1147,7 +1706,8 @@ return greet
 
 	#[test]
 	fn catches_unterminated_string() {
-		let issues = validate_luau("local s = \"oops\nreturn s", None);
+		let src = "local s = \"oops\nreturn s";
+		let issues = validate_luau(src, None);
 		assert_eq!(issues.len(), 1);
 		assert!(issues[0].message.contains("Unterminated string"));
 	}
@@ -1157,5 +1717,69 @@ return greet
 		let issues = validate_luau("local x = ({1, 2)}\n", None);
 		assert!(!issues.is_empty());
 		assert!(issues[0].message.contains("Mismatched delimiter"));
+	}
+
+	#[test]
+	fn catches_over_200_local_registers_offline() {
+		let mut src = String::from("local function huge()\n");
+		for i in 1..=205 {
+			src.push_str(&format!("\tlocal v{i} = {i}\n"));
+		}
+		src.push_str("end\n");
+		let issues = validate_luau(&src, Some("Huge.luau"));
+		assert!(
+			issues.iter().any(|i| i.message.contains("200 local registers")),
+			"expected 200-local error, got: {issues:?}"
+		);
+
+		// Scoped blocks reuse registers, so 220 locals in separate `do ... end` blocks must pass!
+		let mut scoped = String::from("local function okScoped()\n");
+		for i in 1..=220 {
+			scoped.push_str(&format!("\tdo local v{i} = {i} end\n"));
+		}
+		scoped.push_str("end\n");
+		let scoped_issues = validate_luau(&scoped, Some("Scoped.luau"));
+		assert!(scoped_issues.is_empty(), "unexpected issues: {scoped_issues:?}");
+	}
+
+	#[test]
+	fn lints_client_server_service_and_extracts_static_requires() {
+		let src = r#"
+local ss = game:GetService("ServerStorage")
+local a = require(script.Parent.Util)
+local b = require(game:GetService("ReplicatedStorage").Shared.Config)
+"#;
+		let warnings = lint_luau_source(src, Some("src/Client/Bad.client.luau"), false);
+		assert_eq!(warnings.len(), 1);
+		assert_eq!(warnings[0].rule, "client-server-service");
+
+		let reqs = extract_static_requires(src);
+		assert_eq!(reqs.len(), 2);
+		assert!(reqs[0].root_is_script);
+		assert_eq!(reqs[0].segments, vec!["Parent", "Util"]);
+		assert!(!reqs[1].root_is_script);
+		assert_eq!(reqs[1].segments, vec!["ReplicatedStorage", "Shared", "Config"]);
+	}
+
+	#[test]
+	fn lints_server_client_apis_deprecated_and_unbounded_loops() {
+		let src = r#"
+local uis = game:GetService("UserInputService")
+local lp = game.Players.LocalPlayer
+wait(0.5)
+while true do
+	local x = 1 + 1
+end
+"#;
+		let warnings = lint_luau_source(src, Some("src/Server/Bad.server.luau"), false);
+		assert!(warnings.iter().any(|w| w.rule == "server-client-only" && w.message.contains("UserInputService")));
+		assert!(warnings.iter().any(|w| w.rule == "server-client-only" && w.message.contains("LocalPlayer")));
+		assert!(warnings.iter().any(|w| w.rule == "deprecated-api" && w.message.contains("wait()")));
+		assert!(warnings.iter().any(|w| w.rule == "unbounded-loop"));
+
+		// Safe loop with task.wait must NOT trigger unbounded-loop or deprecated-api
+		let good = "while true do\n\ttask.wait(1)\nend\n";
+		let good_w = lint_luau_source(good, Some("src/Server/Good.server.luau"), false);
+		assert!(good_w.is_empty(), "expected no warnings, got: {good_w:?}");
 	}
 }

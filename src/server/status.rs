@@ -37,6 +37,8 @@ struct Status {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	bound_place_ids: Vec<u64>,
 	scripts_only: bool,
+	#[serde(default)]
+	live_only: bool,
 	validate_luau: bool,
 	unsynced_changes: usize,
 	pending_playtest_changes: usize,
@@ -104,6 +106,7 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 		bound_game_id,
 		bound_place_ids,
 		scripts_only,
+		live_only: core.live_only(),
 		validate_luau,
 		unsynced_changes,
 		pending_playtest_changes,

@@ -12,7 +12,9 @@ local Log = require(Polaris.Log)
 type Watcher = typeof(setmetatable(
 	{} :: {
 		isActive: boolean,
+		scriptsOnly: boolean,
 		connections: { [Instance]: { RBXScriptConnection } },
+		rootConnections: { RBXScriptConnection },
 		tagConnections: { [string | CollectionService]: { RBXScriptConnection } },
 		editorConnection: RBXScriptConnection?,
 		signal: Signal.Signal,
@@ -23,6 +25,7 @@ type Watcher = typeof(setmetatable(
 type WatcherImpl = {
 	__index: WatcherImpl,
 	new: () -> Watcher,
+	setScriptsOnly: (self: Watcher, enabled: boolean) -> (),
 	start: (self: Watcher, rootInstances: { Instance }) -> (),
 	stop: (self: Watcher) -> (),
 	listen: (self: Watcher) -> Types.WatcherEvent,
@@ -35,26 +38,67 @@ type WatcherImpl = {
 	__onRemoved: (self: Watcher, instance: Instance) -> (),
 }
 
+local IGNORED_PROPERTIES: { [string]: boolean } = {
+	Parent = true,
+	ClassName = true,
+	AssemblyLinearVelocity = true,
+	AssemblyAngularVelocity = true,
+	AssemblyCenterOfMass = true,
+	AssemblyMass = true,
+	AssemblyRootPart = true,
+	Velocity = true,
+	RotVelocity = true,
+	ResizeIncrement = true,
+}
+
 local Watcher: WatcherImpl = {} :: WatcherImpl
 Watcher.__index = Watcher
 
 function Watcher.new()
 	return setmetatable({
 		isActive = false,
+		scriptsOnly = false,
 		connections = {},
+		rootConnections = {},
 		tagConnections = {},
 		editorConnection = nil,
 		signal = Signal.new(),
 	}, Watcher)
 end
 
+function Watcher:setScriptsOnly(enabled: boolean)
+	self.scriptsOnly = enabled == true
+end
+
 function Watcher:start(rootInstances)
-	Log.trace("Starting watcher..")
+	Log.trace("Starting watcher.. (scriptsOnly =", self.scriptsOnly, ")")
 
 	self.isActive = true
 
-	for _, instance in rootInstances do
-		self:__connectEvents(instance)
+	for _, root in rootInstances do
+		self:__connectEvents(root)
+
+		table.insert(
+			self.rootConnections,
+			root.DescendantAdded:Connect(function(descendant)
+				self:__onAdded(descendant)
+			end)
+		)
+		table.insert(
+			self.rootConnections,
+			root.DescendantRemoving:Connect(function(descendant)
+				self:__onRemoved(descendant)
+			end)
+		)
+
+		local scanned = 0
+		for _, desc in root:GetDescendants() do
+			scanned += 1
+			if scanned % 1500 == 0 then
+				task.wait()
+			end
+			self:__connectEvents(desc)
+		end
 	end
 
 	-- In Team Create, editing a script updates the ScriptEditorService draft
@@ -75,27 +119,29 @@ function Watcher:start(rootInstances)
 		end)
 	end)
 
-	local tagConnections = {}
+	if not self.scriptsOnly then
+		local tagConnections = {}
 
-	table.insert(
-		tagConnections,
-		CollectionService.TagAdded:Connect(function(tag)
-			self:__watchTag(tag)
+		table.insert(
+			tagConnections,
+			CollectionService.TagAdded:Connect(function(tag)
+				self:__watchTag(tag)
 
-			for _, instance in CollectionService:GetTagged(tag) do
-				self:__onChanged(instance, "Tags")
-			end
-		end)
-	)
+				for _, instance in CollectionService:GetTagged(tag) do
+					self:__onChanged(instance, "Tags")
+				end
+			end)
+		)
 
-	table.insert(
-		tagConnections,
-		CollectionService.TagRemoved:Connect(function(tag)
-			self:__unwatchTag(tag)
-		end)
-	)
+		table.insert(
+			tagConnections,
+			CollectionService.TagRemoved:Connect(function(tag)
+				self:__unwatchTag(tag)
+			end)
+		)
 
-	self.tagConnections[CollectionService] = tagConnections
+		self.tagConnections[CollectionService] = tagConnections
+	end
 end
 
 function Watcher:stop()
@@ -104,6 +150,10 @@ function Watcher:stop()
 	if self.editorConnection then
 		self.editorConnection:Disconnect()
 		self.editorConnection = nil
+	end
+
+	for _, conn in self.rootConnections do
+		conn:Disconnect()
 	end
 
 	for _, connections in self.connections do
@@ -119,6 +169,7 @@ function Watcher:stop()
 	end
 
 	self.isActive = false
+	self.rootConnections = {}
 	self.connections = {}
 	self.tagConnections = {}
 end
@@ -139,8 +190,14 @@ function Watcher:listen()
 end
 
 function Watcher:__connectEvents(instance)
-	if instance == workspace.CurrentCamera then
+	if instance == workspace.CurrentCamera or self.connections[instance] then
 		return
+	end
+
+	if self.scriptsOnly then
+		if not instance:IsA("LuaSourceContainer") and not instance:IsA("Folder") and not instance:IsA("Configuration") then
+			return
+		end
 	end
 
 	local connections = {}
@@ -148,43 +205,27 @@ function Watcher:__connectEvents(instance)
 
 	table.insert(
 		connections,
-		instance.ChildAdded:Connect(function(child)
-			self:__onAdded(child)
-		end)
-	)
-
-	table.insert(
-		connections,
-		instance.ChildRemoved:Connect(function(child)
-			self:__onRemoved(child)
-		end)
-	)
-
-	table.insert(
-		connections,
 		instance.Changed:Connect(function(property)
-			if property ~= "Parent" then
+			if not IGNORED_PROPERTIES[property] then
 				self:__onChanged(instance, isValue and "Value" or property)
 			end
 		end)
 	)
 
-	table.insert(
-		connections,
-		instance.AttributeChanged:Connect(function(_attribute)
-			self:__onChanged(instance, "Attributes")
-		end)
-	)
+	if not self.scriptsOnly then
+		table.insert(
+			connections,
+			instance.AttributeChanged:Connect(function(_attribute)
+				self:__onChanged(instance, "Attributes")
+			end)
+		)
 
-	for _, tag in instance:GetTags() do
-		self:__watchTag(tag)
+		for _, tag in instance:GetTags() do
+			self:__watchTag(tag)
+		end
 	end
 
 	self.connections[instance] = connections
-
-	for _, child in instance:GetChildren() do
-		self:__connectEvents(child)
-	end
 end
 
 function Watcher:__watchTag(tag)
@@ -224,6 +265,10 @@ function Watcher:__unwatchTag(tag)
 end
 
 function Watcher:__onAdded(instance)
+	if self.scriptsOnly and not instance:IsA("LuaSourceContainer") and not instance:IsA("Folder") then
+		return
+	end
+
 	self:__connectEvents(instance)
 
 	self.signal:Fire({
@@ -249,6 +294,10 @@ function Watcher:__onRemoved(instance)
 		end
 
 		self.connections[instance] = nil
+	end
+
+	if self.scriptsOnly and not instance:IsA("LuaSourceContainer") and not instance:IsA("Folder") then
+		return
 	end
 
 	self.signal:Fire({

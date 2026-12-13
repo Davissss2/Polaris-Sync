@@ -9,6 +9,7 @@ use reqwest::{
 use serde::Deserialize;
 use std::{
 	path::{Path, PathBuf},
+	sync::OnceLock,
 	time::Duration,
 };
 
@@ -85,8 +86,25 @@ pub fn resolve_target(
 	bail!("No running Polaris session found. Start one with `polaris serve`.")
 }
 
+static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+/// Shared keep-alive HTTP client reused across CLI and MCP calls to avoid
+/// rebuilding TLS/connection pools on every request.
+pub fn shared_client() -> &'static Client {
+	SHARED_HTTP_CLIENT.get_or_init(|| {
+		Client::builder()
+			.connect_timeout(Duration::from_secs(2))
+			.pool_idle_timeout(Duration::from_secs(60))
+			.build()
+			.expect("failed to build shared HTTP client")
+	})
+}
+
 pub fn http_client(timeout_ms: u64) -> Result<Client> {
-	Ok(Client::builder().timeout(Duration::from_millis(timeout_ms)).build()?)
+	Ok(Client::builder()
+		.connect_timeout(Duration::from_secs(2))
+		.timeout(Duration::from_millis(timeout_ms))
+		.build()?)
 }
 
 pub fn with_headers(req: RequestBuilder, target: &TargetSession) -> RequestBuilder {
@@ -98,6 +116,10 @@ pub fn with_headers(req: RequestBuilder, target: &TargetSession) -> RequestBuild
 		req = req.header("X-Polaris-Project", project);
 	}
 	req
+}
+
+pub fn with_headers_timeout(req: RequestBuilder, target: &TargetSession, timeout_ms: u64) -> RequestBuilder {
+	with_headers(req, target).timeout(Duration::from_millis(timeout_ms))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,6 +158,8 @@ pub struct DaemonStatus {
 	#[serde(default)]
 	pub scripts_only: bool,
 	#[serde(default)]
+	pub live_only: bool,
+	#[serde(default)]
 	pub validate_luau: bool,
 	#[serde(default)]
 	pub unsynced_changes: usize,
@@ -154,8 +178,8 @@ fn default_edit() -> String {
 }
 
 pub fn fetch_daemon_status(target: &TargetSession) -> Option<DaemonStatus> {
-	let client = http_client(1500).ok()?;
-	let resp = with_headers(client.get(format!("{}/status", target.address)), target)
+	let client = shared_client();
+	let resp = with_headers_timeout(client.get(format!("{}/status", target.address)), target, 1500)
 		.send()
 		.ok()?;
 	if !resp.status().is_success() {
