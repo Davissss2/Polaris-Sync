@@ -177,11 +177,14 @@ polaris workspace expand
 | `polaris push [path]` | One-shot push to Studio with real Studio `loadstring` compile check (`compileErrors`), live SHA-256 sync verification (`inSync`, `mismatched`), and `IN_PLAY_MODE` guard (`--mode edit\|server\|client`, `--scripts-only`, `--dry-run`) |
 | `polaris pull [path]` | One-shot pull of changes from Roblox Studio back to disk (`--studio`, `--scripts-only`, `--dry-run`) |
 | `polaris pull-instance <path> -o <file>` | Extract a specific Studio subtree (e.g. `game.StarterGui.HUD`) directly to `.rbxmx` or `.rbxm` |
+| `polaris push-instance <file> --parent <path>` | Inject a single `.rbxmx` or `.rbxm` model/UI into a Studio parent (`--replace` by default) with atomic undo, even in `--scripts-only` mode |
 | `polaris save [--notes "..."]` | Commit Team Create script drafts and trigger native Roblox Studio save |
+| `polaris smoke-play [--duration 3]` | Atomic Smoke Playtest: starts Play for N seconds, captures separate Server/Client errors + warnings with stacktraces, verifies `LocalPlayer` spawned and `Y >= -50`, then stops Play automatically |
+| `polaris tree [path] [--bounds]` | Inspect live Studio DataModel hierarchy; `--bounds` returns native JSON with `pos`, `size`, `SpawnLocations`, `ProximityPrompts`, and `Lighting` |
 | `polaris diff [path]` | Show live differences between disk and connected Studio place (`--studio`, `--scripts-only`) |
 | `polaris sync-file <file>` | Atomically sync a single file with SHA-256 checksum and drift conflict detection (`--direction push\|pull\|auto`, `--expected-hash`) |
-| `polaris check [target]` | Offline Luau syntax pre-validator for a single script or entire project |
-| `polaris audit-assets [path]` | Audit `SoundId`, `MeshId`, `ColorMap`, `TextureId`, `Image` and script asset URIs (add `--studio` to verify permissions live) |
+| `polaris check [target] [--typecheck]` | Offline Luau syntax + lint pre-validator for a script or project; `--typecheck` runs optional `luau-analyze` / `luau-lsp` |
+| `polaris audit-assets [path]` | Audit `SoundId`, `MeshId`, `ColorMap`, `TextureId`, `Image` and script asset URIs (`--studio` verifies preload + `Sound.TimeLength > 0.05`; `--resolve-images` batch-resolves `DecalId -> ImageId`) |
 | `polaris exec <code>` | Execute Luau in Studio (`--mode edit\|server\|client`) returning structured `{ ok, result, logs, error, traceback }` |
 | `polaris mcp` | Built-in Model Context Protocol (MCP) server over stdio JSON-RPC 2.0 for AI agents (including `polaris_switch_project` and `polaris_set_port` to steer the Studio plugin port automatically) |
 | `polaris build [path]` | Build a `.rbxl` / `.rbxlx` (or `.rbxm` / `.rbxmx`) |

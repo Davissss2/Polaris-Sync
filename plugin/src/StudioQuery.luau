@@ -257,6 +257,133 @@ local COMMON_ROOT_SERVICES = {
 	"Teams",
 }
 
+local function vec3Obj(v: Vector3): { x: number, y: number, z: number }
+	return {
+		x = round2(v.X),
+		y = round2(v.Y),
+		z = round2(v.Z),
+	}
+end
+
+local function attachSpatialBounds(inst: Instance, node: { [string]: any })
+	if inst:IsA("BasePart") then
+		node.pos = vec3Obj(inst.Position)
+		node.size = vec3Obj(inst.Size)
+	elseif inst:IsA("Model") then
+		local ok, cf, size = pcall(function()
+			return inst:GetBoundingBox()
+		end)
+		if ok and typeof(cf) == "CFrame" and typeof(size) == "Vector3" and size.Magnitude > 0 then
+			node.pos = vec3Obj(cf.Position)
+			node.size = vec3Obj(size)
+		end
+	elseif inst:IsA("Attachment") then
+		node.pos = vec3Obj(inst.WorldPosition)
+	end
+end
+
+local function promptPosition(prompt: ProximityPrompt): { x: number, y: number, z: number }?
+	local parent = prompt.Parent
+	if not parent then
+		return nil
+	end
+	if parent:IsA("Attachment") then
+		return vec3Obj(parent.WorldPosition)
+	elseif parent:IsA("BasePart") then
+		return vec3Obj(parent.Position)
+	elseif parent:IsA("Model") then
+		local ok, cf = pcall(function()
+			return parent:GetBoundingBox()
+		end)
+		if ok and typeof(cf) == "CFrame" then
+			return vec3Obj(cf.Position)
+		end
+	else
+		local ancPart = prompt:FindFirstAncestorWhichIsA("BasePart")
+		if ancPart then
+			return vec3Obj(ancPart.Position)
+		end
+	end
+	return nil
+end
+
+local function collectLightingSummary(): { [string]: any }
+	local summary: { [string]: any } = {
+		clockTime = round2(Lighting.ClockTime),
+		brightness = round2(Lighting.Brightness),
+		ambient = formatColor3(Lighting.Ambient),
+		outdoorAmbient = formatColor3(Lighting.OutdoorAmbient),
+		fogStart = round2(Lighting.FogStart),
+		fogEnd = round2(Lighting.FogEnd),
+		fogColor = formatColor3(Lighting.FogColor),
+		globalShadows = Lighting.GlobalShadows,
+		exposureCompensation = round2(Lighting.ExposureCompensation),
+	}
+	local techOk, tech = pcall(function()
+		return (Lighting :: any).Technology
+	end)
+	if techOk and typeof(tech) == "EnumItem" then
+		summary.technology = tech.Name
+	end
+
+	local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+	if atmo then
+		summary.atmosphere = {
+			name = atmo.Name,
+			density = round2(atmo.Density),
+			offset = round2(atmo.Offset),
+			color = formatColor3(atmo.Color),
+			decay = formatColor3(atmo.Decay),
+			glare = round2(atmo.Glare),
+			haze = round2(atmo.Haze),
+		}
+	end
+
+	local sky = Lighting:FindFirstChildOfClass("Sky")
+	if sky then
+		summary.sky = {
+			name = sky.Name,
+			celestialBodiesShown = sky.CelestialBodiesShown,
+			starCount = sky.StarCount,
+		}
+	end
+
+	local bloom = Lighting:FindFirstChildOfClass("BloomEffect")
+	if bloom then
+		summary.bloom = {
+			name = bloom.Name,
+			enabled = bloom.Enabled,
+			intensity = round2(bloom.Intensity),
+			size = round2(bloom.Size),
+			threshold = round2(bloom.Threshold),
+		}
+	end
+
+	local cc = Lighting:FindFirstChildOfClass("ColorCorrectionEffect")
+	if cc then
+		summary.colorCorrection = {
+			name = cc.Name,
+			enabled = cc.Enabled,
+			brightness = round2(cc.Brightness),
+			contrast = round2(cc.Contrast),
+			saturation = round2(cc.Saturation),
+			tintColor = formatColor3(cc.TintColor),
+		}
+	end
+
+	local sunRays = Lighting:FindFirstChildOfClass("SunRaysEffect")
+	if sunRays then
+		summary.sunRays = {
+			name = sunRays.Name,
+			enabled = sunRays.Enabled,
+			intensity = round2(sunRays.Intensity),
+			spread = round2(sunRays.Spread),
+		}
+	end
+
+	return summary
+end
+
 function StudioQuery.buildTree(data: any): { [string]: any }
 	local pathStr = if type(data.path) == "string" and data.path ~= "" then data.path else "game"
 	local root, lastValid, suggestions = StudioQuery.resolvePathDetailed(pathStr)
@@ -270,6 +397,7 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 		then data.classFilter
 		else nil
 	local scriptsOnly = data.scriptsOnly == true
+	local includeBounds = data.bounds == true
 
 	local visited = 0
 	local scanned = 0
@@ -330,6 +458,9 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 			class = inst.ClassName,
 			childCount = #kids,
 		}
+		if includeBounds then
+			attachSpatialBounds(inst, node)
+		end
 		if #childNodes > 0 then
 			node.children = childNodes
 		end
@@ -337,7 +468,7 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 	end
 
 	local tree = walk(root, 0)
-	return {
+	local out: { [string]: any } = {
 		ok = true,
 		path = if root == game then "game" else root:GetFullName(),
 		depth = maxDepth,
@@ -345,6 +476,57 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 		truncated = truncated,
 		tree = tree,
 	}
+
+	if includeBounds then
+		local spatialRoot: Instance = if root:IsDescendantOf(workspace) or root == workspace then root else workspace
+		local spawnLocations: { any } = {}
+		local proximityPrompts: { any } = {}
+		local descScanned = 0
+
+		for _, desc in spatialRoot:GetDescendants() do
+			descScanned += 1
+			if descScanned % 2000 == 0 then
+				task.wait()
+			end
+			if desc:IsA("SpawnLocation") then
+				if #spawnLocations < 64 then
+					table.insert(spawnLocations, {
+						path = desc:GetFullName(),
+						name = desc.Name,
+						pos = vec3Obj(desc.Position),
+						size = vec3Obj(desc.Size),
+						enabled = desc.Enabled,
+						neutral = desc.Neutral,
+						teamColor = desc.TeamColor.Name,
+					})
+				end
+			elseif desc:IsA("ProximityPrompt") then
+				if #proximityPrompts < 120 then
+					local entry: { [string]: any } = {
+						path = desc:GetFullName(),
+						name = desc.Name,
+						actionText = desc.ActionText,
+						objectText = desc.ObjectText,
+						maxActivationDistance = round2(desc.MaxActivationDistance),
+						holdDuration = round2(desc.HoldDuration),
+						enabled = desc.Enabled,
+					}
+					local pos = promptPosition(desc)
+					if pos then
+						entry.pos = pos
+					end
+					table.insert(proximityPrompts, entry)
+				end
+			end
+		end
+
+		out.bounds = true
+		out.spawnLocations = spawnLocations
+		out.proximityPrompts = proximityPrompts
+		out.lighting = collectLightingSummary()
+	end
+
+	return out
 end
 
 local function defaultPropertiesFor(inst: Instance): { string }

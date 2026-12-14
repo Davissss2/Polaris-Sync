@@ -52,7 +52,7 @@ function ReadProcessor:isOnlyCode(): boolean
 	return self.scriptsOnly or Config:get("OnlyCodeMode")
 end
 
-function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.AddedSnapshot?
+function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?, dryRun: boolean?): Types.AddedSnapshot?
 	Log.trace("Detected addition of", instance)
 
 	if self.tree:getId(instance) then
@@ -114,7 +114,7 @@ function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.
 	end
 
 	for _, child in instance:GetChildren() do
-		local snapshot = self:onAdd(child, id)
+		local snapshot = self:onAdd(child, id, dryRun)
 
 		if snapshot then
 			table.insert(children, snapshot)
@@ -127,7 +127,9 @@ function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.
 		:withProperties(properties)
 		:withChildren(children)
 
-	self.tree:insertInstance(instance, id, snapshot.meta)
+	if not dryRun then
+		self.tree:insertInstance(instance, id, snapshot.meta)
+	end
 
 	if __parentId then
 		return snapshot
@@ -160,7 +162,9 @@ function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.
 				:withClass(currentInstance.ClassName)
 				:withChildren({ snapshot })
 
-			self.tree:insertInstance(currentInstance, parentId, currentSnapshot.meta)
+			if not dryRun then
+				self.tree:insertInstance(currentInstance, parentId, currentSnapshot.meta)
+			end
 		until rootId
 
 		currentSnapshot.parent = rootId
@@ -170,8 +174,12 @@ function ReadProcessor:onAdd(instance: Instance, __parentId: Types.Ref?): Types.
 	return snapshot
 end
 
-function ReadProcessor:onChange(instance: Instance, property: string?): Types.UpdatedSnapshot?
+function ReadProcessor:onChange(instance: Instance?, property: string?): Types.UpdatedSnapshot?
 	Log.trace("Detected change of", instance, property)
+
+	if not instance then
+		return nil
+	end
 
 	local id = self.tree:getId(instance)
 

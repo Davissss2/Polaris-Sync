@@ -4,10 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), that adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.8] - 2026-12-14
 
 ### Added
 
+- `polaris_push_instance` MCP tool, `polaris push-instance <file> --parent <path> [--replace]` CLI command, `POST /push-instance` endpoint, and `PushInstanceRequest` Studio plugin handler: injects a single `.rbxmx`/`.rbxm` model or UI subtree into any Studio parent with 2-pass `Ref` wiring, `InsertService:CreateMeshPartAsync` support, and atomic `Ctrl+Z` undo without touching the rest of the scene or leaving `--scripts-only` mode
+- `polaris_smoke_play` MCP tool and `polaris smoke-play` CLI command: atomic 1-call Smoke Playtest that starts Play for N seconds, captures separate Server and Client errors/warnings with stacktraces, verifies `LocalPlayer` spawned and did not fall into the void (`Y < -50`), stops Play automatically, and returns `{ ok, serverErrors, clientErrors, warnings, playerPos }`
+- `polaris_tree --bounds` (`bounds: true`) and `polaris tree [path] --bounds` CLI command: returns native JSON with per-node `pos`/`size` (`BasePart`, `Model:GetBoundingBox`, `Attachment`) plus `spawnLocations`, `proximityPrompts`, and `lighting` summary in one RPC call
+- `polaris check --typecheck` (and `polaris_check(typecheck=true)`): optional `luau-analyze` / `luau-lsp analyze` integration with automatic `sourcemap.json` and `globalTypes.d.luau` discovery to catch require/field/method typos before Play
+- `polaris audit-assets --resolve-images` (and `polaris_audit_assets(resolveImages=true)`) plus `Sound.TimeLength > 0.05` verification in `--studio` mode to batch-resolve `DecalId -> ImageId` and detect mute/403/unplayable audio assets
 - Remote Roblox Studio plugin port switching for AI agents and CLI:
   - New MCP tool `polaris_set_port` and CLI command `polaris switch-port <port>` (aliases `set-port`, `plugin-port`) to remotely change the Studio plugin's host/port without manual UI edits
   - New `POST /switch-server` endpoint and `Message::SwitchServer` protocol message so connected Studio plugins switch ports immediately (<50ms) and persist the new port in Studio Config

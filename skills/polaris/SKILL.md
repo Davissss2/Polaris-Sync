@@ -207,7 +207,9 @@ polaris mcp --project ./my-game
 
 Starts a stdio JSON-RPC 2.0 MCP server exposing `polaris_status`,
 `polaris_push`, `polaris_pull`, `polaris_diff`, `polaris_sync_file`,
-`polaris_exec`, `polaris_check`, `polaris_audit_assets`, `polaris_consent`,
+`polaris_push_instance`, `polaris_pull_instance`, `polaris_tree` (with `bounds`),
+`polaris_smoke_play`, `polaris_exec`, `polaris_check` (with `typecheck`),
+`polaris_audit_assets` (with `resolveImages` and `Sound.TimeLength`), `polaris_consent`,
 and `polaris_list`.
 
 ### Multi-project monorepo daemon

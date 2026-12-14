@@ -121,8 +121,87 @@ function Processor:hydrate(snapshot: Types.Snapshot, instance: Instance)
 	end
 end
 
-function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPriority: boolean): Types.Changes
+function Processor:reconcile(snapshot: Types.Snapshot?)
+	if not snapshot then
+		return
+	end
+
+	local validIds: { [string]: boolean } = {}
+
+	local function collectIds(node: Types.Snapshot)
+		validIds[buffer.tostring(node.id)] = true
+
+		for _, child in node.children do
+			collectIds(child)
+		end
+	end
+
+	collectIds(snapshot)
+
+	local staleIds = {}
+	for strId, inst in pairs(self.tree.instanceMap) do
+		if not validIds[strId] or (inst ~= game and inst.Parent == nil) then
+			table.insert(staleIds, strId)
+		end
+	end
+
+	for _, strId in staleIds do
+		self.tree:removeById(buffer.fromstring(strId))
+	end
+
+	local function hydrateMissing(node: Types.Snapshot, instance: Instance)
+		local mapped = self.tree:getInstance(node.id)
+		if not mapped then
+			if self.tree:getId(instance) then
+				return
+			end
+
+			self.tree:insertInstance(instance, node.id, node.meta)
+			mapped = instance
+		end
+
+		local children = mapped:GetChildren()
+		local claimed = table.create(#children, false)
+
+		for _, snapshotChild in node.children do
+			local existing = self.tree:getInstance(snapshotChild.id)
+			if existing and existing.Parent == mapped then
+				local index = table.find(children, existing)
+				if index then
+					claimed[index] = true
+				end
+				hydrateMissing(snapshotChild, existing)
+			end
+		end
+
+		for _, snapshotChild in node.children do
+			if self.tree:getInstance(snapshotChild.id) then
+				continue
+			end
+
+			for index, child in children do
+				if claimed[index] or self.tree:getId(child) then
+					continue
+				end
+
+				if child.Name == snapshotChild.name and child.ClassName == snapshotChild.class then
+					claimed[index] = true
+					hydrateMissing(snapshotChild, child)
+					break
+				end
+			end
+		end
+	end
+
+	hydrateMissing(snapshot, game)
+end
+
+function Processor:diff(snapshot: Types.Snapshot?, parent: Types.Ref, clientPriority: boolean): Types.Changes
 	local changes = Changes.new()
+
+	if not snapshot then
+		return changes
+	end
 
 	local instance = self.tree:getInstance(snapshot.id)
 
@@ -209,15 +288,16 @@ function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPrior
 	-- Diff instance children, find removed ones
 	for _, child in instance:GetChildren() do
 		local childId = self.tree:getId(child)
-
-		if childId then
-			local childSnapshot = Util.find(snapshot.children, function(child)
-				return equals(child.id, childId)
+		local childSnapshot = if childId
+			then Util.find(snapshot.children, function(snapChild)
+				return equals(snapChild.id, childId)
 			end)
+			else nil
 
+		if childSnapshot then
 			changes:join(self:diff(childSnapshot, snapshot.id, clientPriority))
 		elseif
-			(clientPriority or not (snapshot.meta.keepUnknowns or Config:get("KeepUnknowns")))
+			(clientPriority or not ((snapshot.meta and snapshot.meta.keepUnknowns) or Config:get("KeepUnknowns")))
 			and (not onlyCode or child:IsA("LuaSourceContainer"))
 			and Dom.isCreatable(child.ClassName)
 		then
@@ -228,7 +308,7 @@ function Processor:diff(snapshot: Types.Snapshot, parent: Types.Ref, clientPrior
 	return changes
 end
 
-function Processor:reverseChanges(changes: Types.Changes): Types.Changes
+function Processor:reverseChanges(changes: Types.Changes, dryRun: boolean?): Types.Changes
 	Log.trace("Reversing changes..")
 
 	local reversed = Changes.new()
@@ -238,15 +318,16 @@ function Processor:reverseChanges(changes: Types.Changes): Types.Changes
 	end
 
 	for _, snapshot in changes.updates do
-		snapshot = self.read:onChange(self.tree:getInstance(snapshot.id))
+		local instance = self.tree:getInstance(snapshot.id)
+		local updated = if instance then self.read:onChange(instance) else nil
 
-		if snapshot then
-			reversed:update(snapshot)
+		if updated then
+			reversed:update(updated)
 		end
 	end
 
 	for _, instance in changes.removals do
-		local snapshot = self.read:onAdd(instance)
+		local snapshot = self.read:onAdd(instance, nil, dryRun)
 
 		if snapshot then
 			reversed:add(snapshot)

@@ -213,8 +213,10 @@ fn asset_audit_detects_broken_temp_legacy_and_merges_studio_checks() {
 	assert!(report.issues.iter().any(|i| i.kind == "temp_asset"));
 	assert_eq!(report.unique_asset_ids, vec![987654321]);
 
-	let luau = build_studio_audit_luau(&report.unique_asset_ids);
+	let luau = build_studio_audit_luau(&report.unique_asset_ids, &[987654321], true);
 	assert!(luau.contains("987654321"));
+	assert!(luau.contains("TimeLength"));
+	assert!(luau.contains("GetObjects"));
 	assert!(validate_luau(&luau, Some("audit.luau")).is_empty());
 
 	merge_studio_checks(
@@ -222,13 +224,20 @@ fn asset_audit_detects_broken_temp_legacy_and_merges_studio_checks() {
 		vec![StudioAssetCheck {
 			asset_id: 987654321,
 			ok: false,
-			name: None,
-			asset_type_id: None,
+			name: Some(String::from("BrokenAudio")),
+			asset_type_id: Some(3),
 			preload_status: Some(String::from("Failure")),
-			error: Some(String::from("Private asset")),
+			resolved_image_id: Some(String::from("rbxassetid://555555")),
+			sound_loaded: Some(false),
+			time_length: Some(0.0),
+			sound_mute_or_denied: Some(true),
+			error: Some(String::from("Sound failed to load or TimeLength <= 0.05s")),
 		}],
 	);
-	assert!(report.issues.iter().any(|i| i.kind == "studio_inaccessible"));
+	assert!(report.issues.iter().any(|i| i.kind == "sound_unplayable"));
+	assert!(report.issues.iter().any(|i| i.kind == "decal_instead_of_image"));
+	assert_eq!(report.resolved_images.len(), 1);
+	assert_eq!(report.resolved_images[0].image_id, 555555);
 }
 
 #[test]

@@ -585,6 +585,8 @@ function Core:__startSyncLoop()
 				self:__handlePullRequest(data)
 			elseif kind == "PullInstanceRequest" then
 				self:__handlePullInstanceRequest(data)
+			elseif kind == "PushInstanceRequest" then
+				self:__handlePushInstanceRequest(data)
 			elseif kind == "SavePlaceRequest" then
 				self:__handleSavePlaceRequest(data)
 			elseif kind == "InspectFileRequest" then
@@ -683,8 +685,14 @@ end
 
 function Core:__handleDiffRequest(data: Types.DiffRequest)
 	task.spawn(function()
+		local prevScriptsOnly = self.processor.read.scriptsOnly
+		if data.scriptsOnly ~= nil then
+			self.processor.read.scriptsOnly = data.scriptsOnly
+		end
+
 		local ok, err = pcall(function()
 			local snapshot = self.client:getSnapshot():expect()
+			self.processor:reconcile(snapshot)
 			local changes = Changes.new()
 			for _, child in snapshot.children do
 				changes:join(self.processor:diff(child, snapshot.id, false))
@@ -697,6 +705,9 @@ function Core:__handleDiffRequest(data: Types.DiffRequest)
 				removals = removals,
 			}):expect()
 		end)
+
+		self.processor.read.scriptsOnly = prevScriptsOnly
+
 		if not ok then
 			self.client:sendRpcResult(data.requestId, {
 				ok = false,
@@ -715,22 +726,24 @@ function Core:__handlePullRequest(data: Types.PullRequest)
 
 		local ok, err = pcall(function()
 			local snapshot = self.client:getSnapshot():expect()
+			self.processor:reconcile(snapshot)
 			local changes = Changes.new()
 			for _, child in snapshot.children do
 				changes:join(self.processor:diff(child, snapshot.id, true))
 			end
-			local reversed = self.processor:reverseChanges(changes)
+			local isDryRun = data.dryRun == true
+			local reversed = self.processor:reverseChanges(changes, isDryRun)
 			local additionsCount = #reversed.additions
 			local updatesCount = #reversed.updates
 			local removalsCount = #reversed.removals
 
-			if not data.dryRun and reversed:total() > 0 then
+			if not isDryRun and reversed:total() > 0 then
 				self.client:write(reversed):expect()
 			end
 
 			self.client:sendRpcResult(data.requestId, {
 				ok = true,
-				dryRun = data.dryRun == true,
+				dryRun = isDryRun,
 				additions = additionsCount,
 				updates = updatesCount,
 				removals = removalsCount,
@@ -835,6 +848,247 @@ function Core:__handlePullInstanceRequest(data: Types.PullInstanceRequest)
 				:sendSnapshotResult(data.requestId, false, nil, tostring(snapshotOrErr or "Failed to serialize instance"))
 				:catch(function() end)
 		end
+	end)
+end
+
+local function extractMeshUri(properties: { [string]: any }?): string?
+	if type(properties) ~= "table" then
+		return nil
+	end
+	local mc = properties.MeshContent
+	if type(mc) == "table" then
+		local content = mc.Content or mc
+		if type(content) == "table" and type(content.Uri) == "string" and content.Uri ~= "" then
+			return content.Uri
+		elseif type(mc.ContentId) == "string" and mc.ContentId ~= "" then
+			return mc.ContentId
+		end
+	end
+	local mid = properties.MeshId
+	if type(mid) == "table" then
+		if type(mid.ContentId) == "string" and mid.ContentId ~= "" then
+			return mid.ContentId
+		elseif type(mid.String) == "string" and mid.String ~= "" then
+			return mid.String
+		end
+	end
+	return nil
+end
+
+function Core:__handlePushInstanceRequest(data: Types.PushInstanceRequest)
+	task.spawn(function()
+		local parentPath = if type(data.parentPath) == "string" and data.parentPath ~= ""
+			then data.parentPath
+			else "game.Workspace"
+		local parent, lastValid, suggestions = StudioQuery.resolvePathDetailed(parentPath)
+		if not parent then
+			self.client:sendRpcResult(data.requestId, {
+				ok = false,
+				errorCode = "PARENT_NOT_FOUND",
+				error = `Parent not found: {parentPath}`,
+				lastValidPath = lastValid,
+				closestChildren = suggestions,
+			}):catch(function() end)
+			return
+		end
+
+		if type(data.snapshot) ~= "table" then
+			self.client:sendRpcResult(data.requestId, {
+				ok = false,
+				error = "Missing snapshot payload in PushInstanceRequest",
+			}):catch(function() end)
+			return
+		end
+
+		local Dom = require(Polaris.Lib.Dom)
+		local recording = require(Polaris.Helpers.recording)
+		local InsertService = game:GetService("InsertService")
+
+		local idToInstance: { [string]: Instance } = {}
+		local pendingRefs: { { inst: Instance, prop: string, refId: string } } = {}
+		local warnings: { string } = {}
+		local builtCount = 0
+
+		local function addWarning(msg: string)
+			if #warnings < 25 then
+				table.insert(warnings, msg)
+			end
+		end
+
+		local function buildNode(snap: any, isRoot: boolean): Instance?
+			local className = snap.class
+			if type(className) ~= "string" or className == "" then
+				addWarning("Skipped node with missing ClassName")
+				return nil
+			end
+
+			local inst: Instance? = nil
+			if className == "MeshPart" then
+				local meshUri = extractMeshUri(snap.properties)
+				if meshUri and string.find(meshUri, "rbxassetid://", 1, true) then
+					local collFid = Enum.CollisionFidelity.Default
+					local rendFid = Enum.RenderFidelity.Automatic
+					if type(snap.properties) == "table" then
+						if snap.properties.CollisionFidelity then
+							local pOkC, decOkC, valC = pcall(Dom.EncodedValue.decode, snap.properties.CollisionFidelity)
+							if pOkC and decOkC and typeof(valC) == "EnumItem" then
+								collFid = valC :: any
+							end
+						end
+						if snap.properties.RenderFidelity then
+							local pOkR, decOkR, valR = pcall(Dom.EncodedValue.decode, snap.properties.RenderFidelity)
+							if pOkR and decOkR and typeof(valR) == "EnumItem" then
+								rendFid = valR :: any
+							end
+						end
+					end
+					local okMesh, meshInst = pcall(function()
+						return InsertService:CreateMeshPartAsync(meshUri, collFid, rendFid)
+					end)
+					if okMesh and meshInst then
+						inst = meshInst
+					else
+						addWarning(`CreateMeshPartAsync failed for {meshUri}: {tostring(meshInst)}; fell back to empty MeshPart`)
+					end
+				end
+			end
+
+			if not inst then
+				if not Dom.isCreatable(className) then
+					addWarning(`Class '{className}' is not creatable via Instance.new`)
+					return nil
+				end
+				local okNew, created = pcall(Instance.new, className)
+				if not okNew or not created then
+					addWarning(`Failed to create '{className}': {tostring(created)}`)
+					return nil
+				end
+				inst = created
+			end
+
+			assert(inst ~= nil)
+			local nodeName = if isRoot and type(data.nameOverride) == "string" and data.nameOverride ~= ""
+				then data.nameOverride
+				else snap.name
+			if type(nodeName) == "string" and nodeName ~= "" then
+				inst.Name = nodeName
+			end
+
+			if type(snap.id) == "string" and snap.id ~= "" then
+				idToInstance[snap.id] = inst
+			end
+
+			if type(snap.properties) == "table" then
+				for prop, encodedVal in snap.properties do
+					if type(encodedVal) == "table" and next(encodedVal) == "Ref" then
+						local refId = encodedVal.Ref
+						if type(refId) == "string" and refId ~= "" then
+							table.insert(pendingRefs, { inst = inst, prop = prop, refId = refId })
+						end
+						continue
+					end
+
+					-- Skip read-only MeshId/MeshContent/InitialSize already applied by CreateMeshPartAsync
+					if className == "MeshPart" and (prop == "MeshId" or prop == "MeshContent" or prop == "InitialSize") then
+						continue
+					end
+
+					local pOk, decOk, decVal = pcall(Dom.EncodedValue.decode, encodedVal)
+					if not pOk then
+						addWarning(`Decode failed for {className}.{prop}: {tostring(decOk)}`)
+						continue
+					end
+					if not decOk then
+						addWarning(`Decode unsupported for {className}.{prop}: {tostring(decVal)}`)
+						continue
+					end
+
+					local writeOk, reason = Dom.writeProperty(inst, prop, decVal)
+					if not writeOk then
+						-- Fallback direct property write for Studio properties missing from reflection db
+						local directOk = pcall(function()
+							(inst :: any)[prop] = decVal
+						end)
+						if not directOk then
+							addWarning(`Write failed for {className}.{prop}: {tostring(if type(reason) == "table" then reason.kind else reason)}`)
+						end
+					end
+				end
+			end
+
+			builtCount += 1
+
+			if type(snap.children) == "table" then
+				for _, childSnap in snap.children do
+					local childInst = buildNode(childSnap, false)
+					if childInst then
+						childInst.Parent = inst
+					end
+				end
+			end
+
+			return inst
+		end
+
+		local rootInst: Instance? = nil
+		local replaced = false
+		local replacedCount = 0
+
+		local recOk, recErr = recording.run("Polaris: Push Instance", function()
+			rootInst = buildNode(data.snapshot, true)
+			if not rootInst then
+				error("Failed to construct root instance from snapshot")
+			end
+
+			for _, item in pendingRefs do
+				local resolved = idToInstance[item.refId]
+				if resolved then
+					pcall(function()
+						(item.inst :: any)[item.prop] = resolved
+					end)
+				end
+			end
+
+			if data.replace ~= false then
+				local targetName = (rootInst :: Instance).Name
+				for _, existing in parent:GetChildren() do
+					if existing.Name == targetName then
+						existing:Destroy()
+						replaced = true
+						replacedCount += 1
+					end
+				end
+			end
+
+			(rootInst :: Instance).Parent = parent
+		end, false)
+
+		if not recOk or not rootInst then
+			if rootInst then
+				pcall(function()
+					(rootInst :: Instance):Destroy()
+				end)
+			end
+			self.client:sendRpcResult(data.requestId, {
+				ok = false,
+				parent = if parent == game then "game" else parent:GetFullName(),
+				error = tostring(recErr or "Failed to insert instance"),
+				warnings = if #warnings > 0 then warnings else nil,
+			}):catch(function() end)
+			return
+		end
+
+		self.client:sendRpcResult(data.requestId, {
+			ok = true,
+			parent = if parent == game then "game" else parent:GetFullName(),
+			path = (rootInst :: Instance):GetFullName(),
+			name = (rootInst :: Instance).Name,
+			className = (rootInst :: Instance).ClassName,
+			replaced = replaced,
+			replacedCount = replacedCount,
+			instanceCount = builtCount,
+			warnings = if #warnings > 0 then warnings else nil,
+		}):catch(function() end)
 	end)
 end
 

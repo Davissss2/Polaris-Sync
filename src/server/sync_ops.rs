@@ -9,13 +9,16 @@
 use actix_msgpack::MsgPack;
 use actix_web::{post, web, HttpRequest, HttpResponse};
 use log::trace;
-use rbx_dom_weak::{types::Variant, ustr, InstanceBuilder, WeakDom};
+use rbx_dom_weak::{
+	types::{Ref, Variant},
+	ustr, AHashMap, Instance, InstanceBuilder, WeakDom,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
 	fs::{self, File},
 	io::BufWriter,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	sync::Arc,
 	time::Duration,
 };
@@ -24,6 +27,7 @@ use crate::{
 	core::{
 		changes::Changes,
 		hash,
+		meta::Meta,
 		processor::read,
 		rpc::InspectFileResult,
 		snapshot::{AddedSnapshot, Snapshot, UpdatedSnapshot},
@@ -31,8 +35,8 @@ use crate::{
 	luau_check::{self, SyntaxIssue},
 	server::{
 		self, Auth, CompileCheckRequest, DiagnoseRequest, DiffRequest, GetLogsRequest, InspectFileRequest,
-		InspectInstanceRequest, PullInstanceRequest, PullRequest, Router, SavePlaceRequest, SearchRequest,
-		SetPropsRequest, SyncAckRequest, SyncChanges, TreeRequest, VerifySyncRequest,
+		InspectInstanceRequest, PullInstanceRequest, PullRequest, PushInstanceRequest, Router, SavePlaceRequest,
+		SearchRequest, SetPropsRequest, SyncAckRequest, SyncChanges, TreeRequest, VerifySyncRequest,
 	},
 	util,
 };
@@ -1685,6 +1689,203 @@ pub async fn pull_instance(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PushInstanceBody {
+	file: PathBuf,
+	parent: String,
+	#[serde(default = "default_true")]
+	replace: bool,
+	#[serde(default)]
+	name: Option<String>,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+fn snapshot_from_dom_preserving_refs(dom: WeakDom, id: Ref) -> (Snapshot, usize) {
+	let (_, mut raw_dom) = dom.into_raw();
+
+	fn walk(id: Ref, raw_dom: &mut AHashMap<Ref, Instance>) -> (Snapshot, usize) {
+		let instance = raw_dom
+			.remove(&id)
+			.expect("Provided ID does not exist in the current DOM");
+
+		let mut children = Vec::with_capacity(instance.children().len());
+		let mut count = 1usize;
+		for &child_id in instance.children() {
+			let (child_snap, child_count) = walk(child_id, raw_dom);
+			children.push(child_snap);
+			count += child_count;
+		}
+
+		let snap = Snapshot::new()
+			.with_id(id)
+			.with_meta(Meta::new())
+			.with_name(&instance.name)
+			.with_class(&instance.class)
+			.with_properties(instance.properties)
+			.with_children(children);
+		(snap, count)
+	}
+
+	walk(id, &mut raw_dom)
+}
+
+fn read_instance_file(path: &Path) -> anyhow::Result<(Snapshot, usize, String)> {
+	if !path.exists() {
+		anyhow::bail!("Instance file not found: {}", path.display());
+	}
+
+	let bytes = fs::read(path)?;
+	let digest = hash::sha256_hex(&bytes);
+	let ext = path
+		.extension()
+		.and_then(|e| e.to_str())
+		.unwrap_or("")
+		.to_ascii_lowercase();
+
+	let dom = match ext.as_str() {
+		"rbxmx" | "rbxlx" => rbx_xml::from_reader_default(bytes.as_slice())
+			.map_err(|err| anyhow::anyhow!("Failed to parse XML Roblox file '{}': {err}", path.display()))?,
+		"rbxm" | "rbxl" => rbx_binary::from_reader(bytes.as_slice())
+			.map_err(|err| anyhow::anyhow!("Failed to parse binary Roblox file '{}': {err}", path.display()))?,
+		_ => anyhow::bail!(
+			"Unsupported instance file extension '.{ext}' (expected .rbxmx or .rbxm): {}",
+			path.display()
+		),
+	};
+
+	let root_children = dom.root().children().to_vec();
+	if root_children.is_empty() {
+		anyhow::bail!("Instance file '{}' contains no root instances", path.display());
+	}
+
+	let (mut snap, count) = if root_children.len() == 1 {
+		snapshot_from_dom_preserving_refs(dom, root_children[0])
+	} else {
+		let root_ref = dom.root_ref();
+		let (mut folder, cnt) = snapshot_from_dom_preserving_refs(dom, root_ref);
+		folder.set_class("Folder");
+		let fallback_name = path
+			.file_stem()
+			.and_then(|s| s.to_str())
+			.filter(|s| !s.is_empty())
+			.unwrap_or("ImportedModel");
+		folder.set_name(fallback_name);
+		(folder, cnt)
+	};
+
+	if snap.name.is_empty() {
+		let fallback_name = path
+			.file_stem()
+			.and_then(|s| s.to_str())
+			.filter(|s| !s.is_empty())
+			.unwrap_or("ImportedInstance");
+		snap.set_name(fallback_name);
+	}
+
+	Ok((snap, count, digest))
+}
+
+#[post("/push-instance")]
+pub async fn push_instance(
+	http_request: HttpRequest,
+	body: web::Json<PushInstanceBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	trace!(
+		"Received request: push-instance {} -> {}",
+		body.file.display(),
+		body.parent
+	);
+
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => {
+			return HttpResponse::NotFound().json(serde_json::json!({
+				"ok": false,
+				"error": err,
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role("edit") {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": "No Studio editor connected to push instance into",
+		}));
+	}
+
+	let (mut snap, file_count, digest) = match read_instance_file(&body.file) {
+		Ok(res) => res,
+		Err(err) => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"file": body.file.to_string_lossy(),
+				"error": err.to_string(),
+			}));
+		}
+	};
+
+	if let Some(ref custom_name) = body.name {
+		if !custom_name.trim().is_empty() {
+			snap.set_name(custom_name.trim());
+		}
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		PushInstanceRequest {
+			request_id: request_id.clone(),
+			parent_path: body.parent.clone(),
+			replace: body.replace,
+			name_override: body.name.clone(),
+			snapshot: Box::new(snap),
+		},
+		"edit",
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 120_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(mut val)) => {
+			if let Some(obj) = val.as_object_mut() {
+				obj.insert("file".into(), serde_json::json!(body.file.to_string_lossy()));
+				obj.insert("fileInstanceCount".into(), serde_json::json!(file_count));
+				obj.insert("sha256".into(), serde_json::json!(digest));
+			}
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			if ok {
+				HttpResponse::Ok().json(val)
+			} else {
+				HttpResponse::BadRequest().json(val)
+			}
+		}
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SavePlaceBody {
 	#[serde(default)]
 	notes: Option<String>,
@@ -1768,6 +1969,8 @@ struct TreeBody {
 	max_nodes: usize,
 	#[serde(default)]
 	scripts_only: bool,
+	#[serde(default)]
+	bounds: bool,
 	#[serde(default = "default_push_mode")]
 	mode: String,
 	#[serde(default = "default_timeout_ms")]
@@ -1830,6 +2033,7 @@ pub async fn studio_tree(
 			class_filter: body.class_filter.clone(),
 			max_nodes: body.max_nodes.clamp(1, 500),
 			scripts_only: body.scripts_only,
+			bounds: body.bounds,
 		},
 		role,
 	) {
@@ -3006,6 +3210,7 @@ pub async fn studio_batch(
 						.map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
 					max_nodes: (q.get("maxNodes").and_then(Value::as_u64).unwrap_or(120) as usize).clamp(1, 500),
 					scripts_only: q.get("scriptsOnly").and_then(Value::as_bool).unwrap_or(false),
+					bounds: q.get("bounds").and_then(Value::as_bool).unwrap_or(false),
 				},
 				q_mode,
 			),

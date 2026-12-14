@@ -21,9 +21,13 @@ pub struct AuditAssets {
 	#[arg()]
 	project: Option<PathBuf>,
 
-	/// Also verify asset accessibility/permissions live in connected Roblox Studio
+	/// Also verify asset accessibility/permissions and Sound.TimeLength > 0.05 live in connected Roblox Studio
 	#[arg(long)]
 	studio: bool,
+
+	/// Batch-resolve DecalId -> real ImageId (via Studio GetObjects when --studio is set, or Roblox AssetDelivery HTTP)
+	#[arg(long)]
+	resolve_images: bool,
 
 	/// Timeout in seconds when verifying assets inside Studio
 	#[arg(short = 't', long, default_value_t = 30)]
@@ -47,6 +51,7 @@ impl AuditAssets {
 		let report = run_audit(
 			self.project,
 			self.studio,
+			self.resolve_images,
 			self.timeout.saturating_mul(1000),
 			self.session,
 			self.host,
@@ -95,6 +100,13 @@ impl AuditAssets {
 			}
 		}
 
+		if !report.resolved_images.is_empty() {
+			argon_info!("Resolved {} DecalId -> ImageId mappings:", report.resolved_images.len());
+			for r in &report.resolved_images {
+				argon_info!("  {} -> {} ({})", r.decal_url, r.image_url, r.source);
+			}
+		}
+
 		Ok(())
 	}
 }
@@ -102,6 +114,7 @@ impl AuditAssets {
 pub fn run_audit(
 	project_arg: Option<PathBuf>,
 	check_studio: bool,
+	resolve_images: bool,
 	timeout_ms: u64,
 	session: Option<String>,
 	host: Option<String>,
@@ -126,7 +139,8 @@ pub fn run_audit(
 
 	if check_studio && !report.unique_asset_ids.is_empty() {
 		let target = client_util::resolve_target(Some(&project_path), session, host, port)?;
-		let snippet = audit::build_studio_audit_luau(&report.unique_asset_ids);
+		let sound_ids = audit::collect_sound_asset_ids(&report);
+		let snippet = audit::build_studio_audit_luau(&report.unique_asset_ids, &sound_ids, resolve_images);
 		let exec_res = exec::run_exec(&target, &snippet, "edit", timeout_ms, true, false, false)?;
 
 		if !exec_res.ok {
@@ -138,6 +152,12 @@ pub fn run_audit(
 
 		if let Ok(checks) = serde_json::from_value::<Vec<StudioAssetCheck>>(exec_res.result) {
 			audit::merge_studio_checks(&mut report, checks);
+		}
+	} else if resolve_images && !report.unique_asset_ids.is_empty() {
+		let img_candidates = audit::collect_image_asset_ids(&report);
+		let resolved = audit::resolve_decals_http(&img_candidates);
+		if !resolved.is_empty() {
+			audit::merge_resolved_images(&mut report, resolved);
 		}
 	}
 

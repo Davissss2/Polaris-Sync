@@ -17,8 +17,8 @@ use std::{
 
 use crate::{
 	cli::{
-		audit_assets, check, client_util, consent, diff, exec, pull, pull_instance, push, save, serve, status, stop,
-		sync_file,
+		audit_assets, check, client_util, consent, diff, exec, pull, pull_instance, push, push_instance, save, serve,
+		smoke_play, status, stop, sync_file,
 	},
 	config::Config,
 	ext::PathExt,
@@ -647,16 +647,30 @@ fn cap_exec_response(mut val: Value, max_logs: usize, max_chars: usize) -> Value
 	val
 }
 
+fn format_vec3_compact(v: &Value) -> Option<String> {
+	let x = v.get("x").and_then(Value::as_f64)?;
+	let y = v.get("y").and_then(Value::as_f64)?;
+	let z = v.get("z").and_then(Value::as_f64)?;
+	Some(format!("{x:.1},{y:.1},{z:.1}"))
+}
+
 fn render_tree_lines(node: &Value, indent: usize, out: &mut Vec<String>) {
 	let name = node.get("name").and_then(Value::as_str).unwrap_or("?");
 	let class = node.get("class").and_then(Value::as_str).unwrap_or("?");
 	let child_count = node.get("childCount").and_then(Value::as_u64).unwrap_or(0);
 	let pad = "  ".repeat(indent);
-	if child_count > 0 {
-		out.push(format!("{pad}{name} [{class}] ({child_count})"));
+	let mut line = if child_count > 0 {
+		format!("{pad}{name} [{class}] ({child_count})")
 	} else {
-		out.push(format!("{pad}{name} [{class}]"));
+		format!("{pad}{name} [{class}]")
+	};
+	if let Some(pos) = node.get("pos").and_then(format_vec3_compact) {
+		line.push_str(&format!(" @({pos})"));
 	}
+	if let Some(size) = node.get("size").and_then(format_vec3_compact) {
+		line.push_str(&format!(" [{size}]"));
+	}
+	out.push(line);
 	if let Some(children) = node.get("children").and_then(Value::as_array) {
 		for child in children {
 			render_tree_lines(child, indent + 1, out);
@@ -678,6 +692,34 @@ fn compact_tree_response(val: Value) -> Value {
 	let mut lines = vec![format!("# {path} ({nodes} nodes{trunc})")];
 	if let Some(tree) = val.get("tree") {
 		render_tree_lines(tree, 0, &mut lines);
+	}
+	if let Some(spawns) = val.get("spawnLocations").and_then(Value::as_array) {
+		lines.push(format!("# SpawnLocations ({})", spawns.len()));
+		for s in spawns {
+			let spath = s.get("path").and_then(Value::as_str).unwrap_or("?");
+			let pos = s.get("pos").and_then(format_vec3_compact).unwrap_or_default();
+			let size = s.get("size").and_then(format_vec3_compact).unwrap_or_default();
+			lines.push(format!("  {spath} @({pos}) [{size}]"));
+		}
+	}
+	if let Some(prompts) = val.get("proximityPrompts").and_then(Value::as_array) {
+		lines.push(format!("# ProximityPrompts ({})", prompts.len()));
+		for p in prompts {
+			let ppath = p.get("path").and_then(Value::as_str).unwrap_or("?");
+			let action = p.get("actionText").and_then(Value::as_str).unwrap_or("");
+			let pos = p
+				.get("pos")
+				.and_then(format_vec3_compact)
+				.map(|s| format!(" @({s})"))
+				.unwrap_or_default();
+			lines.push(format!("  {ppath} \"{action}\"{pos}"));
+		}
+	}
+	if let Some(lighting) = val.get("lighting") {
+		let ct = lighting.get("clockTime").and_then(Value::as_f64).unwrap_or(0.0);
+		let br = lighting.get("brightness").and_then(Value::as_f64).unwrap_or(0.0);
+		let tech = lighting.get("technology").and_then(Value::as_str).unwrap_or("?");
+		lines.push(format!("# Lighting clock={ct} brightness={br} tech={tech}"));
 	}
 	Value::String(lines.join("\n"))
 }
@@ -1091,6 +1133,31 @@ fn compact_check_text(report: &check::CheckReport) -> Value {
 	if warn_count > 30 {
 		lines.push(format!("... +{} more warnings", warn_count - 30));
 	}
+	if let Some(ref tc) = report.typecheck {
+		if !tc.available {
+			lines.push(format!(
+				"typecheck: unavailable ({})",
+				tc.message.as_deref().unwrap_or("luau-analyze not installed")
+			));
+		} else {
+			lines.push(format!(
+				"typecheck: {} errors, {} warnings ({})",
+				tc.error_count,
+				tc.warning_count,
+				tc.binary.as_deref().unwrap_or("luau-analyze")
+			));
+			for d in tc.diagnostics.iter().take(30) {
+				let tag = if d.severity == "error" { "TE" } else { "TW" };
+				lines.push(format!(
+					"{tag} {}:{}:{} [{}] {}",
+					d.file, d.line, d.column, d.code, d.message
+				));
+			}
+			if tc.diagnostics.len() > 30 {
+				lines.push(format!("... +{} more typecheck diagnostics", tc.diagnostics.len() - 30));
+			}
+		}
+	}
 	Value::String(lines.join("\n"))
 }
 
@@ -1215,9 +1282,31 @@ fn compact_audit_assets_response(val: Value) -> Value {
 	}
 	if let Some(checks) = val.get("studioChecks").and_then(Value::as_array) {
 		for c in checks.iter().take(15) {
-			let id = c.get("assetId").and_then(Value::as_str).unwrap_or("?");
+			let id = c
+				.get("assetId")
+				.and_then(|v| {
+					v.as_u64()
+						.map(|n| n.to_string())
+						.or_else(|| v.as_str().map(str::to_owned))
+				})
+				.unwrap_or_else(|| String::from("?"));
 			let msg = c.get("error").and_then(Value::as_str).unwrap_or("failed");
-			lines.push(format!("  [studio] {id}: {msg}"));
+			let extra = c
+				.get("timeLength")
+				.and_then(Value::as_f64)
+				.map(|tl| format!(" (timeLength={tl}s)"))
+				.unwrap_or_default();
+			lines.push(format!("  [studio] {id}{extra}: {msg}"));
+		}
+	}
+	if let Some(resolved) = val.get("resolvedImages").and_then(Value::as_array) {
+		if !resolved.is_empty() {
+			lines.push(format!("# resolvedImages ({})", resolved.len()));
+			for r in resolved.iter().take(25) {
+				let decal = r.get("decalUrl").and_then(Value::as_str).unwrap_or("?");
+				let img = r.get("imageUrl").and_then(Value::as_str).unwrap_or("?");
+				lines.push(format!("  {decal} -> {img}"));
+			}
 		}
 	}
 	Value::String(lines.join("\n"))
@@ -1887,22 +1976,22 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		"polaris_tree" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let timeout_ms = opt_timeout_ms(args, 15);
+			let bounds = opt_bool(args, "bounds").unwrap_or(false);
 			let body = json!({
 				"path": opt_str(args, "path").unwrap_or_else(|| String::from("game")),
 				"depth": opt_usize(args, "depth").unwrap_or(2).clamp(0, 6),
 				"classFilter": opt_str_list(args, "classFilter"),
 				"maxNodes": opt_usize(args, "maxNodes").unwrap_or(120).clamp(1, 500),
 				"scriptsOnly": opt_bool(args, "scriptsOnly").unwrap_or(false),
+				"bounds": bounds,
 				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
 				"timeoutMs": timeout_ms,
 			});
 			let raw = post_daemon_json(&target, "tree", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
-			let val = if opt_bool(args, "compact").unwrap_or(true) {
-				compact_tree_response(raw)
-			} else {
-				raw
-			};
+			// When `bounds: true`, return native JSON by default unless compact is explicitly requested.
+			let use_compact = opt_bool(args, "compact").unwrap_or(!bounds);
+			let val = if use_compact { compact_tree_response(raw) } else { raw };
 			Ok((val, !ok))
 		}
 		"polaris_inspect" => {
@@ -1956,14 +2045,14 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			Ok((val, !ok))
 		}
 		"polaris_check" => {
-			let report = if let Some(files) = opt_str_list(args, "files").filter(|v| !v.is_empty()) {
-				let paths: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
-				check::run_check_files(&paths)?
-			} else {
-				let target = opt_str(args, "target").map(PathBuf::from).or(project);
-				let use_daemon = opt_bool(args, "useDaemon").unwrap_or(true);
-				check::run_check_fast(target, use_daemon)?
-			};
+			let typecheck = opt_bool(args, "typecheck").unwrap_or(false);
+			let sourcemap = opt_str(args, "sourcemap").map(PathBuf::from);
+			let files_vec: Option<Vec<PathBuf>> = opt_str_list(args, "files")
+				.filter(|v| !v.is_empty())
+				.map(|v| v.into_iter().map(PathBuf::from).collect());
+			let target = opt_str(args, "target").map(PathBuf::from).or(project);
+			let use_daemon = opt_bool(args, "useDaemon").unwrap_or(true);
+			let report = check::run_check_with_options(target, files_vec.as_deref(), use_daemon, typecheck, sourcemap)?;
 			let ok = report.ok;
 			let val = if opt_bool(args, "compact").unwrap_or(true) {
 				compact_check_text(&report)
@@ -1973,9 +2062,11 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			Ok((val, !ok))
 		}
 		"polaris_audit_assets" => {
+			let resolve_images = opt_bool(args, "resolveImages").unwrap_or(false);
 			let report = audit_assets::run_audit(
 				project,
 				opt_bool(args, "studio").unwrap_or(false),
+				resolve_images,
 				opt_timeout_ms(args, 30),
 				session,
 				host,
@@ -2009,6 +2100,9 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				}
 				if !studio_checks.is_empty() {
 					obj.insert("studioChecks".into(), json!(studio_checks));
+				}
+				if !report.resolved_images.is_empty() {
+					obj.insert("resolvedImages".into(), json!(report.resolved_images));
 				}
 				Value::Object(obj)
 			};
@@ -2082,6 +2176,24 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
 		}
+		"polaris_push_instance" => {
+			let file = opt_str(args, "file").ok_or_else(|| anyhow::anyhow!("Missing required argument 'file'"))?;
+			let parent =
+				opt_str(args, "parent").ok_or_else(|| anyhow::anyhow!("Missing required argument 'parent'"))?;
+			let replace = opt_bool(args, "replace").unwrap_or(true);
+			let name = opt_str(args, "name");
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let val = push_instance::run_push_instance(
+				&target,
+				PathBuf::from(file),
+				&parent,
+				replace,
+				name,
+				opt_timeout_ms(args, 30),
+			)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
 		"polaris_save" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let notes = opt_str(args, "notes");
@@ -2093,6 +2205,19 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			} else {
 				raw
 			};
+			Ok((val, !ok))
+		}
+		"polaris_smoke_play" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let opts = smoke_play::SmokePlayOptions {
+				duration_sec: args.get("duration").and_then(Value::as_f64).unwrap_or(3.0),
+				void_y: args.get("voidY").and_then(Value::as_f64).unwrap_or(-50.0),
+				boot_timeout_sec: opt_u64(args, "bootTimeout").unwrap_or(15),
+				stop_timeout_sec: opt_u64(args, "stopTimeout").unwrap_or(8),
+				require_player: opt_bool(args, "requirePlayer").unwrap_or(true),
+			};
+			let val = smoke_play::run_smoke_play(&target, &opts)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
 		}
 		"polaris_switch_project" => {
@@ -2556,7 +2681,7 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_tree",
-			"description": "Read compact DataModel hierarchy slice (supports path='@selection') without writing Luau.",
+			"description": "Read compact DataModel hierarchy slice (supports path='@selection'). Pass bounds=true for native JSON with pos, size, SpawnLocations, ProximityPrompts, and Lighting.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
@@ -2565,7 +2690,8 @@ pub fn tool_definitions() -> Value {
 					"classFilter": { "type": "array", "items": { "type": "string" } },
 					"maxNodes": { "type": "integer", "default": 120 },
 					"scriptsOnly": { "type": "boolean", "default": false },
-					"compact": { "type": "boolean", "default": true },
+					"bounds": { "type": "boolean", "default": false },
+					"compact": { "type": "boolean" },
 					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
 					"project": { "type": "string" },
 					"autoStart": { "type": "boolean", "default": true },
@@ -2691,12 +2817,14 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_check",
-			"description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, and require cycles.",
+			"description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, require cycles, and optional `typecheck` via luau-analyze / luau-lsp.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"target": { "type": "string" },
 					"files": { "type": "array", "items": { "type": "string" } },
+					"typecheck": { "type": "boolean", "default": false },
+					"sourcemap": { "type": "string" },
 					"useDaemon": { "type": "boolean", "default": true },
 					"compact": { "type": "boolean", "default": true }
 				}
@@ -2704,12 +2832,13 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_audit_assets",
-			"description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references.",
+			"description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references. With studio=true verifies preload + Sound.TimeLength > 0.05 (mute/403). With resolveImages=true batch-resolves DecalId -> real ImageId.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string" },
 					"studio": { "type": "boolean", "default": false },
+					"resolveImages": { "type": "boolean", "default": false },
 					"includeReferences": { "type": "boolean", "default": false },
 					"includeOkChecks": { "type": "boolean", "default": false },
 					"maxIssues": { "type": "integer", "default": 50 },
@@ -2745,6 +2874,23 @@ pub fn tool_definitions() -> Value {
 			}
 		},
 		{
+			"name": "polaris_push_instance",
+			"description": "Inject a single .rbxmx or .rbxm model/UI file into a Studio parent (e.g. game.Workspace.Map or game.StarterGui) with atomic Ctrl+Z undo, even in --scripts-only mode.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["file", "parent"],
+				"properties": {
+					"file": { "type": "string" },
+					"parent": { "type": "string" },
+					"replace": { "type": "boolean", "default": true },
+					"name": { "type": "string" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 30 }
+				}
+			}
+		},
+		{
 			"name": "polaris_save",
 			"description": "Commit Team Create script drafts and trigger Studio save.",
 			"inputSchema": {
@@ -2755,6 +2901,22 @@ pub fn tool_definitions() -> Value {
 					"project": { "type": "string" },
 					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 20 }
+				}
+			}
+		},
+		{
+			"name": "polaris_smoke_play",
+			"description": "Atomic Smoke Playtest: starts Play for N seconds, captures separate Server and Client errors/warnings with stacktraces, verifies LocalPlayer spawned and did not fall into void (Y < voidY), stops Play automatically, and returns structured JSON { ok, serverErrors, clientErrors, warnings, playerPos }.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"duration": { "type": "number", "default": 3.0 },
+					"voidY": { "type": "number", "default": -50.0 },
+					"bootTimeout": { "type": "integer", "default": 15 },
+					"stopTimeout": { "type": "integer", "default": 8 },
+					"requirePlayer": { "type": "boolean", "default": true },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true }
 				}
 			}
 		},

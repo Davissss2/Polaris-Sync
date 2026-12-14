@@ -11,7 +11,7 @@ use std::{io::Result, net::TcpListener, sync::Arc};
 
 use crate::{
 	constants::MAX_PAYLOAD_SIZE,
-	core::{changes::Changes, Core},
+	core::{changes::Changes, snapshot::Snapshot, Core},
 	project::ProjectDetails,
 };
 
@@ -43,6 +43,7 @@ pub enum Message {
 	DiffRequest(DiffRequest),
 	PullRequest(PullRequest),
 	PullInstanceRequest(PullInstanceRequest),
+	PushInstanceRequest(PushInstanceRequest),
 	SavePlaceRequest(SavePlaceRequest),
 	InspectFileRequest(InspectFileRequest),
 	SyncAckRequest(SyncAckRequest),
@@ -111,6 +112,17 @@ pub struct PullRequest {
 pub struct PullInstanceRequest {
 	pub request_id: String,
 	pub instance_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushInstanceRequest {
+	pub request_id: String,
+	pub parent_path: String,
+	pub replace: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub name_override: Option<String>,
+	pub snapshot: Box<Snapshot>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -193,6 +205,8 @@ pub struct TreeRequest {
 	pub class_filter: Option<Vec<String>>,
 	pub max_nodes: usize,
 	pub scripts_only: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub bounds: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -336,6 +350,7 @@ impl Server {
 				.service(sync_ops::push)
 				.service(sync_ops::pull)
 				.service(sync_ops::pull_instance)
+				.service(sync_ops::push_instance)
 				.service(sync_ops::save_place)
 				.service(sync_ops::diff)
 				.service(sync_ops::sync_file)

@@ -110,6 +110,7 @@ export type Message =
 	| DiffRequest
 	| PullRequest
 	| PullInstanceRequest
+	| PushInstanceRequest
 	| SavePlaceRequest
 	| InspectFileRequest
 	| SyncAckRequest
@@ -130,6 +131,7 @@ export type MessageKind =
 	| "DiffRequest"
 	| "PullRequest"
 	| "PullInstanceRequest"
+	| "PushInstanceRequest"
 	| "SavePlaceRequest"
 	| "InspectFileRequest"
 	| "SyncAckRequest"
@@ -173,6 +175,14 @@ export type PullRequest = {
 export type PullInstanceRequest = {
 	requestId: string,
 	instancePath: string,
+}
+
+export type PushInstanceRequest = {
+	requestId: string,
+	parentPath: string,
+	replace: boolean?,
+	nameOverride: string?,
+	snapshot: Snapshot,
 }
 
 export type SavePlaceRequest = {
@@ -234,6 +244,7 @@ export type TreeRequest = {
 	classFilter: { string }?,
 	maxNodes: number?,
 	scriptsOnly: boolean?,
+	bounds: boolean?,
 }
 
 export type InspectInstanceRequest = {

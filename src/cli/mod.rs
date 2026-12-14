@@ -29,14 +29,17 @@ mod plugin;
 mod pull;
 mod pull_instance;
 mod push;
+mod push_instance;
 mod save;
 mod serve;
+mod smoke_play;
 mod sourcemap;
 mod status;
 mod stop;
 mod studio;
 mod switch_port;
 mod sync_file;
+mod tree;
 mod workspace;
 
 lazy_static! {
@@ -173,9 +176,12 @@ impl Cli {
 			Commands::Push(command) => command.main(),
 			Commands::Pull(command) => command.main(),
 			Commands::PullInstance(command) => command.main(),
+			Commands::PushInstance(command) => command.main(),
 			Commands::Save(command) => command.main(),
+			Commands::SmokePlay(command) => command.main(),
 			Commands::Diff(command) => command.main(),
 			Commands::SyncFile(command) => command.main(),
+			Commands::Tree(command) => command.main(),
 			Commands::Check(command) => command.main(),
 			Commands::AuditAssets(command) => command.main(),
 			Commands::Mcp(command) => command.main(),
@@ -205,9 +211,12 @@ pub enum Commands {
 	Push(push::Push),
 	Pull(pull::Pull),
 	PullInstance(pull_instance::PullInstance),
+	PushInstance(push_instance::PushInstance),
 	Save(save::Save),
+	SmokePlay(smoke_play::SmokePlay),
 	Diff(diff::Diff),
 	SyncFile(sync_file::SyncFile),
+	Tree(tree::Tree),
 	Check(check::Check),
 	AuditAssets(audit_assets::AuditAssets),
 	Mcp(mcp::Mcp),
