@@ -566,4 +566,36 @@ impl Queue {
 	pub fn has_other_edit_client(&self, client_id: u32) -> Option<(u32, String)> {
 		self.active_edit_clients().into_iter().find(|(id, _)| *id != client_id)
 	}
+
+	/// Evicts a stale `"edit"` listener that shares the same Studio place name
+	/// and has been idle for at least `min_idle_ms` (e.g. after Studio reload or
+	/// Edit <-> Play transition without an explicit `/unsubscribe`), preventing
+	/// false 409 Conflict rejections during silent reconnect.
+	pub fn evict_stale_same_name_edit(&self, client_id: u32, name: &str, min_idle_ms: u64) -> usize {
+		let now = now_ms();
+		let mut evicted = Vec::new();
+		{
+			let mut listeners = self.listeners.write().unwrap();
+			listeners.retain(|l| {
+				if !l.is_internal
+					&& l.role == "edit"
+					&& l.id != client_id
+					&& l.name.eq_ignore_ascii_case(name)
+					&& now.saturating_sub(l.last_seen.load(Ordering::Relaxed)) >= min_idle_ms
+				{
+					evicted.push(l.id);
+					false
+				} else {
+					true
+				}
+			});
+		}
+		if !evicted.is_empty() {
+			let mut queues = self.queues.write().unwrap();
+			for id in &evicted {
+				queues.remove(id);
+			}
+		}
+		evicted.len()
+	}
 }

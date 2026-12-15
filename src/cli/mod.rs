@@ -12,6 +12,7 @@ use std::{
 use crate::util;
 
 mod audit_assets;
+mod bind;
 mod build;
 mod check;
 pub(crate) mod client_util;
@@ -32,13 +33,16 @@ mod push;
 mod push_instance;
 mod save;
 mod serve;
+mod ship;
 mod smoke_play;
+mod snapshot;
 mod sourcemap;
 mod status;
 mod stop;
 mod studio;
 mod switch_port;
 mod sync_file;
+mod toolchain;
 mod tree;
 mod workspace;
 
@@ -190,6 +194,11 @@ impl Cli {
 			Commands::Workspace(command) => command.main(),
 			Commands::Config(command) => command.main(),
 			Commands::Doc(command) => command.main(),
+			Commands::Bind(command) => command.main(),
+			Commands::Toolchain(command) => command.main(),
+			Commands::Ship(command) => command.main(),
+			Commands::Snapshot(command) => command.main(),
+			Commands::Restore(command) => command.main(),
 		}
 	}
 }
@@ -198,6 +207,11 @@ impl Cli {
 pub enum Commands {
 	Init(init::Init),
 	Serve(serve::Serve),
+	Bind(bind::Bind),
+	Toolchain(toolchain::Toolchain),
+	Ship(ship::Ship),
+	Snapshot(snapshot::Snapshot),
+	Restore(snapshot::RestoreArgs),
 	Build(build::Build),
 	Sourcemap(sourcemap::Sourcemap),
 	Stop(stop::Stop),

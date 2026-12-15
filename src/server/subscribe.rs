@@ -41,7 +41,10 @@ async fn main(
 		return response;
 	}
 
-	let core = match router.resolve(&http_request, None, request.place_id, request.game_id) {
+	let place_id = request.place_id.filter(|&id| id != 0);
+	let game_id = request.game_id.filter(|&id| id != 0);
+
+	let core = match router.resolve_with_name(&http_request, None, place_id, game_id, Some(&request.name)) {
 		Ok(core) => core,
 		Err(reason) => return HttpResponse::Conflict().body(reason),
 	};
@@ -51,7 +54,7 @@ async fn main(
 	{
 		let project = core.project();
 
-		if let Err(reason) = project.accepts_place(request.place_id, request.game_id) {
+		if let Err(reason) = project.accepts_place(place_id, game_id) {
 			trace!("Rejected subscription from {}: {reason}", request.name);
 
 			return HttpResponse::Conflict().body(reason);
@@ -60,8 +63,11 @@ async fn main(
 
 	// Prevent two different Roblox Studio windows from editing the same project
 	// simultaneously (which would corrupt disk/Studio via competing syncback).
+	// Evict stale listeners from the same place (e.g. Studio crash or Edit<->Play reload).
 	// Playtest server/client bridges are always allowed alongside the Edit client.
 	if request.role == "edit" {
+		core.queue()
+			.evict_stale_same_name_edit(request.client_id, &request.name, 3_000);
 		if let Some((other_id, other_name)) = core.queue().has_other_edit_client(request.client_id) {
 			trace!(
 				"Rejected duplicate edit subscription from {} (client {}); already attached: {} (client {})",
@@ -77,7 +83,7 @@ async fn main(
 	}
 
 	let mode = if request.role == "edit" { "edit" } else { "play" };
-	core.note_studio_info(request.place_id, request.game_id, Some(mode), request.team_create);
+	core.note_studio_info(place_id, game_id, Some(mode), request.team_create);
 
 	let subscribed = core
 		.queue()

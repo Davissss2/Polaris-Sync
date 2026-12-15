@@ -17,6 +17,17 @@ pub struct ExecLog {
 	pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MappedStackFrame {
+	pub studio_path: String,
+	pub disk_path: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub line: Option<usize>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub context: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecResult {
@@ -32,6 +43,8 @@ pub struct ExecResult {
 	pub error: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub traceback: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub mapped_stack: Vec<MappedStackFrame>,
 	#[serde(default = "default_mode")]
 	pub mode: String,
 	#[serde(default)]

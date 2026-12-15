@@ -161,6 +161,10 @@ pub struct Serve {
 	#[arg(long = "multi", value_name = "PROJECT", num_args = 1..)]
 	multi: Vec<PathBuf>,
 
+	/// Auto-discover and serve all `*/default.project.json` projects under a workspace folder on one fixed port
+	#[arg(short = 'w', long = "workspace", value_name = "DIR")]
+	workspace: Option<PathBuf>,
+
 	/// Server host name
 	#[arg(short = 'H', long)]
 	host: Option<String>,
@@ -212,6 +216,10 @@ impl Serve {
 			return match sub {
 				ServeSubcommand::Stop(cmd) => cmd.main(),
 			};
+		}
+
+		if self.workspace.is_some() {
+			return self.serve_workspace();
 		}
 
 		if !self.multi.is_empty() {
@@ -449,6 +457,134 @@ impl Serve {
 		Ok(())
 	}
 
+	fn serve_workspace(self) -> Result<()> {
+		let config = Config::new();
+
+		if !self.polaris_spawn && (self.run_async || config.run_async) {
+			return self.spawn();
+		}
+
+		let ws_raw = self.workspace.clone().unwrap();
+		let ws_dir = ws_raw.resolve()?;
+		let discovered = crate::server::router::discover_workspace_projects(&ws_dir)
+			.map_err(|e| anyhow::anyhow!(e))?;
+
+		if discovered.is_empty() {
+			bail!(
+				"No Roblox projects (`default.project.json` or `*.project.json`) found under {}",
+				ws_dir.display().to_string().bold()
+			);
+		}
+
+		let scripts_only = self.scripts_only || config.scripts_only;
+		let validate_luau = !self.no_validate && config.validate_luau;
+		let auto_accept = util::env_yes();
+
+		let mut resolved_paths = Vec::new();
+		let mut cores = Vec::new();
+		let mut skipped = Vec::new();
+
+		for proj_path in discovered {
+			match Project::load(&proj_path) {
+				Ok(project) if project.is_place() => {
+					match Core::new_with_options(project, true, scripts_only, validate_luau) {
+						Ok(core) => {
+							if auto_accept {
+								core.consent().set_auto_accept(true);
+							}
+							resolved_paths.push(proj_path);
+							cores.push(Arc::new(core));
+						}
+						Err(err) => {
+							argon_warn!("Skipping {}: {}", proj_path.display(), err);
+							skipped.push(proj_path.to_string_lossy().to_string());
+						}
+					}
+				}
+				Ok(_) => {
+					skipped.push(proj_path.to_string_lossy().to_string());
+				}
+				Err(err) => {
+					argon_warn!("Skipping {}: {}", proj_path.display(), err);
+					skipped.push(proj_path.to_string_lossy().to_string());
+				}
+			}
+		}
+
+		if cores.is_empty() {
+			bail!(
+				"No valid place projects found under {}",
+				ws_dir.display().to_string().bold()
+			);
+		}
+
+		let host = self.host.unwrap_or_else(|| config.host.clone());
+		let requested_port = self.port.unwrap_or(config.port);
+		let port = resolve_port(&host, requested_port, config.scan_ports)?;
+
+		let first_project = resolved_paths.first().cloned();
+		sessions::add_with_projects(
+			self.session.or_else(|| Some(String::from("workspace"))),
+			Some(host.clone()),
+			Some(port),
+			process::id(),
+			config.run_async,
+			first_project,
+			resolved_paths.clone(),
+		)?;
+
+		let token = resolve_token(self.secure)?;
+		let routes_summary: Vec<serde_json::Value> = cores
+			.iter()
+			.map(|c| {
+				let p = c.project();
+				serde_json::json!({
+					"name": p.name,
+					"project": p.path.to_string_lossy(),
+					"placeIds": p.place_ids,
+					"gameId": p.game_id,
+				})
+			})
+			.collect();
+
+		let server = Server::new_workspace(cores, ws_dir.clone(), &host, port, token);
+
+		if !self.no_switch_plugin {
+			if let Ok(target) = crate::plugin_target::write_target(&host, port, Vec::new(), None) {
+				crate::plugin_target::notify_other_sessions_async(target);
+			}
+		}
+
+		if Cli::json() {
+			println!(
+				"{}",
+				serde_json::to_string(&serde_json::json!({
+					"address": server::format_address(&host, port),
+					"host": host,
+					"port": port,
+					"workspace": ws_dir.to_string_lossy(),
+					"multiProject": true,
+					"routeCount": resolved_paths.len(),
+					"routes": routes_summary,
+					"skipped": skipped,
+					"scriptsOnly": scripts_only,
+					"validateLuau": validate_luau,
+				}))?
+			);
+		} else {
+			argon_info!(
+				"Workspace daemon serving {} projects from {} on {} (auto-routed by placeId/gameId/name{})",
+				resolved_paths.len().to_string().bold(),
+				ws_dir.display().to_string().bold(),
+				server::format_address(&host, port).bold(),
+				if scripts_only { ", scripts-only" } else { "" }
+			);
+		}
+
+		server.start()?;
+		Ok(())
+	}
+
 	fn spawn(self) -> Result<()> {
 		let mut args = vec![String::from("serve")];
 
@@ -465,6 +601,11 @@ impl Serve {
 			for m in self.multi {
 				args.push(m.to_string());
 			}
+		}
+
+		if let Some(workspace) = self.workspace {
+			args.push("--workspace".into());
+			args.push(workspace.to_string());
 		}
 
 		if let Some(host) = self.host {

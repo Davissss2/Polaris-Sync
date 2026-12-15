@@ -43,6 +43,30 @@ pub struct SmokePlay {
 	#[arg(long)]
 	no_require_player: bool,
 
+	/// Optional Luau file or inline script to execute on Client during Playtest
+	#[arg(long = "client-probe")]
+	client_probe: Option<String>,
+
+	/// Optional Luau file or inline script to execute on Server during Playtest
+	#[arg(long = "server-probe")]
+	server_probe: Option<String>,
+
+	/// Run client UI audit (TextFits=false, AbsolutePosition/Size overlaps, ScreenOrientation=Sensor)
+	#[arg(long = "check-ui")]
+	check_ui: bool,
+
+	/// Optional Core Loop trigger action (Luau file or inline code, e.g. button click / attack remote)
+	#[arg(long = "trigger")]
+	trigger: Option<String>,
+
+	/// Context where `--trigger` runs (`client` or `server`)
+	#[arg(long = "trigger-mode", default_value = "client")]
+	trigger_mode: String,
+
+	/// Seconds to wait after `--trigger` before collecting probes and logs
+	#[arg(long = "trigger-wait", default_value_t = 0.5)]
+	trigger_wait: f64,
+
 	/// Project path (for multi-project routing)
 	#[arg(long)]
 	project: Option<PathBuf>,
@@ -67,6 +91,12 @@ pub struct SmokePlayOptions {
 	pub boot_timeout_sec: u64,
 	pub stop_timeout_sec: u64,
 	pub require_player: bool,
+	pub client_probe: Option<String>,
+	pub server_probe: Option<String>,
+	pub check_ui: bool,
+	pub trigger: Option<String>,
+	pub trigger_mode: String,
+	pub trigger_wait_sec: f64,
 }
 
 impl Default for SmokePlayOptions {
@@ -77,6 +107,12 @@ impl Default for SmokePlayOptions {
 			boot_timeout_sec: 15,
 			stop_timeout_sec: 8,
 			require_player: true,
+			client_probe: None,
+			server_probe: None,
+			check_ui: false,
+			trigger: None,
+			trigger_mode: String::from("client"),
+			trigger_wait_sec: 0.5,
 		}
 	}
 }
@@ -91,6 +127,12 @@ impl SmokePlay {
 			boot_timeout_sec: self.boot_timeout,
 			stop_timeout_sec: self.stop_timeout,
 			require_player: !self.no_require_player,
+			client_probe: self.client_probe,
+			server_probe: self.server_probe,
+			check_ui: self.check_ui,
+			trigger: self.trigger,
+			trigger_mode: self.trigger_mode,
+			trigger_wait_sec: self.trigger_wait,
 		};
 
 		let value = run_smoke_play(&target, &opts)?;
@@ -312,6 +354,167 @@ return res
 	)
 }
 
+fn resolve_luau_input(raw: &str) -> Result<String> {
+	let trimmed = raw.trim();
+	if trimmed.is_empty() {
+		anyhow::bail!("Empty Luau probe/trigger input");
+	}
+	if !trimmed.contains('\n') {
+		let p = std::path::Path::new(trimmed);
+		if p.is_file() {
+			return Ok(std::fs::read_to_string(p)?);
+		}
+	}
+	Ok(raw.to_owned())
+}
+
+fn build_ui_check_luau() -> &'static str {
+	r#"
+local Players = game:GetService("Players")
+local StarterGui = game:GetService("StarterGui")
+local lp = Players.LocalPlayer
+local playerGui = lp and lp:FindFirstChildOfClass("PlayerGui")
+
+local issues = {}
+local textOverflowCount = 0
+local overlapCount = 0
+local maxIssues = 60
+
+local function pushIssue(entry)
+	if #issues < maxIssues then
+		table.insert(issues, entry)
+	end
+end
+
+local starterOri = tostring(StarterGui.ScreenOrientation)
+local playerOri = playerGui and tostring(playerGui.ScreenOrientation) or starterOri
+local sensorOrientation = (StarterGui.ScreenOrientation == Enum.ScreenOrientation.Sensor)
+	or (playerGui ~= nil and playerGui.ScreenOrientation == Enum.ScreenOrientation.Sensor)
+
+if sensorOrientation then
+	pushIssue({
+		kind = "sensorOrientation",
+		severity = "error",
+		path = playerGui and playerGui:GetFullName() or "StarterGui",
+		detail = "ScreenOrientation is Sensor (rotates unpredictably on mobile; lock LandscapeSensor or Portrait)",
+	})
+end
+
+local function isEffectivelyVisible(gui)
+	local cur = gui
+	while cur do
+		if cur:IsA("LayerCollector") then
+			if not cur.Enabled then
+				return false
+			end
+			return true
+		elseif cur:IsA("GuiObject") then
+			if not cur.Visible then
+				return false
+			end
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function isVisualLeaf(obj)
+	if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+		return obj.Text ~= "" and obj.TextTransparency < 0.95
+	end
+	if obj:IsA("ImageButton") then
+		return obj.ImageTransparency < 0.95 or obj.BackgroundTransparency < 0.95
+	end
+	return false
+end
+
+local function isAncestorOrDescendant(a, b)
+	return a:IsDescendantOf(b) or b:IsDescendantOf(a)
+end
+
+if playerGui then
+	for _, gui in ipairs(playerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled then
+			local boxes = {}
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if desc:IsA("GuiObject") and isEffectivelyVisible(desc) then
+					local sz = desc.AbsoluteSize
+					local pos = desc.AbsolutePosition
+					if sz.X >= 2 and sz.Y >= 2 then
+						if (desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox"))
+							and desc.Text ~= ""
+							and desc.TextTransparency < 0.95
+						then
+							local fits = desc.TextFits
+							if not fits then
+								textOverflowCount += 1
+								local tb = desc.TextBounds
+								pushIssue({
+									kind = "textOverflow",
+									severity = "error",
+									path = desc:GetFullName(),
+									text = string.sub(desc.Text, 1, 60),
+									size = { x = math.floor(sz.X + 0.5), y = math.floor(sz.Y + 0.5) },
+									textBounds = { x = math.floor(tb.X + 0.5), y = math.floor(tb.Y + 0.5) },
+								})
+							end
+						end
+
+						if isVisualLeaf(desc) then
+							table.insert(boxes, {
+								inst = desc,
+								x1 = pos.X,
+								y1 = pos.Y,
+								x2 = pos.X + sz.X,
+								y2 = pos.Y + sz.Y,
+								area = sz.X * sz.Y,
+							})
+						end
+					end
+				end
+			end
+
+			for i = 1, #boxes do
+				local a = boxes[i]
+				for j = i + 1, #boxes do
+					local b = boxes[j]
+					if not isAncestorOrDescendant(a.inst, b.inst) then
+						local ix = math.min(a.x2, b.x2) - math.max(a.x1, b.x1)
+						local iy = math.min(a.y2, b.y2) - math.max(a.y1, b.y1)
+						if ix > 4 and iy > 4 then
+							local interArea = ix * iy
+							local minArea = math.min(a.area, b.area)
+							if minArea > 0 and (interArea / minArea) >= 0.15 then
+								overlapCount += 1
+								pushIssue({
+									kind = "overlap",
+									severity = "error",
+									a = a.inst:GetFullName(),
+									b = b.inst:GetFullName(),
+									overlapPx = { w = math.floor(ix + 0.5), h = math.floor(iy + 0.5) },
+								})
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+return {
+	ok = (not sensorOrientation) and textOverflowCount == 0 and overlapCount == 0,
+	screenOrientation = playerOri,
+	starterOrientation = starterOri,
+	sensorOrientation = sensorOrientation,
+	textOverflowCount = textOverflowCount,
+	overlapCount = overlapCount,
+	issueCount = textOverflowCount + overlapCount + (sensorOrientation and 1 or 0),
+	issues = issues,
+}
+"#
+}
+
 fn push_dedup_logs(
 	entries: Vec<Value>,
 	default_role: &str,
@@ -492,6 +695,10 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 	let mut humanoid_health: Option<f64> = None;
 	let mut humanoid_state: Option<String> = None;
 	let mut probe_error: Option<String> = None;
+	let mut trigger_result: Option<Value> = None;
+	let mut ui_check_result: Option<Value> = None;
+	let mut client_probe_result: Option<Value> = None;
+	let mut server_probe_result: Option<Value> = None;
 
 	if !server_connected && !client_connected {
 		failure_reasons.push(format!(
@@ -510,7 +717,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		// Probe LocalPlayer spawn + position + void check
 		let probe_mode = if client_connected { "client" } else { "server" };
 		let probe_code = build_player_probe_luau(opts.void_y);
-		match exec::run_exec(target, &probe_code, probe_mode, 5000, false, false, false) {
+		match exec::run_exec(target, &probe_code, probe_mode, 5000, true, false, false) {
 			Ok(res) if res.ok => {
 				player_spawned = res.result.get("spawned").and_then(Value::as_bool).unwrap_or(false);
 				fell_to_void = res.result.get("fellToVoid").and_then(Value::as_bool).unwrap_or(false);
@@ -534,6 +741,152 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			}
 			Err(err) => {
 				probe_error = Some(err.to_string());
+			}
+		}
+
+		// Optional Core Loop trigger action (e.g. click/attack/remote) before UI & custom probes
+		if let Some(ref raw_trigger) = opts.trigger {
+			let trig_mode = match opts.trigger_mode.to_ascii_lowercase().as_str() {
+				"server" if server_connected => "server",
+				"client" if client_connected => "client",
+				_ if client_connected => "client",
+				_ => "server",
+			};
+			match resolve_luau_input(raw_trigger) {
+				Ok(code) => match exec::run_exec(target, &code, trig_mode, 10_000, true, true, false) {
+					Ok(res) => {
+						if !res.ok {
+							failure_reasons.push(format!(
+								"Trigger ({trig_mode}) failed: {}",
+								res.error.as_deref().unwrap_or("unknown error")
+							));
+						} else if res.result.as_bool() == Some(false)
+							|| res.result.get("ok").and_then(Value::as_bool) == Some(false)
+						{
+							failure_reasons.push(format!("Trigger ({trig_mode}) returned false/not-ok"));
+						}
+						trigger_result = Some(serde_json::to_value(res).unwrap_or(Value::Null));
+					}
+					Err(err) => {
+						failure_reasons.push(format!("Trigger ({trig_mode}) error: {err}"));
+						trigger_result = Some(json!({ "ok": false, "error": err.to_string() }));
+					}
+				},
+				Err(err) => {
+					failure_reasons.push(format!("Trigger load error: {err}"));
+					trigger_result = Some(json!({ "ok": false, "error": err.to_string() }));
+				}
+			}
+			let wait_s = opts.trigger_wait_sec.clamp(0.0, 10.0);
+			if wait_s > 0.0 {
+				thread::sleep(Duration::from_secs_f64(wait_s));
+			}
+		}
+
+		// Optional UI audit on Client (TextFits, AbsolutePosition/Size overlap, ScreenOrientation=Sensor)
+		if opts.check_ui {
+			if client_connected {
+				match exec::run_exec(target, build_ui_check_luau(), "client", 8000, true, false, false) {
+					Ok(res) if res.ok => {
+						let ui_ok = res.result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+						if !ui_ok {
+							let to = res.result.get("textOverflowCount").and_then(Value::as_u64).unwrap_or(0);
+							let ov = res.result.get("overlapCount").and_then(Value::as_u64).unwrap_or(0);
+							let sen = res
+								.result
+								.get("sensorOrientation")
+								.and_then(Value::as_bool)
+								.unwrap_or(false);
+							failure_reasons.push(format!(
+								"UI check failed (textOverflow={to}, overlaps={ov}, sensorOrientation={sen})"
+							));
+						}
+						ui_check_result = Some(res.result);
+					}
+					Ok(res) => {
+						let err = res.error.unwrap_or_else(|| String::from("UI check failed"));
+						failure_reasons.push(format!("UI check execution failed: {err}"));
+						ui_check_result = Some(json!({ "ok": false, "error": err }));
+					}
+					Err(err) => {
+						failure_reasons.push(format!("UI check error: {err}"));
+						ui_check_result = Some(json!({ "ok": false, "error": err.to_string() }));
+					}
+				}
+			} else {
+				failure_reasons.push(String::from("UI check requested but Client Playtest bridge did not connect"));
+				ui_check_result = Some(json!({
+					"ok": false,
+					"error": "Client Playtest bridge not connected",
+				}));
+			}
+		}
+
+		// Optional custom client probe
+		if let Some(ref raw_cp) = opts.client_probe {
+			if client_connected {
+				match resolve_luau_input(raw_cp) {
+					Ok(code) => match exec::run_exec(target, &code, "client", 10_000, true, true, false) {
+						Ok(res) => {
+							if !res.ok {
+								failure_reasons.push(format!(
+									"Client probe failed: {}",
+									res.error.as_deref().unwrap_or("unknown error")
+								));
+							} else if res.result.as_bool() == Some(false)
+								|| res.result.get("ok").and_then(Value::as_bool) == Some(false)
+							{
+								failure_reasons.push(String::from("Client probe returned ok=false"));
+							}
+							client_probe_result = Some(serde_json::to_value(res).unwrap_or(Value::Null));
+						}
+						Err(err) => {
+							failure_reasons.push(format!("Client probe error: {err}"));
+							client_probe_result = Some(json!({ "ok": false, "error": err.to_string() }));
+						}
+					},
+					Err(err) => {
+						failure_reasons.push(format!("Client probe load error: {err}"));
+						client_probe_result = Some(json!({ "ok": false, "error": err.to_string() }));
+					}
+				}
+			} else {
+				failure_reasons.push(String::from("Client probe requested but Client bridge did not connect"));
+				client_probe_result = Some(json!({ "ok": false, "error": "Client bridge not connected" }));
+			}
+		}
+
+		// Optional custom server probe
+		if let Some(ref raw_sp) = opts.server_probe {
+			if server_connected {
+				match resolve_luau_input(raw_sp) {
+					Ok(code) => match exec::run_exec(target, &code, "server", 10_000, true, true, false) {
+						Ok(res) => {
+							if !res.ok {
+								failure_reasons.push(format!(
+									"Server probe failed: {}",
+									res.error.as_deref().unwrap_or("unknown error")
+								));
+							} else if res.result.as_bool() == Some(false)
+								|| res.result.get("ok").and_then(Value::as_bool) == Some(false)
+							{
+								failure_reasons.push(String::from("Server probe returned ok=false"));
+							}
+							server_probe_result = Some(serde_json::to_value(res).unwrap_or(Value::Null));
+						}
+						Err(err) => {
+							failure_reasons.push(format!("Server probe error: {err}"));
+							server_probe_result = Some(json!({ "ok": false, "error": err.to_string() }));
+						}
+					},
+					Err(err) => {
+						failure_reasons.push(format!("Server probe load error: {err}"));
+						server_probe_result = Some(json!({ "ok": false, "error": err.to_string() }));
+					}
+				}
+			} else {
+				failure_reasons.push(String::from("Server probe requested but Server bridge did not connect"));
+				server_probe_result = Some(json!({ "ok": false, "error": "Server bridge not connected" }));
 			}
 		}
 
@@ -629,6 +982,18 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 	if let Some(pe) = probe_error {
 		out.insert("probeError".into(), json!(pe));
 	}
+	if let Some(tr) = trigger_result {
+		out.insert("triggerResult".into(), tr);
+	}
+	if let Some(ui) = ui_check_result {
+		out.insert("uiCheck".into(), ui);
+	}
+	if let Some(cp) = client_probe_result {
+		out.insert("clientProbe".into(), cp);
+	}
+	if let Some(sp) = server_probe_result {
+		out.insert("serverProbe".into(), sp);
+	}
 	out.insert("serverErrors".into(), Value::Array(server_errors));
 	out.insert("clientErrors".into(), Value::Array(client_errors));
 	out.insert("warnings".into(), Value::Array(warnings));
@@ -661,5 +1026,11 @@ mod tests {
 		assert_eq!(srv_err.len(), 1);
 		assert_eq!(cli_err.len(), 1);
 		assert_eq!(warns.len(), 1);
+	}
+
+	#[test]
+	fn ui_check_luau_has_valid_syntax() {
+		let issues = crate::luau_check::validate_luau(build_ui_check_luau(), Some("ui_check.luau"));
+		assert!(issues.is_empty(), "UI check Luau syntax issues: {issues:?}");
 	}
 }

@@ -1544,7 +1544,117 @@ pub fn lint_luau_source_with_role(
 		i += 1;
 	}
 
+	// Include high-signal Roblox runtime traps (excluding legacy wait/spawn/delay already reported above)
+	for trap in lint_roblox_traps(source, file) {
+		if trap.rule != "trap-legacy-scheduler" {
+			warnings.push(trap);
+		}
+	}
+
 	warnings
+}
+
+/// Detects high-impact Roblox runtime traps (`--lint-traps`):
+/// - `GetDataStore` / `GetOrderedDataStore` without an `IsStudio()` guard in the same script
+/// - `:InvokeClient(` (server can hang indefinitely if a client disconnects/exploits)
+/// - `Lighting.Technology = ...` (script-not-writable at runtime; throws security error)
+/// - Legacy `wait(`, `spawn(`, `delay(` (prefer `task.wait`, `task.spawn`, `task.delay`)
+pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
+	let mut traps = Vec::new();
+	let mut clean_lines: Vec<(usize, String)> = Vec::new();
+	let mut in_block_comment = false;
+	let mut has_is_studio_guard = false;
+
+	for (idx, raw_line) in source.lines().enumerate() {
+		let line_no = idx + 1;
+		let line = if in_block_comment {
+			if let Some(pos) = raw_line.find("]]") {
+				in_block_comment = false;
+				&raw_line[pos + 2..]
+			} else {
+				continue;
+			}
+		} else {
+			raw_line
+		};
+
+		let trimmed = line.trim_start();
+		if trimmed.starts_with("--[[") {
+			if !trimmed.contains("]]") {
+				in_block_comment = true;
+			}
+			continue;
+		}
+
+		let code_part = line.split("--").next().unwrap_or(line);
+		if code_part.trim().is_empty() {
+			continue;
+		}
+		if code_part.contains("IsStudio(") {
+			has_is_studio_guard = true;
+		}
+		clean_lines.push((line_no, code_part.to_owned()));
+	}
+
+	for (line_no, code_part) in &clean_lines {
+		// 1. GetDataStore / GetOrderedDataStore without RunService:IsStudio() guard
+		if !has_is_studio_guard
+			&& (code_part.contains("GetDataStore(") || code_part.contains("GetOrderedDataStore("))
+		{
+			traps.push(LintWarning {
+				file: file.map(str::to_owned),
+				line: *line_no,
+				rule: String::from("trap-datastore-no-studio-guard"),
+				message: String::from(
+					"GetDataStore/GetOrderedDataStore called without RunService:IsStudio() guard (risks writing LIVE DataStores from Studio)",
+				),
+			});
+		}
+
+		// 2. RemoteFunction:InvokeClient(...)
+		if code_part.contains(":InvokeClient(") {
+			traps.push(LintWarning {
+				file: file.map(str::to_owned),
+				line: *line_no,
+				rule: String::from("trap-invoke-client"),
+				message: String::from(
+					"RemoteFunction:InvokeClient() can hang the server forever if the client disconnects or exploits; use RemoteEvent instead",
+				),
+			});
+		}
+
+		// 3. Lighting.Technology = ... (assignment, not == comparison)
+		if let Some(pos) = code_part.find(".Technology") {
+			let after = code_part[pos + ".Technology".len()..].trim_start();
+			if after.starts_with('=') && !after.starts_with("==") {
+				let before = &code_part[..pos];
+				if before.contains("Lighting") || before.contains("lighting") {
+					traps.push(LintWarning {
+						file: file.map(str::to_owned),
+						line: *line_no,
+						rule: String::from("trap-lighting-technology-assign"),
+						message: String::from(
+							"Lighting.Technology is not writable by scripts at runtime (throws security error in Playtest); set it in Studio properties instead",
+						),
+					});
+				}
+			}
+		}
+
+		// 4. Legacy global wait(), spawn(), delay()
+		for (legacy, modern) in [("wait", "task.wait"), ("spawn", "task.spawn"), ("delay", "task.delay")] {
+			if has_bare_call(code_part, legacy) {
+				traps.push(LintWarning {
+					file: file.map(str::to_owned),
+					line: *line_no,
+					rule: String::from("trap-legacy-scheduler"),
+					message: format!("Legacy '{legacy}()' is deprecated and throttled; replace with '{modern}()'"),
+				});
+			}
+		}
+	}
+
+	traps
 }
 
 /// Extracts simple static `require(...)` chains like `require(script.Parent.Foo)`
@@ -1800,5 +1910,39 @@ end
 		let good = "while true do\n\ttask.wait(1)\nend\n";
 		let good_w = lint_luau_source(good, Some("src/Server/Good.server.luau"), false);
 		assert!(good_w.is_empty(), "expected no warnings, got: {good_w:?}");
+	}
+
+	#[test]
+	fn lint_roblox_traps_catches_all_four_patterns_and_respects_guards() {
+		let bad = r#"
+local ds = game:GetService("DataStoreService"):GetDataStore("PlayerData")
+local res = remoteFunc:InvokeClient(player, "ping")
+game.Lighting.Technology = Enum.Technology.Future
+wait(0.2)
+spawn(function() end)
+delay(1, function() end)
+"#;
+		let traps = lint_roblox_traps(bad, Some("src/Server/Data.server.luau"));
+		assert!(traps.iter().any(|t| t.rule == "trap-datastore-no-studio-guard"));
+		assert!(traps.iter().any(|t| t.rule == "trap-invoke-client"));
+		assert!(traps.iter().any(|t| t.rule == "trap-lighting-technology-assign"));
+		assert_eq!(
+			traps.iter().filter(|t| t.rule == "trap-legacy-scheduler").count(),
+			3
+		);
+
+		let safe = r#"
+local RunService = game:GetService("RunService")
+if not RunService:IsStudio() then
+	local ds = game:GetService("DataStoreService"):GetDataStore("PlayerData")
+end
+if game.Lighting.Technology == Enum.Technology.Future then
+	task.wait(0.1)
+	task.spawn(function() end)
+	task.delay(1, function() end)
+end
+"#;
+		let safe_traps = lint_roblox_traps(safe, Some("src/Server/Safe.server.luau"));
+		assert!(safe_traps.is_empty(), "expected 0 traps, got: {safe_traps:?}");
 	}
 }

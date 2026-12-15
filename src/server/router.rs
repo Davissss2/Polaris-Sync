@@ -44,12 +44,75 @@ pub struct RouteInfo {
 pub struct Router {
 	routes: RwLock<Vec<RouteEntry>>,
 	client_routes: RwLock<HashMap<u32, String>>,
+	workspace_dir: RwLock<Option<PathBuf>>,
+	default_scripts_only: RwLock<bool>,
+	default_validate_luau: RwLock<bool>,
+}
+
+/// Auto-discovers all Roblox place projects inside a workspace directory
+/// (e.g. `games/*/default.project.json`, falling back to `games/*/*.project.json`,
+/// or a direct `<dir>/default.project.json`).
+pub fn discover_workspace_projects(workspace_dir: &Path) -> Result<Vec<PathBuf>, String> {
+	let root = workspace_dir
+		.canonicalize()
+		.unwrap_or_else(|_| workspace_dir.to_path_buf());
+	if !root.is_dir() {
+		return Err(format!("Workspace directory does not exist: {}", root.display()));
+	}
+
+	let mut found: Vec<PathBuf> = Vec::new();
+	let direct = root.join("default.project.json");
+	if direct.is_file() {
+		found.push(direct);
+	}
+
+	let entries = std::fs::read_dir(&root)
+		.map_err(|e| format!("Failed to read workspace directory {}: {e}", root.display()))?;
+
+	let mut subdirs: Vec<PathBuf> = entries
+		.filter_map(|e| e.ok())
+		.map(|e| e.path())
+		.filter(|p| p.is_dir())
+		.filter(|p| {
+			let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+			!name.starts_with('.') && name != "node_modules" && name != "Packages" && name != "target"
+		})
+		.collect();
+	subdirs.sort();
+
+	for dir in subdirs {
+		let candidate = dir.join("default.project.json");
+		if candidate.is_file() {
+			found.push(candidate);
+			continue;
+		}
+		if let Ok(inner) = std::fs::read_dir(&dir) {
+			let mut alt: Vec<PathBuf> = inner
+				.filter_map(|e| e.ok())
+				.map(|e| e.path())
+				.filter(|p| {
+					p.is_file()
+						&& p.file_name()
+							.and_then(|n| n.to_str())
+							.is_some_and(|n| n.ends_with(".project.json"))
+				})
+				.collect();
+			alt.sort();
+			if let Some(first) = alt.into_iter().next() {
+				found.push(first);
+			}
+		}
+	}
+
+	Ok(found)
 }
 
 impl Router {
 	pub fn single(core: Arc<Core>) -> Self {
 		let project_path = core.project().path.clone();
 		let key = route_key(&project_path);
+		let scripts_only = core.scripts_only();
+		let validate_luau = core.validate_luau();
 
 		Self {
 			routes: RwLock::new(vec![RouteEntry {
@@ -58,10 +121,15 @@ impl Router {
 				core,
 			}]),
 			client_routes: RwLock::new(HashMap::new()),
+			workspace_dir: RwLock::new(None),
+			default_scripts_only: RwLock::new(scripts_only),
+			default_validate_luau: RwLock::new(validate_luau),
 		}
 	}
 
 	pub fn multi(cores: Vec<Arc<Core>>) -> Self {
+		let scripts_only = cores.first().is_some_and(|c| c.scripts_only());
+		let validate_luau = cores.first().is_none_or(|c| c.validate_luau());
 		let entries = cores
 			.into_iter()
 			.map(|core| {
@@ -78,7 +146,19 @@ impl Router {
 		Self {
 			routes: RwLock::new(entries),
 			client_routes: RwLock::new(HashMap::new()),
+			workspace_dir: RwLock::new(None),
+			default_scripts_only: RwLock::new(scripts_only),
+			default_validate_luau: RwLock::new(validate_luau),
 		}
+	}
+
+	pub fn with_workspace_dir(self, dir: PathBuf) -> Self {
+		*self.workspace_dir.write().unwrap() = Some(dir);
+		self
+	}
+
+	pub fn workspace_dir(&self) -> Option<PathBuf> {
+		self.workspace_dir.read().unwrap().clone()
 	}
 
 	pub fn is_multi(&self) -> bool {
@@ -136,15 +216,28 @@ impl Router {
 
 	/// Resolves the target `Core` for an incoming request using:
 	/// 1. Explicit `X-Polaris-Project` header or `?project=` query param
-	/// 2. Explicit `?placeId=` / `?gameId=` or body `place_id`/`game_id`
-	/// 3. Previously subscribed `client_id`
-	/// 4. Default (only route if single-project, or first route)
+	/// 2. Previously subscribed `client_id`
+	/// 3. Exact `placeId` / `gameId` match (ignoring 0 for unpublished local places)
+	/// 4. `placeName` match against project name or folder name
+	/// 5. Connected Studio client fallback (for CLI/MCP calls without explicit `--project`)
+	/// 6. Single-route or unbound fallback / first route
 	pub fn resolve(
 		&self,
 		req: &HttpRequest,
 		client_id: Option<u32>,
 		place_id: Option<u64>,
 		game_id: Option<u64>,
+	) -> Result<Arc<Core>, String> {
+		self.resolve_with_name(req, client_id, place_id, game_id, None)
+	}
+
+	pub fn resolve_with_name(
+		&self,
+		req: &HttpRequest,
+		client_id: Option<u32>,
+		place_id: Option<u64>,
+		game_id: Option<u64>,
+		place_name: Option<&str>,
 	) -> Result<Arc<Core>, String> {
 		let routes = self.routes.read().unwrap();
 		if routes.is_empty() {
@@ -175,12 +268,21 @@ impl Router {
 			}
 		}
 
-		// 3. Match by placeId / gameId (from body or query string)
-		let place_id = place_id.or_else(|| query_param(req, "placeId").and_then(|v| v.parse().ok()));
-		let game_id = game_id.or_else(|| query_param(req, "gameId").and_then(|v| v.parse().ok()));
+		// 3. Match by placeId / gameId (from body or query string, ignoring 0)
+		let place_id = place_id
+			.or_else(|| query_param(req, "placeId").and_then(|v| v.parse().ok()))
+			.filter(|&id| id != 0);
+		let game_id = game_id
+			.or_else(|| query_param(req, "gameId").and_then(|v| v.parse().ok()))
+			.filter(|&id| id != 0);
 
 		if place_id.is_some() || game_id.is_some() {
-			// Prefer exact bound match first
+			// Prefer exact bound match first (placeId exact match > gameId match)
+			if let Some(pid) = place_id {
+				if let Some(entry) = routes.iter().find(|r| r.core.project().place_ids.contains(&pid)) {
+					return Ok(entry.core.clone());
+				}
+			}
 			if let Some(entry) = routes.iter().find(|r| {
 				let p = r.core.project();
 				let has_binding = p.game_id.is_some() || !p.place_ids.is_empty();
@@ -188,7 +290,22 @@ impl Router {
 			}) {
 				return Ok(entry.core.clone());
 			}
+		}
 
+		// 4. Match by placeName (useful for local unpublished .rbxl files where placeId == 0)
+		let owned_name = place_name
+			.map(str::to_owned)
+			.or_else(|| query_param(req, "placeName"));
+		if let Some(ref raw_name) = owned_name {
+			let norm = normalize_place_name(raw_name);
+			if !norm.is_empty() && norm != "place1" && norm != "baseplate" {
+				if let Some(entry) = routes.iter().find(|r| matches_place_name(r, &norm)) {
+					return Ok(entry.core.clone());
+				}
+			}
+		}
+
+		if place_id.is_some() || game_id.is_some() {
 			// If single-project server, return it so normal place-binding error handling fires
 			if routes.len() == 1 {
 				return Ok(routes[0].core.clone());
@@ -203,14 +320,106 @@ impl Router {
 			}
 
 			return Err(format!(
-				"No mounted project matches placeId={:?} gameId={:?}",
-				place_id, game_id
+				"No mounted project matches placeId={:?} gameId={:?}. Run `polaris bind <project> --place-id {}` to bind it.",
+				place_id,
+				game_id,
+				place_id.unwrap_or(0)
 			));
 		}
 
-		// 4. Default route
+		// 5. For CLI/MCP requests without a project or place hint in multi-project mode,
+		// prefer whichever mounted route currently has a connected Studio editor!
+		if routes.len() > 1 {
+			if let Some(entry) = routes
+				.iter()
+				.find(|r| !r.core.queue().active_edit_clients().is_empty())
+			{
+				return Ok(entry.core.clone());
+			}
+			if let Some(entry) = routes.iter().find(|r| !r.core.queue().clients().is_empty()) {
+				return Ok(entry.core.clone());
+			}
+		}
+
+		// 6. Default route
 		Ok(routes[0].core.clone())
 	}
+
+	/// Reloads `placeIds`/`gameId` bindings from disk on an already-mounted route.
+	pub fn reload_binding(&self, selector: &str) -> Result<RouteInfo, String> {
+		let routes = self.routes.read().unwrap();
+		let entry = routes
+			.iter()
+			.find(|r| matches_hint(r, selector))
+			.ok_or_else(|| format!("No mounted project matches '{selector}'"))?;
+		entry
+			.core
+			.reload_project_binding()
+			.map_err(|e| format!("Failed to reload project binding: {e}"))?;
+		Ok(route_info(&entry.key, &entry.core))
+	}
+
+	/// Re-scans the configured workspace directory (if any), mounts newly added projects,
+	/// and refreshes `placeIds`/`gameId` bindings on existing routes.
+	pub fn rescan_workspace(&self) -> Result<Vec<RouteInfo>, String> {
+		let Some(ws_dir) = self.workspace_dir() else {
+			return Ok(self.list_routes());
+		};
+		let discovered = discover_workspace_projects(&ws_dir)?;
+		let scripts_only = *self.default_scripts_only.read().unwrap();
+		let validate_luau = *self.default_validate_luau.read().unwrap();
+
+		for path in discovered {
+			let key = route_key(&path);
+			let existing = {
+				let routes = self.routes.read().unwrap();
+				routes.iter().find(|r| r.key == key).map(|r| r.core.clone())
+			};
+			if let Some(core) = existing {
+				let _ = core.reload_project_binding();
+				continue;
+			}
+			if let Ok(proj) = Project::load(&path) {
+				if proj.is_place() {
+					if let Ok(core) = Core::new_with_options(proj, true, scripts_only, validate_luau) {
+						self.add_route(Arc::new(core));
+					}
+				}
+			}
+		}
+
+		Ok(self.list_routes())
+	}
+}
+
+fn normalize_place_name(raw: &str) -> String {
+	let trimmed = raw
+		.trim()
+		.trim_end_matches(".rbxlx")
+		.trim_end_matches(".rbxl")
+		.trim();
+	trimmed
+		.chars()
+		.filter(|c| c.is_ascii_alphanumeric())
+		.map(|c| c.to_ascii_lowercase())
+		.collect()
+}
+
+fn matches_place_name(entry: &RouteEntry, norm_place: &str) -> bool {
+	if normalize_place_name(&entry.core.name()) == norm_place {
+		return true;
+	}
+	if let Some(folder) = entry
+		.project_path
+		.parent()
+		.and_then(|p| p.file_name())
+		.and_then(|n| n.to_str())
+	{
+		if normalize_place_name(folder) == norm_place {
+			return true;
+		}
+	}
+	false
 }
 
 fn route_key(path: &Path) -> String {
@@ -228,6 +437,16 @@ fn matches_hint(entry: &RouteEntry, hint: &str) -> bool {
 	if entry.core.name().to_lowercase() == norm_hint {
 		return true;
 	}
+	if let Some(folder) = entry
+		.project_path
+		.parent()
+		.and_then(|p| p.file_name())
+		.and_then(|n| n.to_str())
+	{
+		if folder.to_lowercase() == norm_hint {
+			return true;
+		}
+	}
 	if entry
 		.project_path
 		.to_string_lossy()
@@ -237,8 +456,16 @@ fn matches_hint(entry: &RouteEntry, hint: &str) -> bool {
 		return true;
 	}
 	if let Ok(canon) = Path::new(hint).canonicalize() {
-		if canon.to_string_lossy().to_lowercase() == entry.key {
+		let canon_str = canon.to_string_lossy().to_lowercase();
+		if canon_str == entry.key {
 			return true;
+		}
+		if let Some(parent) = entry.project_path.parent() {
+			if let Ok(parent_canon) = parent.canonicalize() {
+				if parent_canon.to_string_lossy().to_lowercase() == canon_str {
+					return true;
+				}
+			}
 		}
 	}
 	false
@@ -370,5 +597,75 @@ pub async fn unregister_route(
 		HttpResponse::Ok().json(serde_json::json!({ "removed": true }))
 	} else {
 		HttpResponse::NotFound().body("Route not found")
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReloadRouteRequest {
+	project: String,
+}
+
+#[post("/routes/reload")]
+pub async fn reload_route(
+	http_request: HttpRequest,
+	body: web::Json<ReloadRouteRequest>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	match router.reload_binding(&body.project) {
+		Ok(info) => HttpResponse::Ok().json(info),
+		Err(err) => HttpResponse::NotFound().body(err),
+	}
+}
+
+#[post("/routes/rescan")]
+pub async fn rescan_workspace(
+	http_request: HttpRequest,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	match router.rescan_workspace() {
+		Ok(routes) => HttpResponse::Ok().json(routes),
+		Err(err) => HttpResponse::InternalServerError().body(err),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::fs;
+
+	#[test]
+	fn discovers_workspace_projects_deterministically() {
+		let root = std::env::temp_dir().join(format!("polaris_ws_test_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&root);
+		fs::create_dir_all(root.join("AlphaGame")).unwrap();
+		fs::create_dir_all(root.join("BetaGame")).unwrap();
+		fs::create_dir_all(root.join(".hidden")).unwrap();
+		fs::write(root.join("AlphaGame/default.project.json"), "{}").unwrap();
+		fs::write(root.join("BetaGame/custom.project.json"), "{}").unwrap();
+		fs::write(root.join(".hidden/default.project.json"), "{}").unwrap();
+
+		let found = discover_workspace_projects(&root).unwrap();
+		assert_eq!(found.len(), 2);
+		assert!(found[0].ends_with("AlphaGame/default.project.json") || found[0].ends_with("AlphaGame\\default.project.json"));
+		assert!(found[1].ends_with("BetaGame/custom.project.json") || found[1].ends_with("BetaGame\\custom.project.json"));
+
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn normalizes_place_names_for_routing() {
+		assert_eq!(normalize_place_name("SoulBlade.rbxl"), "soulblade");
+		assert_eq!(normalize_place_name("  Soul Blade  "), "soulblade");
 	}
 }

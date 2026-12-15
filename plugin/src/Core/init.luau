@@ -245,15 +245,31 @@ function Core:run(): Promise.Promise
 
 		Log.trace("Starting sync loops..")
 
-		-- Periodic heartbeat keeps Playtest / Team Create state fresh on the daemon
-		-- and triggers flushing of Playtest-queued disk edits when returning to Edit.
+		-- Periodic heartbeat keeps Playtest / Team Create state fresh on the daemon,
+		-- flushes Playtest-queued disk edits when returning to Edit, and detects
+		-- dropped subscriptions (HTTP 410) for silent auto-reconnect.
 		task.spawn(function()
+			local consecutiveFailures = 0
 			while self.status == Core.Status.Connected do
-				task.wait(5)
+				task.wait(4)
 				if self.status ~= Core.Status.Connected then
 					break
 				end
-				self.client:sendHeartbeat("edit", false, self.teamCreate):catch(function() end)
+				local ok, err = pcall(function()
+					self.client:sendHeartbeat("edit", false, self.teamCreate):expect()
+				end)
+				if ok then
+					consecutiveFailures = 0
+				else
+					consecutiveFailures += 1
+					local msg = if type(err) == "table" and err.message then err.message else tostring(err)
+					if consecutiveFailures >= 2 or string.find(msg, "410") or string.find(msg, "reconnect") then
+						Log.warn("Heartbeat lost subscription, triggering silent reconnect:", msg)
+						self.silentReconnect = true
+						self:stop()
+						return
+					end
+				end
 			end
 		end)
 

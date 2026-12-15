@@ -17,8 +17,8 @@ use std::{
 
 use crate::{
 	cli::{
-		audit_assets, check, client_util, consent, diff, exec, pull, pull_instance, push, push_instance, save, serve,
-		smoke_play, status, stop, sync_file,
+		audit_assets, bind, check, client_util, consent, diff, exec, pull, pull_instance, push, push_instance, save,
+		serve, ship, smoke_play, snapshot, status, stop, sync_file,
 	},
 	config::Config,
 	ext::PathExt,
@@ -834,6 +834,13 @@ fn compact_logs_response(val: Value) -> Value {
 				line.push_str(&format!(" -> {f}"));
 			}
 			lines.push(line);
+			if let Some(ctx) = entry.get("context").and_then(Value::as_array) {
+				for c in ctx {
+					if let Some(s) = c.as_str() {
+						lines.push(format!("    {s}"));
+					}
+				}
+			}
 			if let Some(st) = stack {
 				if !st.is_empty() {
 					lines.push(format!("  stack: {st}"));
@@ -1133,6 +1140,18 @@ fn compact_check_text(report: &check::CheckReport) -> Value {
 	if warn_count > 30 {
 		lines.push(format!("... +{} more warnings", warn_count - 30));
 	}
+	for t in report.traps.iter().take(30) {
+		lines.push(format!(
+			"T {}:{} [{}] {}",
+			t.file.as_deref().unwrap_or("<script>"),
+			t.line,
+			t.rule,
+			t.message
+		));
+	}
+	if report.trap_count > 30 {
+		lines.push(format!("... +{} more traps", report.trap_count - 30));
+	}
 	if let Some(ref tc) = report.typecheck {
 		if !tc.available {
 			lines.push(format!(
@@ -1211,6 +1230,24 @@ fn compact_exec_response(val: Value) -> Value {
 			let short: Vec<&str> = tb.lines().take(5).collect();
 			if !short.is_empty() {
 				lines.push(format!("  trace: {}", short.join(" | ")));
+			}
+		}
+		if let Some(frames) = val.get("mappedStack").and_then(Value::as_array) {
+			for frame in frames.iter().take(4) {
+				let dp = frame.get("diskPath").and_then(Value::as_str).unwrap_or("?");
+				let ln = frame
+					.get("line")
+					.and_then(Value::as_u64)
+					.map(|n| format!(":{n}"))
+					.unwrap_or_default();
+				lines.push(format!("  at {dp}{ln}"));
+				if let Some(ctx) = frame.get("context").and_then(Value::as_array) {
+					for c in ctx {
+						if let Some(s) = c.as_str() {
+							lines.push(format!("    {s}"));
+						}
+					}
+				}
 			}
 		}
 	}
@@ -2046,13 +2083,23 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		}
 		"polaris_check" => {
 			let typecheck = opt_bool(args, "typecheck").unwrap_or(false);
+			let lint_traps = opt_bool(args, "lintTraps").unwrap_or(false);
+			let fail_on_traps = opt_bool(args, "failOnTraps").unwrap_or(false);
 			let sourcemap = opt_str(args, "sourcemap").map(PathBuf::from);
 			let files_vec: Option<Vec<PathBuf>> = opt_str_list(args, "files")
 				.filter(|v| !v.is_empty())
 				.map(|v| v.into_iter().map(PathBuf::from).collect());
 			let target = opt_str(args, "target").map(PathBuf::from).or(project);
 			let use_daemon = opt_bool(args, "useDaemon").unwrap_or(true);
-			let report = check::run_check_with_options(target, files_vec.as_deref(), use_daemon, typecheck, sourcemap)?;
+			let report = check::run_check_full(
+				target,
+				files_vec.as_deref(),
+				use_daemon,
+				typecheck,
+				sourcemap,
+				lint_traps,
+				fail_on_traps,
+			)?;
 			let ok = report.ok;
 			let val = if opt_bool(args, "compact").unwrap_or(true) {
 				compact_check_text(&report)
@@ -2215,8 +2262,91 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				boot_timeout_sec: opt_u64(args, "bootTimeout").unwrap_or(15),
 				stop_timeout_sec: opt_u64(args, "stopTimeout").unwrap_or(8),
 				require_player: opt_bool(args, "requirePlayer").unwrap_or(true),
+				client_probe: opt_str(args, "clientProbe"),
+				server_probe: opt_str(args, "serverProbe"),
+				check_ui: opt_bool(args, "checkUi").unwrap_or(false),
+				trigger: opt_str(args, "trigger"),
+				trigger_mode: opt_str(args, "triggerMode").unwrap_or_else(|| String::from("client")),
+				trigger_wait_sec: args.get("triggerWait").and_then(Value::as_f64).unwrap_or(0.5),
 			};
 			let val = smoke_play::run_smoke_play(&target, &opts)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_ship" => {
+			let proj_for_check = project.clone().or_else(|| default_project.clone());
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let opts = ship::ShipOptions {
+				project: proj_for_check,
+				typecheck: opt_bool(args, "typecheck").unwrap_or(false),
+				lint_traps: opt_bool(args, "lintTraps").unwrap_or(true),
+				fail_on_traps: opt_bool(args, "failOnTraps").unwrap_or(false),
+				scripts_only: opt_bool(args, "scriptsOnly").unwrap_or(true),
+				verify_scope: opt_str(args, "verifyScope").unwrap_or_else(|| String::from("auto")),
+				push_timeout_ms: opt_timeout_ms(args, 15),
+				smoke_duration: args
+					.get("smokeDuration")
+					.or_else(|| args.get("duration"))
+					.and_then(Value::as_f64)
+					.unwrap_or(3.0),
+				check_ui: opt_bool(args, "checkUi").unwrap_or(false),
+				client_probe: opt_str(args, "clientProbe"),
+				server_probe: opt_str(args, "serverProbe"),
+				trigger: opt_str(args, "trigger"),
+				trigger_mode: opt_str(args, "triggerMode").unwrap_or_else(|| String::from("client")),
+				trigger_wait: args.get("triggerWait").and_then(Value::as_f64).unwrap_or(0.5),
+				void_y: args.get("voidY").and_then(Value::as_f64).unwrap_or(-50.0),
+				require_player: opt_bool(args, "requirePlayer").unwrap_or(true),
+				skip_smoke: opt_bool(args, "skipSmoke").unwrap_or(false),
+			};
+			let val = ship::run_ship(&target, &opts)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_snapshot" => {
+			let action = opt_str(args, "action").unwrap_or_else(|| String::from("create"));
+			let dir = opt_str(args, "dir").map(PathBuf::from);
+			let resolved_proj = client_util::resolve_optional_project(project.clone().or_else(|| default_project.clone()));
+			let snap_root = snapshot::resolve_snapshots_root(dir, resolved_proj.as_deref())?;
+			match action.to_ascii_lowercase().as_str() {
+				"list" => {
+					let val = snapshot::run_snapshot_list(&snap_root)?;
+					Ok((val, false))
+				}
+				"create" => {
+					let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+					let name = opt_str(args, "name");
+					let paths = opt_str_list(args, "paths").unwrap_or_default();
+					let val = snapshot::run_snapshot_create(&target, name, paths, &snap_root)?;
+					let ok = val["ok"].as_bool().unwrap_or(false);
+					Ok((val, !ok))
+				}
+				"restore" => {
+					let selector = opt_str(args, "name")
+						.or_else(|| opt_str(args, "snapshot"))
+						.unwrap_or_else(|| String::from("latest"));
+					let paths = opt_str_list(args, "paths").unwrap_or_default();
+					let replace = opt_bool(args, "replace").unwrap_or(true);
+					let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+					let val = snapshot::run_snapshot_restore(&target, &selector, &paths, replace, &snap_root)?;
+					let ok = val["ok"].as_bool().unwrap_or(false);
+					Ok((val, !ok))
+				}
+				other => anyhow::bail!("Invalid polaris_snapshot action '{other}'. Expected: create, restore, list"),
+			}
+		}
+		"polaris_bind" => {
+			let target_proj = project.or_else(|| default_project.clone());
+			let val = bind::run_bind(
+				target_proj,
+				opt_u64(args, "placeId"),
+				opt_u64(args, "gameId"),
+				opt_bool(args, "fromStudio").unwrap_or(false),
+				opt_bool(args, "replace").unwrap_or(false),
+				session,
+				host,
+				port,
+			)?;
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
 		}
@@ -2817,13 +2947,15 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_check",
-			"description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, require cycles, and optional `typecheck` via luau-analyze / luau-lsp.",
+			"description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, require cycles, optional `lintTraps` (roblox-brain traps), and optional `typecheck` via luau-lsp / luau-analyze.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"target": { "type": "string" },
 					"files": { "type": "array", "items": { "type": "string" } },
 					"typecheck": { "type": "boolean", "default": false },
+					"lintTraps": { "type": "boolean", "default": false },
+					"failOnTraps": { "type": "boolean", "default": false },
 					"sourcemap": { "type": "string" },
 					"useDaemon": { "type": "boolean", "default": true },
 					"compact": { "type": "boolean", "default": true }
@@ -2906,7 +3038,7 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_smoke_play",
-			"description": "Atomic Smoke Playtest: starts Play for N seconds, captures separate Server and Client errors/warnings with stacktraces, verifies LocalPlayer spawned and did not fall into void (Y < voidY), stops Play automatically, and returns structured JSON { ok, serverErrors, clientErrors, warnings, playerPos }.",
+			"description": "Atomic Smoke Playtest: starts Play for N seconds, captures separate Server/Client errors with disk-mapped stacktraces, checks player spawn & void fall, plus optional UI audit (TextFits, overlaps, Sensor orientation), client/server probes, and Core Loop trigger in 1 call.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
@@ -2915,8 +3047,71 @@ pub fn tool_definitions() -> Value {
 					"bootTimeout": { "type": "integer", "default": 15 },
 					"stopTimeout": { "type": "integer", "default": 8 },
 					"requirePlayer": { "type": "boolean", "default": true },
+					"checkUi": { "type": "boolean", "default": false },
+					"clientProbe": { "type": "string" },
+					"serverProbe": { "type": "string" },
+					"trigger": { "type": "string" },
+					"triggerMode": { "type": "string", "enum": ["client", "server"], "default": "client" },
+					"triggerWait": { "type": "number", "default": 0.5 },
 					"project": { "type": "string" },
 					"autoStart": { "type": "boolean", "default": true }
+				}
+			}
+		},
+		{
+			"name": "polaris_ship",
+			"description": "1-shot verified ship: runs offline Luau check (+ traps/typecheck), aborts before touching Studio on failure, otherwise pushes with --scripts-only + SHA-256 verification and runs smoke-play returning 1 compact PASS/FAIL JSON.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"project": { "type": "string" },
+					"typecheck": { "type": "boolean", "default": false },
+					"lintTraps": { "type": "boolean", "default": true },
+					"failOnTraps": { "type": "boolean", "default": false },
+					"scriptsOnly": { "type": "boolean", "default": true },
+					"verifyScope": { "type": "string", "enum": ["auto", "changed", "all", "none"], "default": "auto" },
+					"smokeDuration": { "type": "number", "default": 3.0 },
+					"checkUi": { "type": "boolean", "default": false },
+					"clientProbe": { "type": "string" },
+					"serverProbe": { "type": "string" },
+					"trigger": { "type": "string" },
+					"triggerMode": { "type": "string", "enum": ["client", "server"], "default": "client" },
+					"triggerWait": { "type": "number", "default": 0.5 },
+					"voidY": { "type": "number", "default": -50.0 },
+					"requirePlayer": { "type": "boolean", "default": true },
+					"skipSmoke": { "type": "boolean", "default": false },
+					"timeout": { "type": "integer", "default": 15 },
+					"autoStart": { "type": "boolean", "default": true }
+				}
+			}
+		},
+		{
+			"name": "polaris_snapshot",
+			"description": "Native Roblox Studio snapshot/restore using SerializationService:SerializeInstancesAsync on StarterGui, Lighting, and selected paths to protect against destructive Studio edits.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"action": { "type": "string", "enum": ["create", "restore", "list"], "default": "create" },
+					"name": { "type": "string" },
+					"paths": { "type": "array", "items": { "type": "string" } },
+					"replace": { "type": "boolean", "default": true },
+					"dir": { "type": "string" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true }
+				}
+			}
+		},
+		{
+			"name": "polaris_bind",
+			"description": "Bind a Roblox placeId / gameId (explicit or auto-read from connected Studio) into default.project.json and hot-reload the workspace daemon.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"project": { "type": "string" },
+					"placeId": { "type": "integer" },
+					"gameId": { "type": "integer" },
+					"fromStudio": { "type": "boolean", "default": false },
+					"replace": { "type": "boolean", "default": false }
 				}
 			}
 		},
@@ -2991,6 +3186,9 @@ mod tests {
 			"polaris_project_map",
 			"polaris_diagnose",
 			"polaris_batch",
+			"polaris_ship",
+			"polaris_snapshot",
+			"polaris_bind",
 		] {
 			assert!(arr.iter().any(|t| t["name"] == expected), "missing tool {expected}");
 		}

@@ -231,6 +231,21 @@ impl Core {
 		lock!(self.project)
 	}
 
+	/// Reloads `place_ids`, `game_id`, and `name` from the project JSON file on disk
+	/// without interrupting the VFS watcher or connected Studio clients.
+	pub fn reload_project_binding(&self) -> Result<(Vec<u64>, Option<u64>)> {
+		if self.live_only {
+			return Ok((Vec::new(), None));
+		}
+		let path = self.project().path.clone();
+		let fresh = Project::load(&path)?;
+		let mut proj = self.project();
+		proj.place_ids = fresh.place_ids.clone();
+		proj.game_id = fresh.game_id;
+		proj.name = fresh.name;
+		Ok((proj.place_ids.clone(), proj.game_id))
+	}
+
 	pub fn tree(&self) -> MutexGuard<'_, Tree> {
 		lock!(self.tree)
 	}
@@ -454,8 +469,9 @@ impl Core {
 		out
 	}
 
-	/// Maps a Roblox DataModel path (e.g. `ServerScriptService.Combat.Hitbox`) to its
-	/// relative workspace file path (e.g. `src/Server/Combat/Hitbox.server.luau`).
+	/// Maps a Roblox DataModel path (e.g. `ServerScriptService.Combat.Hitbox`,
+	/// or runtime Playtest paths like `Players.Player1.PlayerScripts.Client.Main`)
+	/// to its relative workspace file path (e.g. `src/Server/Combat/Hitbox.server.luau`).
 	pub fn resolve_studio_path_to_file(&self, studio_path: &str) -> Option<String> {
 		if self.live_only {
 			return None;
@@ -467,61 +483,142 @@ impl Core {
 		if cleaned.is_empty() {
 			return None;
 		}
-		let tree = self.tree();
-		let workspace_dir = self.project().workspace_dir.clone();
-		let mut cur = tree.root_ref();
-		for seg in cleaned.split('.') {
-			let inst = tree.get_instance(cur)?;
-			let next = inst
-				.children()
-				.iter()
-				.copied()
-				.find(|&cid| tree.get_instance(cid).is_some_and(|c| c.name == seg))?;
-			cur = next;
-		}
-		let meta = tree.get_meta(cur)?;
-		let paths = meta.source.paths();
-		let path = paths.first()?;
-		let rel = path
-			.strip_prefix(&workspace_dir)
-			.unwrap_or(path)
-			.to_string_lossy()
-			.replace('\\', "/");
-		Some(rel)
-	}
 
-	/// Scans a Roblox log message or stack frame for `Service.Path.Script:Line` or
-	/// `Script 'Service.Path.Script', Line N` and returns `local/file.luau:Line`.
-	pub fn extract_local_file_hint(&self, text: &str) -> Option<String> {
-		if self.live_only || text.is_empty() {
+		let lookup = |segments: &[&str]| -> Option<String> {
+			let tree = self.tree();
+			let workspace_dir = self.project().workspace_dir.clone();
+			let mut cur = tree.root_ref();
+			for seg in segments {
+				if seg.is_empty() {
+					continue;
+				}
+				let inst = tree.get_instance(cur)?;
+				let next = inst
+					.children()
+					.iter()
+					.copied()
+					.find(|&cid| tree.get_instance(cid).is_some_and(|c| c.name == *seg))?;
+				cur = next;
+			}
+			let meta = tree.get_meta(cur)?;
+			let paths = meta.source.paths();
+			let path = paths.first()?;
+			let rel = path
+				.strip_prefix(&workspace_dir)
+				.unwrap_or(path)
+				.to_string_lossy()
+				.replace('\\', "/");
+			Some(rel)
+		};
+
+		let segs: Vec<&str> = cleaned.split(['.', '/']).filter(|s| !s.is_empty()).collect();
+		if segs.is_empty() {
 			return None;
 		}
-		// Pattern 1: Script 'ServerScriptService.Foo.Bar', Line 42
-		if let Some(start) = text.find("Script '") {
-			let rest = &text[start + 8..];
-			if let Some(end) = rest.find('\'') {
-				let path = &rest[..end];
-				if let Some(local) = self.resolve_studio_path_to_file(path) {
-					let line_suffix = rest[end + 1..]
-						.find("Line ")
-						.and_then(|pos| {
-							let digits: String = rest[end + 1 + pos + 5..]
-								.chars()
-								.take_while(|c| c.is_ascii_digit())
-								.collect();
-							if digits.is_empty() {
-								None
-							} else {
-								Some(format!(":{digits}"))
-							}
-						})
-						.unwrap_or_default();
-					return Some(format!("{local}{line_suffix}"));
+
+		if let Some(hit) = lookup(&segs) {
+			return Some(hit);
+		}
+
+		// Map Playtest runtime client containers back to edit-time Starter* containers
+		if segs.len() >= 4 && segs[0] == "Players" {
+			let mapped: Option<Vec<&str>> = match segs[2] {
+				"PlayerScripts" => {
+					let mut v = vec!["StarterPlayer", "StarterPlayerScripts"];
+					v.extend_from_slice(&segs[3..]);
+					Some(v)
+				}
+				"PlayerGui" => {
+					let mut v = vec!["StarterGui"];
+					v.extend_from_slice(&segs[3..]);
+					Some(v)
+				}
+				"Backpack" => {
+					let mut v = vec!["StarterPack"];
+					v.extend_from_slice(&segs[3..]);
+					Some(v)
+				}
+				_ => None,
+			};
+			if let Some(m) = mapped {
+				if let Some(hit) = lookup(&m) {
+					return Some(hit);
 				}
 			}
 		}
-		// Pattern 2: ServerScriptService.Foo.Bar:42: message
-		for root in [
+
+		// Character scripts at runtime live under Workspace.<PlayerName>.<Script>
+		if segs.len() >= 3 && segs[0] == "Workspace" {
+			let mut v = vec!["StarterPlayer", "StarterCharacterScripts"];
+			v.extend_from_slice(&segs[2..]);
+			if let Some(hit) = lookup(&v) {
+				return Some(hit);
+			}
+		}
+
+		None
+	}
+
+	/// Reads a 3-line source context window centered on `target_line` (1-based) from disk.
+	pub fn read_source_context(&self, rel_disk_path: &str, target_line: usize) -> Vec<String> {
+		if target_line == 0 || self.live_only {
+			return Vec::new();
+		}
+		let full_path = {
+			let ws = &self.project().workspace_dir;
+			let p = Path::new(rel_disk_path);
+			if p.is_absolute() {
+				p.to_path_buf()
+			} else {
+				ws.join(p)
+			}
+		};
+		let Ok(content) = std::fs::read_to_string(&full_path) else {
+			return Vec::new();
+		};
+		let lines: Vec<&str> = content.lines().collect();
+		if lines.is_empty() || target_line > lines.len() {
+			return Vec::new();
+		}
+		let start = target_line.saturating_sub(1).max(1);
+		let end = (target_line + 1).min(lines.len());
+		let mut out = Vec::with_capacity(end - start + 1);
+		for ln in start..=end {
+			let marker = if ln == target_line { ">" } else { " " };
+			let text = lines[ln - 1];
+			let trimmed = if text.len() > 160 { &text[..160] } else { text };
+			out.push(format!("{marker}{ln}: {trimmed}"));
+		}
+		out
+	}
+
+	/// Resolves every DataModel script reference line in `text` (multiline stacktrace or error)
+	/// to its real `diskPath`, line number, and 3 lines of source context.
+	pub fn map_stacktrace(&self, text: &str) -> Vec<crate::core::rpc::MappedStackFrame> {
+		if self.live_only || text.is_empty() {
+			return Vec::new();
+		}
+
+		let mut frames: Vec<crate::core::rpc::MappedStackFrame> = Vec::new();
+		let mut seen: std::collections::HashSet<(String, Option<usize>)> = std::collections::HashSet::new();
+
+		let mut push_frame = |studio_path: &str, line: Option<usize>| {
+			if let Some(disk_path) = self.resolve_studio_path_to_file(studio_path) {
+				if seen.insert((disk_path.clone(), line)) {
+					let context = line
+						.map(|ln| self.read_source_context(&disk_path, ln))
+						.unwrap_or_default();
+					frames.push(crate::core::rpc::MappedStackFrame {
+						studio_path: studio_path.to_owned(),
+						disk_path,
+						line,
+						context,
+					});
+				}
+			}
+		};
+
+		const ROOTS: &[&str] = &[
 			"ServerScriptService.",
 			"ReplicatedStorage.",
 			"ReplicatedFirst.",
@@ -530,34 +627,84 @@ impl Core {
 			"StarterPack.",
 			"ServerStorage.",
 			"Workspace.",
-		] {
-			if let Some(pos) = text.find(root) {
-				let rest = &text[pos..];
-				let end = rest
-					.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
-					.unwrap_or(rest.len());
-				let candidate = &rest[..end];
-				if let Some(local) = self.resolve_studio_path_to_file(candidate) {
+			"Players.",
+		];
+
+		for raw_line in text.lines() {
+			// Pattern 1: Script 'ServerScriptService.Foo.Bar', Line 42
+			if let Some(start) = raw_line.find("Script '") {
+				let rest = &raw_line[start + 8..];
+				if let Some(end) = rest.find('\'') {
+					let path = &rest[..end];
+					let line_num = rest[end + 1..].find("Line ").and_then(|pos| {
+						let digits: String = rest[end + 1 + pos + 5..]
+							.chars()
+							.take_while(|c| c.is_ascii_digit())
+							.collect();
+						digits.parse::<usize>().ok()
+					});
+					push_frame(path, line_num);
+					continue;
+				}
+			}
+
+			// Pattern 2: ServerScriptService.Foo.Bar:42: message (or Players.P1.PlayerScripts.X:18)
+			for root in ROOTS {
+				let mut search_from = 0usize;
+				while let Some(rel) = raw_line[search_from..].find(root) {
+					let pos = search_from + rel;
+					let rest = &raw_line[pos..];
+					let end = rest
+						.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
+						.unwrap_or(rest.len());
+					let candidate = &rest[..end];
 					let after = &rest[end..];
-					let line_suffix = if let Some(after_colon) = after.strip_prefix(':') {
+					let line_num = after.strip_prefix(':').and_then(|after_colon| {
 						let digits: String = after_colon.chars().take_while(|c| c.is_ascii_digit()).collect();
-						if digits.is_empty() {
-							String::new()
-						} else {
-							format!(":{digits}")
-						}
-					} else {
-						String::new()
-					};
-					return Some(format!("{local}{line_suffix}"));
+						digits.parse::<usize>().ok()
+					});
+					push_frame(candidate, line_num);
+					search_from = pos + end.max(root.len());
 				}
 			}
 		}
-		None
+
+		frames
 	}
 
-	/// Enriches `logs` / `recentErrors` / `health.logs.recent` JSON arrays in-place with
-	/// local disk `file` paths resolved from the in-memory Tree.
+	/// Scans a Roblox log message or stack frame for `Service.Path.Script:Line` or
+	/// `Script 'Service.Path.Script', Line N` and returns `local/file.luau:Line`.
+	pub fn extract_local_file_hint(&self, text: &str) -> Option<String> {
+		let frames = self.map_stacktrace(text);
+		let first = frames.first()?;
+		match first.line {
+			Some(ln) => Some(format!("{}:{ln}", first.disk_path)),
+			None => Some(first.disk_path.clone()),
+		}
+	}
+
+	/// Enriches an `ExecResult` in-place with `mapped_stack` frames resolved from
+	/// `error` and `traceback`.
+	pub fn enrich_exec_result(&self, res: &mut crate::core::rpc::ExecResult) {
+		if self.live_only || !res.mapped_stack.is_empty() {
+			return;
+		}
+		let mut combined = String::new();
+		if let Some(ref err) = res.error {
+			combined.push_str(err);
+			combined.push('\n');
+		}
+		if let Some(ref tb) = res.traceback {
+			combined.push_str(tb);
+		}
+		if !combined.is_empty() {
+			res.mapped_stack = self.map_stacktrace(&combined);
+		}
+	}
+
+	/// Enriches `logs` / `recentErrors` / `serverErrors` / `clientErrors` / `health.logs.recent`
+	/// JSON arrays in-place with local disk `file`, `diskPath`, `line`, 3-line `context`,
+	/// and full `mappedStack` resolved from the in-memory Tree.
 	pub fn enrich_log_value(&self, val: &mut serde_json::Value) {
 		if self.live_only {
 			return;
@@ -565,33 +712,43 @@ impl Core {
 		let enrich_array = |arr: &mut Vec<serde_json::Value>| {
 			for item in arr.iter_mut() {
 				if let Some(obj) = item.as_object_mut() {
-					if obj.contains_key("file") {
-						continue;
+					let mut combined = String::new();
+					if let Some(msg) = obj.get("msg").and_then(|v| v.as_str()) {
+						combined.push_str(msg);
+						combined.push('\n');
 					}
-					let msg_hint = obj
-						.get("msg")
-						.and_then(|v| v.as_str())
-						.and_then(|s| self.extract_local_file_hint(s));
-					let stack_hint = if msg_hint.is_none() {
-						obj.get("stack")
-							.and_then(|v| v.as_str())
-							.and_then(|s| self.extract_local_file_hint(s))
-					} else {
-						None
-					};
-					if let Some(file) = msg_hint.or(stack_hint) {
-						obj.insert("file".into(), serde_json::Value::String(file));
+					if let Some(st) = obj.get("stack").and_then(|v| v.as_str()) {
+						combined.push_str(st);
+					}
+					let frames = self.map_stacktrace(&combined);
+					if let Some(first) = frames.first() {
+						let file_label = match first.line {
+							Some(ln) => format!("{}:{ln}", first.disk_path),
+							None => first.disk_path.clone(),
+						};
+						obj.entry("file".to_owned())
+							.or_insert_with(|| serde_json::Value::String(file_label));
+						obj.insert(
+							"diskPath".into(),
+							serde_json::Value::String(first.disk_path.clone()),
+						);
+						if let Some(ln) = first.line {
+							obj.insert("line".into(), serde_json::json!(ln));
+						}
+						if !first.context.is_empty() {
+							obj.insert("context".into(), serde_json::json!(first.context));
+						}
+						obj.insert("mappedStack".into(), serde_json::json!(frames));
 					}
 				}
 			}
 		};
 
 		if let Some(obj) = val.as_object_mut() {
-			if let Some(arr) = obj.get_mut("logs").and_then(|v| v.as_array_mut()) {
-				enrich_array(arr);
-			}
-			if let Some(arr) = obj.get_mut("recentErrors").and_then(|v| v.as_array_mut()) {
-				enrich_array(arr);
+			for key in ["logs", "recentErrors", "serverErrors", "clientErrors", "warnings"] {
+				if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+					enrich_array(arr);
+				}
 			}
 			if let Some(recent) = obj
 				.get_mut("health")
@@ -1476,4 +1633,67 @@ struct SourcemapNode {
 	file_paths: Vec<PathBuf>,
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	children: Vec<SourcemapNode>,
+}
+
+#[cfg(test)]
+mod stacktrace_tests {
+	use super::*;
+	use std::fs;
+
+	#[test]
+	fn maps_server_and_runtime_client_stacktraces_with_context() {
+		let dir = std::env::temp_dir().join(format!("polaris_stack_test_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(dir.join("src/Server")).unwrap();
+		fs::create_dir_all(dir.join("src/Client")).unwrap();
+
+		fs::write(
+			dir.join("src/Server/CombatService.server.luau"),
+			"local a = 1\nlocal b = nil.boom\nreturn a\n",
+		)
+		.unwrap();
+		fs::write(
+			dir.join("src/Client/HudController.client.luau"),
+			"local ui = script.Parent\nui.Missing.Visible = true\nprint('done')\n",
+		)
+		.unwrap();
+		fs::write(
+			dir.join("default.project.json"),
+			r#"{
+				"name": "TestGame",
+				"tree": {
+					"$className": "DataModel",
+					"ServerScriptService": {
+						"$className": "ServerScriptService",
+						"Server": { "$path": "src/Server" }
+					},
+					"StarterPlayer": {
+						"$className": "StarterPlayer",
+						"StarterPlayerScripts": {
+							"$className": "StarterPlayerScripts",
+							"Client": { "$path": "src/Client" }
+						}
+					}
+				}
+			}"#,
+		)
+		.unwrap();
+
+		let project = Project::load(&dir.join("default.project.json")).unwrap();
+		let core = Core::new(project, false).unwrap();
+
+		let trace = "ServerScriptService.Server.CombatService:2: attempt to index nil\nPlayers.Player1.PlayerScripts.Client.HudController:2: Missing is not a valid member";
+		let frames = core.map_stacktrace(trace);
+		assert_eq!(frames.len(), 2, "frames: {frames:?}");
+		assert_eq!(frames[0].disk_path, "src/Server/CombatService.server.luau");
+		assert_eq!(frames[0].line, Some(2));
+		assert_eq!(frames[0].context.len(), 3);
+		assert!(frames[0].context[1].starts_with(">2: "));
+
+		assert_eq!(frames[1].disk_path, "src/Client/HudController.client.luau");
+		assert_eq!(frames[1].line, Some(2));
+		assert_eq!(frames[1].context.len(), 3);
+
+		let _ = fs::remove_dir_all(&dir);
+	}
 }

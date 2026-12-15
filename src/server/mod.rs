@@ -15,6 +15,7 @@ use crate::{
 	project::ProjectDetails,
 };
 
+mod blob_store;
 mod consent;
 mod details;
 mod exec;
@@ -317,6 +318,21 @@ impl Server {
 		}
 	}
 
+	pub fn new_workspace(
+		cores: Vec<Arc<Core>>,
+		workspace_dir: std::path::PathBuf,
+		host: &str,
+		port: u16,
+		token: Option<String>,
+	) -> Self {
+		Self {
+			router: Arc::new(Router::multi(cores).with_workspace_dir(workspace_dir)),
+			host: host.to_owned(),
+			port,
+			token,
+		}
+	}
+
 	#[actix_web::main]
 	pub async fn start(&self) -> Result<()> {
 		let router = self.router.clone();
@@ -330,11 +346,17 @@ impl Server {
 				.app_data(Data::new(router.clone()))
 				.app_data(auth.clone())
 				.app_data(msgpack_config)
+				.app_data(web::PayloadConfig::new(MAX_PAYLOAD_SIZE))
 				.service(details::main)
 				.service(status::main)
+				.service(blob_store::upload_blob)
+				.service(blob_store::download_blob)
+				.service(blob_store::delete_blob)
 				.service(router::list_routes)
 				.service(router::register_route)
 				.service(router::unregister_route)
+				.service(router::reload_route)
+				.service(router::rescan_workspace)
 				.service(consent::announce)
 				.service(consent::read_pending)
 				.service(consent::decide)

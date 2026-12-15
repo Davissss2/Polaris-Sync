@@ -1473,10 +1473,17 @@ pub async fn heartbeat(
 		return response;
 	}
 
-	let core = match router.resolve(&http_request, Some(body.client_id), body.place_id, body.game_id) {
+	let place_id = body.place_id.filter(|&id| id != 0);
+	let game_id = body.game_id.filter(|&id| id != 0);
+
+	let core = match router.resolve(&http_request, Some(body.client_id), place_id, game_id) {
 		Ok(core) => core,
 		Err(err) => return HttpResponse::NotFound().body(err),
 	};
+
+	if !core.queue().is_subscribed(body.client_id) {
+		return HttpResponse::Gone().body("Client is no longer subscribed; reconnect required");
+	}
 
 	core.queue().touch(body.client_id);
 	if let Some(in_playtest) = body.in_playtest {
@@ -1487,7 +1494,7 @@ pub async fn heartbeat(
 	} else if body.mode.as_deref() == Some("edit") {
 		core.queue().set_all_edit_playtest(false);
 	}
-	core.note_studio_info(body.place_id, body.game_id, body.mode.as_deref(), body.team_create);
+	core.note_studio_info(place_id, game_id, body.mode.as_deref(), body.team_create);
 
 	HttpResponse::Ok().finish()
 }

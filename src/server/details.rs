@@ -44,15 +44,25 @@ fn url_decode(input: &str) -> String {
 async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Responder {
 	trace!("Received request: details");
 
-	let core = match router.resolve(&http_request, None, None, None) {
+	let query = http_request.query_string();
+	let req_place_id = query_param(query, "placeId")
+		.and_then(|v| v.parse::<u64>().ok())
+		.filter(|&id| id != 0);
+	let req_game_id = query_param(query, "gameId")
+		.and_then(|v| v.parse::<u64>().ok())
+		.filter(|&id| id != 0);
+	let req_place_name = query_param(query, "placeName");
+
+	let core = match router.resolve_with_name(
+		&http_request,
+		None,
+		req_place_id,
+		req_game_id,
+		req_place_name.as_deref(),
+	) {
 		Ok(core) => core,
 		Err(err) => return HttpResponse::NotFound().body(err),
 	};
-
-	let query = http_request.query_string();
-	let req_place_id = query_param(query, "placeId").and_then(|v| v.parse::<u64>().ok());
-	let req_game_id = query_param(query, "gameId").and_then(|v| v.parse::<u64>().ok());
-	let req_place_name = query_param(query, "placeName");
 
 	let active_editors = core.queue().active_edit_clients();
 	let occupied = !active_editors.is_empty();

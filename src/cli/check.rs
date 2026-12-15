@@ -32,6 +32,14 @@ pub struct Check {
 	/// Optional sourcemap.json path to pass to the typechecker (auto-generated if omitted)
 	#[arg(long)]
 	sourcemap: Option<PathBuf>,
+
+	/// Run Rust roblox-brain trap detector (GetDataStore without IsStudio, :InvokeClient, Lighting.Technology=, legacy wait/spawn/delay)
+	#[arg(long = "lint-traps")]
+	lint_traps: bool,
+
+	/// Fail with non-zero exit code if `--lint-traps` finds any traps
+	#[arg(long = "fail-on-traps")]
+	fail_on_traps: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,8 +76,16 @@ pub struct CheckReport {
 	pub issues: Vec<SyntaxIssue>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub warnings: Vec<LintWarning>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub traps: Vec<LintWarning>,
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub trap_count: usize,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub typecheck: Option<TypecheckReport>,
+}
+
+fn is_zero(n: &usize) -> bool {
+	*n == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +101,15 @@ fn is_client_script_path(path: &Path) -> bool {
 
 impl Check {
 	pub fn main(self) -> Result<()> {
-		let report = run_check_with_options(self.target, None, false, self.typecheck, self.sourcemap)?;
+		let report = run_check_full(
+			self.target,
+			None,
+			false,
+			self.typecheck,
+			self.sourcemap,
+			self.lint_traps,
+			self.fail_on_traps,
+		)?;
 
 		if Cli::json() {
 			println!("{}", serde_json::to_string_pretty(&report)?);
@@ -126,8 +150,22 @@ impl Check {
 			}
 		}
 
+		for trap in &report.traps {
+			argon_warn!(
+				"[{}] {}:{}: {}",
+				trap.rule,
+				trap.file.as_deref().unwrap_or("<script>"),
+				trap.line,
+				trap.message
+			);
+		}
+
 		if report.ok {
-			argon_info!("Luau check passed (0 errors).");
+			if report.trap_count > 0 {
+				argon_info!("Luau check passed (0 errors, {} trap warning(s)).", report.trap_count);
+			} else {
+				argon_info!("Luau check passed (0 errors).");
+			}
 		} else {
 			for issue in &report.issues {
 				argon_error!(
@@ -150,6 +188,7 @@ pub fn run_check(target: Option<PathBuf>) -> Result<CheckReport> {
 	run_check_fast(target, false)
 }
 
+#[allow(dead_code)]
 pub fn run_check_with_options(
 	target: Option<PathBuf>,
 	files: Option<&[PathBuf]>,
@@ -157,11 +196,33 @@ pub fn run_check_with_options(
 	typecheck: bool,
 	sourcemap: Option<PathBuf>,
 ) -> Result<CheckReport> {
+	run_check_full(target, files, use_daemon, typecheck, sourcemap, false, false)
+}
+
+pub fn run_check_full(
+	target: Option<PathBuf>,
+	files: Option<&[PathBuf]>,
+	use_daemon: bool,
+	typecheck: bool,
+	sourcemap: Option<PathBuf>,
+	lint_traps: bool,
+	fail_on_traps: bool,
+) -> Result<CheckReport> {
 	let mut report = if let Some(file_list) = files {
 		run_check_files(file_list)?
 	} else {
 		run_check_fast(target.clone(), use_daemon)?
 	};
+
+	if lint_traps {
+		let traps = collect_roblox_traps(target.as_deref(), files);
+		report.trap_count = traps.len();
+		report.traps = traps;
+		if fail_on_traps && report.trap_count > 0 {
+			report.ok = false;
+			report.issue_count = report.issues.len() + report.trap_count;
+		}
+	}
 
 	if typecheck {
 		let explicit_files: Vec<PathBuf> = match files {
@@ -177,6 +238,66 @@ pub fn run_check_with_options(
 	}
 
 	Ok(report)
+}
+
+fn collect_roblox_traps(target: Option<&Path>, files: Option<&[PathBuf]>) -> Vec<LintWarning> {
+	let mut scan_files: Vec<PathBuf> = Vec::new();
+	let mut base_dir: Option<PathBuf> = None;
+
+	if let Some(list) = files {
+		for p in list {
+			let resolved = p.resolve().unwrap_or_else(|_| p.clone());
+			if resolved.is_file() {
+				scan_files.push(resolved);
+			}
+		}
+	} else if let Some(t) = target {
+		let resolved = t.resolve().unwrap_or_else(|_| t.to_path_buf());
+		if resolved.is_file()
+			&& resolved
+				.extension()
+				.and_then(|e| e.to_str())
+				.is_some_and(|e| e == "luau" || e == "lua")
+		{
+			scan_files.push(resolved);
+		} else if let Ok(proj_path) = project::resolve(resolved) {
+			if proj_path.exists() {
+				let root = proj_path.get_parent().to_path_buf();
+				base_dir = Some(root.clone());
+				let src = root.join("src");
+				if src.is_dir() {
+					collect_luau_files_recursive(&src, &mut scan_files);
+				} else {
+					collect_luau_files_recursive(&root, &mut scan_files);
+				}
+			}
+		}
+	} else if let Ok(proj_path) = project::resolve(PathBuf::new()) {
+		if proj_path.exists() {
+			let root = proj_path.get_parent().to_path_buf();
+			base_dir = Some(root.clone());
+			let src = root.join("src");
+			if src.is_dir() {
+				collect_luau_files_recursive(&src, &mut scan_files);
+			} else {
+				collect_luau_files_recursive(&root, &mut scan_files);
+			}
+		}
+	}
+
+	let mut out = Vec::new();
+	for path in scan_files {
+		if let Ok(source) = std::fs::read_to_string(&path) {
+			let label = base_dir
+				.as_ref()
+				.and_then(|b| path.strip_prefix(b).ok())
+				.unwrap_or(&path)
+				.to_string_lossy()
+				.replace('\\', "/");
+			out.extend(luau_check::lint_roblox_traps(&source, Some(&label)));
+		}
+	}
+	out
 }
 
 /// Validates a specific list of `.luau`/`.lua` files directly without building a full Core tree.
@@ -212,6 +333,8 @@ pub fn run_check_files(files: &[PathBuf]) -> Result<CheckReport> {
 		issues,
 		warnings,
 		typecheck: None,
+		traps: Vec::new(),
+		trap_count: 0,
 	})
 }
 
@@ -238,6 +361,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 				issues,
 				warnings,
 				typecheck: None,
+		traps: Vec::new(),
+		trap_count: 0,
 			});
 		}
 	}
@@ -278,6 +403,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 						issues,
 						warnings: Vec::new(),
 						typecheck: None,
+		traps: Vec::new(),
+		trap_count: 0,
 					});
 				}
 			}
@@ -295,6 +422,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 		issues,
 		warnings,
 		typecheck: None,
+		traps: Vec::new(),
+		trap_count: 0,
 	})
 }
 
@@ -427,6 +556,36 @@ fn classify_diag_severity(code: &str) -> String {
 	}
 }
 
+fn split_code_and_message(rest: &str) -> (&str, &str) {
+	// Strip optional leading `(W0) ` / `(E0) ` tag emitted by luau-lsp
+	let cleaned = if let Some(after_open) = rest.strip_prefix('(') {
+		if let Some(close_idx) = after_open.find(") ") {
+			let tag = &after_open[..close_idx];
+			if !tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric()) {
+				after_open[close_idx + 2..].trim()
+			} else {
+				rest
+			}
+		} else {
+			rest
+		}
+	} else {
+		rest
+	};
+
+	match cleaned.find(": ") {
+		Some(idx) if idx > 0 && !cleaned[..idx].contains(' ') => (cleaned[..idx].trim(), cleaned[idx + 2..].trim()),
+		Some(idx)
+			if cleaned[..idx].starts_with("SyntaxError")
+				|| cleaned[..idx].starts_with("TypeError")
+				|| cleaned[..idx].starts_with("Lint") =>
+		{
+			(cleaned[..idx].trim(), cleaned[idx + 2..].trim())
+		}
+		_ => ("TypeError", cleaned),
+	}
+}
+
 fn parse_paren_diagnostic(line: &str) -> Option<TypecheckDiagnostic> {
 	let sep_idx = line.find("): ")?;
 	let before_close = &line[..sep_idx];
@@ -448,17 +607,7 @@ fn parse_paren_diagnostic(line: &str) -> Option<TypecheckDiagnostic> {
 		.unwrap_or(1);
 
 	let rest = line[sep_idx + 3..].trim();
-	let (code, message) = match rest.find(": ") {
-		Some(idx) if idx > 0 && !rest[..idx].contains(' ') => (rest[..idx].trim(), rest[idx + 2..].trim()),
-		Some(idx)
-			if rest[..idx].starts_with("SyntaxError")
-				|| rest[..idx].starts_with("TypeError")
-				|| rest[..idx].starts_with("Lint") =>
-		{
-			(rest[..idx].trim(), rest[idx + 2..].trim())
-		}
-		_ => ("TypeError", rest),
-	};
+	let (code, message) = split_code_and_message(rest);
 
 	Some(TypecheckDiagnostic {
 		file: file.to_owned(),
@@ -488,7 +637,9 @@ fn parse_colon_diagnostic(line: &str) -> Option<TypecheckDiagnostic> {
 	let after_line = &after_file[second_colon + 1..];
 
 	let (col_num, rest) = if let Some(third_colon) = after_line.find(':') {
-		if let Ok(c) = after_line[..third_colon].trim().parse::<usize>() {
+		let col_token = after_line[..third_colon].trim();
+		let col_start = col_token.split('-').next().unwrap_or(col_token).trim();
+		if let Ok(c) = col_start.parse::<usize>() {
 			(c, after_line[third_colon + 1..].trim())
 		} else {
 			(1, after_line.trim())
@@ -497,10 +648,7 @@ fn parse_colon_diagnostic(line: &str) -> Option<TypecheckDiagnostic> {
 		(1, after_line.trim())
 	};
 
-	let (code, message) = match rest.find(": ") {
-		Some(idx) if idx > 0 && !rest[..idx].contains(' ') => (rest[..idx].trim(), rest[idx + 2..].trim()),
-		_ => ("TypeError", rest),
-	};
+	let (code, message) = split_code_and_message(rest);
 
 	Some(TypecheckDiagnostic {
 		file: file.to_owned(),
@@ -526,7 +674,7 @@ fn run_luau_typecheck(
 			warning_count: 0,
 			diagnostics: Vec::new(),
 			message: Some(String::from(
-				"Neither `luau-analyze` nor `luau-lsp` found in PATH, ~/.rokit/bin, or ~/.aftman/bin. Set POLARIS_LUAU_ANALYZE or install luau-lsp/luau-analyze.",
+				"Neither `luau-analyze` nor `luau-lsp` found. Run `polaris toolchain install` to auto-install luau-lsp + globalTypes.d.luau into %LOCALAPPDATA%\\Polaris\\bin (or set POLARIS_LUAU_ANALYZE).",
 			)),
 		};
 	};
@@ -621,6 +769,11 @@ fn run_luau_typecheck(
 		.as_ref()
 		.map(|d| d.join("globalTypes.d.luau"))
 		.filter(|p| p.is_file())
+		.or_else(|| {
+			directories::BaseDirs::new()
+				.map(|b| b.data_local_dir().join("Polaris").join("bin").join("globalTypes.d.luau"))
+				.filter(|p| p.is_file())
+		})
 		.or_else(|| {
 			directories::BaseDirs::new()
 				.map(|b| b.data_local_dir().join("Polaris").join("globalTypes.d.luau"))
@@ -729,5 +882,13 @@ C:\\proj\\src\\Client\\HUD.client.luau:8:12: UnknownGlobal: Unknown global 'fooB
 		assert_eq!(diags[2].line, 8);
 		assert_eq!(diags[2].column, 12);
 		assert_eq!(diags[2].severity, "error");
+
+		let lsp_v171 = "Executor.luau:219:20-29: (W0) DeprecatedApi: Function 'getfenv' is deprecated";
+		let d2 = parse_luau_analyze_output(lsp_v171);
+		assert_eq!(d2.len(), 1);
+		assert_eq!(d2[0].line, 219);
+		assert_eq!(d2[0].column, 20);
+		assert_eq!(d2[0].code, "DeprecatedApi");
+		assert_eq!(d2[0].severity, "warning");
 	}
 }

@@ -1123,8 +1123,9 @@ function App:connect(silent: boolean?)
 
 	self.core:run():catch(function(err)
 		loading = false
+		local wantsSilentReconnect = self.core ~= nil and self.core.silentReconnect == true
 
-		if Core.wasExitGraceful(err) or canceled then
+		if (Core.wasExitGraceful(err) and not wantsSilentReconnect) or canceled then
 			self:disconnect()
 			self:home()
 			return
@@ -1133,18 +1134,27 @@ function App:connect(silent: boolean?)
 		local target = `{self.host}:{self.port}`
 
 		-- Never block the Studio viewport with a full-screen Error popup when a server
-		-- disconnects or restarts: stay inside the compact dock widget while the 2s
-		-- auto-connect loop silently reconnects or lists other active ports.
-		if isTransientConnectionError(err) or Config:get("AutoReconnect") then
+		-- disconnects or restarts (or after Edit <-> Play): stay calm and silently
+		-- reconnect to the workspace daemon without manual intervention.
+		if wantsSilentReconnect or isTransientConnectionError(err) or Config:get("AutoReconnect") then
 			local errText = if type(err) == "table" and err.message then err.message else tostring(err)
-			Log.warn(`Connection to {target} failed: {errText}`)
-			self.syncState:set("Error")
-			self.syncError:set(`Disconnected from {target}: {errText}`)
+			Log.warn(`Connection to {target} interrupted ({errText}); silently reconnecting...`)
+			self.portCooldownUntil[self.port] = nil
+			self.syncState:set("Syncing")
+			self.syncError:set("")
 			self.statusMessage:set(`Reconnecting to {target}...`)
-			self:appendSyncLog("!", { `Disconnected :{self.port}` })
+			self:appendSyncLog("->", { `Reconnecting :{self.port}` })
 			self:disconnect()
-			self:home()
 			self:setIcon("Warn")
+			if not self.userDisconnected then
+				task.delay(0.6, function()
+					if not self.core and not self.userDisconnected then
+						self:connect(true)
+					end
+				end)
+			else
+				self:home()
+			end
 			return
 		end
 

@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![allow(clippy::new_without_default)]
 
 use rbx_dom_weak::{types::Variant, UstrMap};

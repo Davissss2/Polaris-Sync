@@ -236,6 +236,7 @@ pub fn run_exec_with_rollback(
 			logs: Vec::new(),
 			error: None,
 			traceback: None,
+			mapped_stack: Vec::new(),
 			mode: mode.to_owned(),
 			duration_ms: 0,
 		})
@@ -248,6 +249,7 @@ pub fn run_exec_with_rollback(
 			logs: Vec::new(),
 			error: Some(format!("HTTP {status}: {text}")),
 			traceback: None,
+			mapped_stack: Vec::new(),
 			mode: mode.to_owned(),
 			duration_ms: 0,
 		})

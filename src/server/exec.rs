@@ -65,6 +65,7 @@ async fn main(
 				logs: Vec::new(),
 				error: Some(err),
 				traceback: None,
+				mapped_stack: Vec::new(),
 				mode: request.mode.clone(),
 				duration_ms: 0,
 			});
@@ -84,6 +85,7 @@ async fn main(
 					"Invalid execution mode '{other}'. Expected one of: edit, server, client"
 				)),
 				traceback: None,
+				mapped_stack: Vec::new(),
 				mode: other.to_owned(),
 				duration_ms: 0,
 			});
@@ -106,6 +108,7 @@ async fn main(
 				logs: Vec::new(),
 				error: Some(format!("Luau syntax error before execution: {msg}")),
 				traceback: None,
+				mapped_stack: Vec::new(),
 				mode,
 				duration_ms: 0,
 			});
@@ -126,6 +129,7 @@ async fn main(
 				"Studio is currently in Playtest mode. Refusing to execute 'edit' mode code during Playtest; pass mode='server' or mode='client', or stop Playtest first.",
 			)),
 			traceback: None,
+				mapped_stack: Vec::new(),
 			mode,
 			duration_ms: 0,
 		});
@@ -143,6 +147,7 @@ async fn main(
 					"Studio is in Edit mode, not Playtest. Start Playtest before running mode='{mode}', or use mode='edit'."
 				)),
 				traceback: None,
+				mapped_stack: Vec::new(),
 				mode,
 				duration_ms: 0,
 			});
@@ -161,6 +166,7 @@ async fn main(
 			logs: Vec::new(),
 			error: Some(hint.to_owned()),
 			traceback: None,
+				mapped_stack: Vec::new(),
 			mode,
 			duration_ms: 0,
 		});
@@ -208,6 +214,7 @@ async fn main(
 				logs: Vec::new(),
 				error: Some(format!("No Studio client available in '{mode}' mode")),
 				traceback: None,
+				mapped_stack: Vec::new(),
 				mode,
 				duration_ms: 0,
 			});
@@ -224,6 +231,7 @@ async fn main(
 				logs: Vec::new(),
 				error: Some(err.to_string()),
 				traceback: None,
+				mapped_stack: Vec::new(),
 				mode,
 				duration_ms: 0,
 			});
@@ -239,7 +247,10 @@ async fn main(
 
 		match waited {
 			Ok(Ok(value)) => match serde_json::from_value::<ExecResult>(value.clone()) {
-				Ok(exec_res) => HttpResponse::Ok().json(exec_res),
+				Ok(mut exec_res) => {
+					core.enrich_exec_result(&mut exec_res);
+					HttpResponse::Ok().json(exec_res)
+				}
 				Err(_) => HttpResponse::Ok().json(value),
 			},
 			Ok(Err(err)) => HttpResponse::GatewayTimeout().json(ExecResult {
@@ -250,6 +261,7 @@ async fn main(
 				logs: Vec::new(),
 				error: Some(err.to_string()),
 				traceback: None,
+				mapped_stack: Vec::new(),
 				mode,
 				duration_ms: timeout.as_millis() as u64,
 			}),
@@ -261,6 +273,7 @@ async fn main(
 				logs: Vec::new(),
 				error: Some(err.to_string()),
 				traceback: None,
+				mapped_stack: Vec::new(),
 				mode,
 				duration_ms: 0,
 			}),
@@ -274,6 +287,7 @@ async fn main(
 			logs: Vec::new(),
 			error: None,
 			traceback: None,
+				mapped_stack: Vec::new(),
 			mode,
 			duration_ms: 0,
 		})
