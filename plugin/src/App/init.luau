@@ -960,6 +960,7 @@ function App:connect(silent: boolean?)
 	local project = Value({})
 	local canceled = false
 	local loading = true
+	local wasConnected = false
 
 	self.core = Core.new(self.host, self.port)
 
@@ -1040,6 +1041,7 @@ function App:connect(silent: boolean?)
 
 	self.core:onReady(function(projectDetails)
 		loading = false
+		wasConnected = true
 		self.reconnectDelay = RECONNECT_INITIAL
 		project:set(projectDetails)
 
@@ -1133,28 +1135,23 @@ function App:connect(silent: boolean?)
 
 		local target = `{self.host}:{self.port}`
 
-		-- Never block the Studio viewport with a full-screen Error popup when a server
-		-- disconnects or restarts (or after Edit <-> Play): stay calm and silently
-		-- reconnect to the workspace daemon without manual intervention.
+		-- Never block the Studio viewport with a full-screen Error popup or spam Output
+		-- in a tight retry loop when a server disconnects/restarts: return cleanly to the
+		-- NotConnected view and let startBoundProbe() (2s probed auto-connect) reconnect
+		-- silently once a healthy server actually responds.
 		if wantsSilentReconnect or isTransientConnectionError(err) or Config:get("AutoReconnect") then
 			local errText = if type(err) == "table" and err.message then err.message else tostring(err)
-			Log.warn(`Connection to {target} interrupted ({errText}); silently reconnecting...`)
-			self.portCooldownUntil[self.port] = nil
-			self.syncState:set("Syncing")
-			self.syncError:set("")
-			self.statusMessage:set(`Reconnecting to {target}...`)
-			self:appendSyncLog("->", { `Reconnecting :{self.port}` })
-			self:disconnect()
-			self:setIcon("Warn")
-			if not self.userDisconnected then
-				task.delay(0.6, function()
-					if not self.core and not self.userDisconnected then
-						self:connect(true)
-					end
-				end)
-			else
-				self:home()
+			if wasConnected or not silent then
+				Log.warn(`Disconnected from {target} ({errText}); waiting silently for server...`)
+				self:appendSyncLog("->", { `Waiting :{self.port}` })
 			end
+			self.portCooldownUntil[self.port] = nil
+			self.syncState:set("Disconnected")
+			self.syncError:set("")
+			self.statusMessage:set(`Waiting for polaris serve on {target}...`)
+			self:disconnect()
+			self:home()
+			self:setIcon("Warn")
 			return
 		end
 

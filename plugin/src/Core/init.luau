@@ -261,13 +261,28 @@ function Core:run(): Promise.Promise
 				if ok then
 					consecutiveFailures = 0
 				else
-					consecutiveFailures += 1
 					local msg = if type(err) == "table" and err.message then err.message else tostring(err)
-					if consecutiveFailures >= 2 or string.find(msg, "410") or string.find(msg, "reconnect") then
-						Log.warn("Heartbeat lost subscription, triggering silent reconnect:", msg)
+					local isGone = string.find(msg, "410", 1, true) ~= nil
+						or string.find(msg, "reconnect", 1, true) ~= nil
+						or string.find(msg, "NotSubscribed", 1, true) ~= nil
+					local isTimeout = string.find(msg, "timed out", 1, true) ~= nil
+						or string.find(msg, "Timedout", 1, true) ~= nil
+
+					-- Ignore transient Playtest HTTP timeouts; only reconnect on explicit
+					-- 410 Gone (daemon restarted) or 5 consecutive hard transport failures.
+					if isGone then
+						Log.trace("Heartbeat got 410 Gone, triggering silent reconnect")
 						self.silentReconnect = true
 						self:stop()
 						return
+					elseif not isTimeout then
+						consecutiveFailures += 1
+						if consecutiveFailures >= 5 then
+							Log.trace("Heartbeat lost daemon after 5 failures, triggering silent reconnect")
+							self.silentReconnect = true
+							self:stop()
+							return
+						end
 					end
 				end
 			end
