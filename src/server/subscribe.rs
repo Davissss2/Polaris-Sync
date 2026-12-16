@@ -45,17 +45,15 @@ async fn main(
 	let game_id = request.game_id.filter(|&id| id != 0);
 
 	let is_play_bridge = request.role == "server" || request.role == "client";
-	let core = match router.resolve_with_name(&http_request, None, place_id, game_id, Some(&request.name)) {
-		Ok(core) => core,
-		Err(reason) => {
-			if is_play_bridge {
-				match router.resolve_active_studio_core() {
-					Some(core) => core,
-					None => return HttpResponse::Conflict().body(reason),
-				}
-			} else {
-				return HttpResponse::Conflict().body(reason);
-			}
+	let core = if is_play_bridge {
+		match router.resolve_playtest_bridge(&http_request, place_id, game_id, Some(&request.name)) {
+			Ok(core) => core,
+			Err(reason) => return HttpResponse::Conflict().body(reason),
+		}
+	} else {
+		match router.resolve_with_name(&http_request, None, place_id, game_id, Some(&request.name)) {
+			Ok(core) => core,
+			Err(reason) => return HttpResponse::Conflict().body(reason),
 		}
 	};
 
@@ -117,6 +115,9 @@ async fn main(
 
 	if subscribed.is_ok() {
 		router.register_client(request.client_id, &core);
+		if request.role == "server" {
+			router.clear_expected_playtest_if_matches(&core);
+		}
 		HttpResponse::Ok().body("Subscribed successfully")
 	} else {
 		HttpResponse::BadRequest().body("Already subscribed")

@@ -793,19 +793,31 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		.as_secs()
 		.saturating_sub(1);
 
+	// Notify the daemon which route is about to enter Playtest so multi-Studio workspaces
+	// never misroute a Playtest bridge that reports placeId=0 or generic `Game`.
+	let _ = client_util::with_headers_timeout(
+		client_util::shared_client().post(format!("{}/playtest/expect", target.address)),
+		target,
+		2_000,
+	)
+	.send();
+
 	let started_at = Instant::now();
-	if let Err(err) = send_play_shortcut(&target_candidates) {
-		return Ok(json!({
-			"ok": false,
-			"errorCode": "PLAY_START_FAILED",
-			"error": err.to_string(),
-			"serverErrors": [],
-			"clientErrors": [],
-			"assetErrors": [],
-			"warnings": [],
-			"playerPos": null,
-		}));
-	}
+	let focused_window = match send_play_shortcut(&target_candidates) {
+		Ok(title) => title,
+		Err(err) => {
+			return Ok(json!({
+				"ok": false,
+				"errorCode": "PLAY_START_FAILED",
+				"error": err.to_string(),
+				"serverErrors": [],
+				"clientErrors": [],
+				"assetErrors": [],
+				"warnings": [],
+				"playerPos": null,
+			}));
+		}
+	};
 
 	// Wait for the Playtest Server bridge (~2-4s), then allow a brief grace (up to 4s)
 	// for its replicated Client relay (RemoteEvent/RemoteFunction + RunContext=Client Script)
@@ -878,9 +890,22 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 	let mut server_probe_result: Option<Value> = None;
 
 	if !server_connected && !client_connected {
-		failure_reasons.push(format!(
-			"Timed out after {boot_timeout_sec}s waiting for Playtest server plugin bridge to connect"
-		));
+		let mut detail = format!(
+			"Timed out after {boot_timeout_sec}s waiting for Playtest server plugin bridge to connect (focused window: '{focused_window}')"
+		);
+		if let Some(st) = client_util::fetch_daemon_status(target) {
+			if let Some(other) = st
+				.workspace_clients
+				.iter()
+				.find(|wc| wc.client_roles.iter().any(|r| r.role.eq_ignore_ascii_case("server")))
+			{
+				detail.push_str(&format!(
+					"; note: Playtest server bridge connected on route '{}' (placeId={:?}) instead of target project '{}'",
+					other.project, other.place_id, st.project_name
+				));
+			}
+		}
+		failure_reasons.push(detail);
 	} else {
 		// Let the game run for `duration_sec`
 		thread::sleep(Duration::from_secs_f64(duration_sec));

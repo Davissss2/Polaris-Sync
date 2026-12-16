@@ -10,6 +10,7 @@ use std::{
 	collections::HashMap,
 	path::{Path, PathBuf},
 	sync::{Arc, RwLock},
+	time::{Duration, Instant},
 };
 
 use crate::{
@@ -47,6 +48,7 @@ pub struct Router {
 	workspace_dir: RwLock<Option<PathBuf>>,
 	default_scripts_only: RwLock<bool>,
 	default_validate_luau: RwLock<bool>,
+	expected_playtest: RwLock<Option<(String, Instant)>>,
 }
 
 /// Auto-discovers all Roblox place projects inside a workspace directory
@@ -124,6 +126,7 @@ impl Router {
 			workspace_dir: RwLock::new(None),
 			default_scripts_only: RwLock::new(scripts_only),
 			default_validate_luau: RwLock::new(validate_luau),
+			expected_playtest: RwLock::new(None),
 		}
 	}
 
@@ -149,6 +152,7 @@ impl Router {
 			workspace_dir: RwLock::new(None),
 			default_scripts_only: RwLock::new(scripts_only),
 			default_validate_luau: RwLock::new(validate_luau),
+			expected_playtest: RwLock::new(None),
 		}
 	}
 
@@ -296,7 +300,7 @@ impl Router {
 		let owned_name = place_name.map(str::to_owned).or_else(|| query_param(req, "placeName"));
 		if let Some(ref raw_name) = owned_name {
 			let norm = normalize_place_name(raw_name);
-			if !norm.is_empty() && norm != "place1" && norm != "baseplate" {
+			if !norm.is_empty() && norm != "place1" && norm != "baseplate" && norm != "game" {
 				if let Some(entry) = routes.iter().find(|r| matches_place_name(r, &norm)) {
 					return Ok(entry.core.clone());
 				}
@@ -346,6 +350,117 @@ impl Router {
 		None
 	}
 
+	/// Marks a route as expecting an incoming Playtest server bridge (set right before
+	/// `smoke-play` sends F5 so multi-Studio workspaces route `placeId=0` / generic-name
+	/// Playtest bridges to the exact target project instead of alphabetically first).
+	pub fn set_expected_playtest(&self, core: &Arc<Core>) {
+		let key = route_key(&core.project().path);
+		*self.expected_playtest.write().unwrap() = Some((key, Instant::now()));
+	}
+
+	pub fn clear_expected_playtest_if_matches(&self, core: &Arc<Core>) {
+		let key = route_key(&core.project().path);
+		let mut slot = self.expected_playtest.write().unwrap();
+		if slot.as_ref().is_some_and(|(k, _)| k == &key) {
+			*slot = None;
+		}
+	}
+
+	/// Resolves the target route for an incoming Playtest `server` / `client` bridge.
+	/// Priority:
+	/// 1. Explicit `X-Polaris-Project` / `?project=` hint
+	/// 2. Exact `placeId` / `gameId` match against mounted routes
+	/// 3. Non-generic `placeName` match (ignoring `place1`, `baseplate`, `game`)
+	/// 4. Recently marked `expected_playtest` route (within 45s from `smoke-play`)
+	/// 5. Route already in Playtest mode (`is_in_play_mode()` or active `server` bridge)
+	/// 6. Active connected Studio editor fallback / default route
+	pub fn resolve_playtest_bridge(
+		&self,
+		req: &HttpRequest,
+		place_id: Option<u64>,
+		game_id: Option<u64>,
+		place_name: Option<&str>,
+	) -> Result<Arc<Core>, String> {
+		let routes = self.routes.read().unwrap();
+		if routes.is_empty() {
+			return Err(String::from("No projects are currently mounted on this daemon"));
+		}
+
+		// 1. Explicit project selector
+		let project_hint = req
+			.headers()
+			.get("x-polaris-project")
+			.and_then(|v| v.to_str().ok())
+			.map(str::to_owned)
+			.or_else(|| query_param(req, "project"));
+		if let Some(hint) = project_hint {
+			if let Some(entry) = routes.iter().find(|r| matches_hint(r, &hint)) {
+				return Ok(entry.core.clone());
+			}
+			return Err(format!("No mounted project matches '{hint}'"));
+		}
+
+		// 2. Exact placeId / gameId match
+		let place_id = place_id
+			.or_else(|| query_param(req, "placeId").and_then(|v| v.parse().ok()))
+			.filter(|&id| id != 0);
+		let game_id = game_id
+			.or_else(|| query_param(req, "gameId").and_then(|v| v.parse().ok()))
+			.filter(|&id| id != 0);
+
+		if let Some(pid) = place_id {
+			if let Some(entry) = routes.iter().find(|r| r.core.project().place_ids.contains(&pid)) {
+				return Ok(entry.core.clone());
+			}
+		}
+		if place_id.is_some() || game_id.is_some() {
+			if let Some(entry) = routes.iter().find(|r| {
+				let p = r.core.project();
+				let has_binding = p.game_id.is_some() || !p.place_ids.is_empty();
+				has_binding && p.accepts_place(place_id, game_id).is_ok()
+			}) {
+				return Ok(entry.core.clone());
+			}
+		}
+
+		// 3. Non-generic placeName match
+		let owned_name = place_name.map(str::to_owned).or_else(|| query_param(req, "placeName"));
+		if let Some(ref raw_name) = owned_name {
+			let norm = normalize_place_name(raw_name);
+			if !norm.is_empty() && norm != "place1" && norm != "baseplate" && norm != "game" {
+				if let Some(entry) = routes.iter().find(|r| matches_place_name(r, &norm)) {
+					return Ok(entry.core.clone());
+				}
+			}
+		}
+
+		// 4. Expected playtest target set by `smoke-play` right before pressing F5
+		if let Some((expected_key, set_at)) = self.expected_playtest.read().unwrap().as_ref() {
+			if set_at.elapsed() <= Duration::from_secs(45) {
+				if let Some(entry) = routes.iter().find(|r| &r.key == expected_key) {
+					return Ok(entry.core.clone());
+				}
+			}
+		}
+
+		// 5. Route already marked in Playtest mode or already hosting a server bridge
+		if let Some(entry) = routes
+			.iter()
+			.find(|r| r.core.is_in_play_mode() || r.core.queue().has_client_with_role("server"))
+		{
+			return Ok(entry.core.clone());
+		}
+
+		// 6. Fallback to active connected edit client or first route
+		if let Some(entry) = routes.iter().find(|r| !r.core.queue().active_edit_clients().is_empty()) {
+			return Ok(entry.core.clone());
+		}
+		if let Some(entry) = routes.iter().find(|r| !r.core.queue().clients().is_empty()) {
+			return Ok(entry.core.clone());
+		}
+		Ok(routes[0].core.clone())
+	}
+
 	/// Fallback for Playtest `server` / `client` bridges whose DataModel may report
 	/// `placeId=0` or a generic name during Team Create startup: attach to the route
 	/// that already owns an active Studio `server` or `edit` session.
@@ -354,7 +469,17 @@ impl Router {
 		if routes.is_empty() {
 			return None;
 		}
-		if let Some(entry) = routes.iter().find(|r| r.core.queue().has_client_with_role("server")) {
+		if let Some((expected_key, set_at)) = self.expected_playtest.read().unwrap().as_ref() {
+			if set_at.elapsed() <= Duration::from_secs(45) {
+				if let Some(entry) = routes.iter().find(|r| &r.key == expected_key) {
+					return Some(entry.core.clone());
+				}
+			}
+		}
+		if let Some(entry) = routes
+			.iter()
+			.find(|r| r.core.is_in_play_mode() || r.core.queue().has_client_with_role("server"))
+		{
 			return Some(entry.core.clone());
 		}
 		if let Some(entry) = routes.iter().find(|r| !r.core.queue().active_edit_clients().is_empty()) {
@@ -653,6 +778,28 @@ pub async fn rescan_workspace(
 	match router.rescan_workspace() {
 		Ok(routes) => HttpResponse::Ok().json(routes),
 		Err(err) => HttpResponse::InternalServerError().body(err),
+	}
+}
+
+#[post("/playtest/expect")]
+pub async fn expect_playtest(
+	http_request: HttpRequest,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	match router.resolve(&http_request, None, None, None) {
+		Ok(core) => {
+			router.set_expected_playtest(&core);
+			HttpResponse::Ok().json(serde_json::json!({
+				"ok": true,
+				"project": core.project().name,
+			}))
+		}
+		Err(err) => HttpResponse::NotFound().body(err),
 	}
 }
 

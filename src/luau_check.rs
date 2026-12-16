@@ -1713,6 +1713,16 @@ fn is_npc_entity_expr(expr: &str) -> bool {
 	has_rig_owner && has_body_part
 }
 
+fn is_explicit_npc_word(expr: &str) -> bool {
+	let low = expr.to_ascii_lowercase();
+	low.contains("npc")
+		|| low.contains("enemy")
+		|| low.contains("mob")
+		|| low.contains("boss")
+		|| low.contains("shopkeeper")
+		|| low.contains("questgiver")
+}
+
 fn is_non_npc_billboard_name(ident_or_expr: &str) -> bool {
 	let low = ident_or_expr.to_ascii_lowercase();
 	low.contains("prompt")
@@ -1725,12 +1735,29 @@ fn is_non_npc_billboard_name(ident_or_expr: &str) -> bool {
 		|| low.contains("healthbar")
 		|| low.contains("damagepopup")
 		|| low.contains("dmgpopup")
+		|| low.contains("popup")
+		|| low.contains("toast")
+		|| low.contains("vfx")
+		|| low.contains("floating")
+		|| low.contains("float")
+		|| low.contains("splash")
+		|| low.contains("loot")
+		|| low.contains("reward")
+		|| low.contains("bait")
 }
 
-fn is_npc_billboard_target(target_expr: &str, npc_vars: &std::collections::HashSet<String>, is_npc_file: bool) -> bool {
+fn is_npc_billboard_target(
+	target_expr: &str,
+	npc_vars: &std::collections::HashSet<String>,
+	is_npc_file: bool,
+	is_vfx_file: bool,
+) -> bool {
 	let trimmed = target_expr.trim().trim_end_matches(';').trim();
 	if trimmed.is_empty() || trimmed == "nil" || is_non_npc_billboard_name(trimmed) {
 		return false;
+	}
+	if is_vfx_file {
+		return is_explicit_npc_word(trimmed);
 	}
 	if is_npc_entity_expr(trimmed) {
 		return true;
@@ -1791,6 +1818,30 @@ fn is_rig_motor6d_query(code_part: &str) -> bool {
 	];
 	let low = code_part.to_ascii_lowercase();
 	low.contains("motor6d") && ANATOMICAL_JOINTS.iter().any(|j| low.contains(j))
+}
+
+fn is_motor6d_cleanup_context(clean_lines: &[(usize, String)], idx: usize) -> bool {
+	let is_cleanup_line = |s: &str| {
+		s.contains(":Destroy(")
+			|| s.contains(":Remove(")
+			|| s.contains(".Parent = nil")
+			|| s.contains(".Parent=nil")
+			|| s.contains(".Enabled = false")
+			|| s.contains(".Enabled=false")
+	};
+	if is_cleanup_line(&clean_lines[idx].1) {
+		return true;
+	}
+	for next in clean_lines.iter().skip(idx + 1).take(2) {
+		let t = next.1.trim();
+		if t == "end" || t.starts_with("else") {
+			break;
+		}
+		if is_cleanup_line(t) {
+			return true;
+		}
+	}
+	false
 }
 
 /// Detects high-impact Roblox runtime traps (`--lint-traps`):
@@ -1882,6 +1933,16 @@ pub fn lint_roblox_traps_with_config(
 			|| fl.contains("shopkeeper")
 			|| fl.contains("questgiver")
 	});
+	let is_vfx_file = !is_npc_file
+		&& file.is_some_and(|f| {
+			let fl = f.to_ascii_lowercase();
+			fl.contains("vfx") || fl.contains("effect") || fl.contains("particle") || fl.contains("feedback")
+		});
+	let is_viewport_preview_file = (file.is_some_and(|f| {
+		let fl = f.to_ascii_lowercase();
+		fl.contains("viewport") || fl.contains("preview")
+	}) || clean_lines.iter().any(|(_, l)| l.contains("ViewportFrame")))
+		&& !clean_lines.iter().any(|(_, l)| l.contains("Humanoid"));
 
 	let extract_assigned_ident = |code: &str, needle: &str| -> Option<String> {
 		let eq_pos = code.find('=')?;
@@ -1929,7 +1990,7 @@ pub fn lint_roblox_traps_with_config(
 	let mut block_stack: Vec<bool> = Vec::new(); // true = loop block, false = non-loop block
 	let mut motor6d_flagged = false;
 
-	for (line_no, code_part) in &clean_lines {
+	for (line_idx, (line_no, code_part)) in clean_lines.iter().enumerate() {
 		let trimmed = code_part.trim();
 
 		// Track variables explicitly derived from NPC/Humanoid expressions
@@ -2055,7 +2116,7 @@ pub fn lint_roblox_traps_with_config(
 					if let Some(&created_line) = billboard_vars.get(lhs) {
 						if !flagged_billboards.contains(lhs)
 							&& !is_non_npc_billboard_name(lhs)
-							&& is_npc_billboard_target(rhs, &npc_part_vars, is_npc_file)
+							&& is_npc_billboard_target(rhs, &npc_part_vars, is_npc_file, is_vfx_file)
 						{
 							flagged_billboards.insert(lhs.to_owned());
 							if !ignores.is_ignored_any(&[created_line, *line_no], "trap-billboardgui-on-npc") {
@@ -2077,7 +2138,9 @@ pub fn lint_roblox_traps_with_config(
 		// 6. (2026) Motor6D-only rig joint queries without AnimationConstraint support
 		if !motor6d_flagged
 			&& !has_animation_constraint
+			&& !is_viewport_preview_file
 			&& is_rig_motor6d_query(code_part)
+			&& !is_motor6d_cleanup_context(&clean_lines, line_idx)
 			&& !ignores.is_ignored(*line_no, "trap-motor6d-no-animconstraint")
 		{
 			motor6d_flagged = true;
@@ -2117,7 +2180,9 @@ pub fn lint_roblox_traps_with_config(
 					let after = &code_part[pos + "BillboardGui".len()..];
 					if let Some(comma) = after.find(',') {
 						let arg2 = after[comma + 1..].split(')').next().unwrap_or("").trim();
-						if is_npc_billboard_target(arg2, &npc_part_vars, is_npc_file) {
+						if !is_non_npc_billboard_name(&ident)
+							&& is_npc_billboard_target(arg2, &npc_part_vars, is_npc_file, is_vfx_file)
+						{
 							flagged_billboards.insert(ident);
 							if !ignores.is_ignored(*line_no, "trap-billboardgui-on-npc") {
 								traps.push(LintWarning {
@@ -2136,7 +2201,7 @@ pub fn lint_roblox_traps_with_config(
 				let after = &code_part[pos + "BillboardGui".len()..];
 				if let Some(comma) = after.find(',') {
 					let arg2 = after[comma + 1..].split(')').next().unwrap_or("").trim();
-					if is_npc_billboard_target(arg2, &npc_part_vars, is_npc_file)
+					if is_npc_billboard_target(arg2, &npc_part_vars, is_npc_file, is_vfx_file)
 						&& !ignores.is_ignored(*line_no, "trap-billboardgui-on-npc")
 					{
 						traps.push(LintWarning {
@@ -2160,7 +2225,7 @@ pub fn lint_roblox_traps_with_config(
 					if let Some(&created_line) = billboard_vars.get(lhs) {
 						if !flagged_billboards.contains(lhs)
 							&& !is_non_npc_billboard_name(lhs)
-							&& is_npc_billboard_target(rhs, &npc_part_vars, is_npc_file)
+							&& is_npc_billboard_target(rhs, &npc_part_vars, is_npc_file, is_vfx_file)
 						{
 							flagged_billboards.insert(lhs.to_owned());
 							if !ignores.is_ignored_any(&[created_line, *line_no], "trap-billboardgui-on-npc") {
@@ -2643,5 +2708,48 @@ tag.Adornee = npcHead
 			None,
 		);
 		assert!(suppressed.is_empty());
+	}
+
+	#[test]
+	fn lint_roblox_traps_ignores_viewport_motor6d_cleanup_and_vfx_popups() {
+		let preview_src = r#"
+local viewport = Instance.new("ViewportFrame")
+for _, d in ipairs(clone:GetDescendants()) do
+	if d:IsA("Motor6D") or d:IsA("Weld") then
+		d:Destroy()
+	end
+end
+"#;
+		let traps_preview = lint_roblox_traps(preview_src, Some("src/Client/GearPreview3D.luau"));
+		assert!(
+			traps_preview.is_empty(),
+			"expected 0 traps for ViewportFrame Motor6D cleanup, got: {traps_preview:?}"
+		);
+
+		let generic_cleanup_src = r#"
+for _, d in ipairs(model:GetDescendants()) do
+	if d:IsA("Motor6D") then
+		d:Destroy()
+	end
+end
+"#;
+		let traps_cleanup = lint_roblox_traps(generic_cleanup_src, Some("src/Server/PropBuilder.luau"));
+		assert!(
+			traps_cleanup.is_empty(),
+			"expected 0 traps when Motor6D is only destroyed, got: {traps_cleanup:?}"
+		);
+
+		let vfx_src = r#"
+local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+local gui = Instance.new("BillboardGui")
+gui.Adornee = hrp
+gui.Parent = hrp
+local floatPopup = Instance.new("BillboardGui", player.Character.Head)
+"#;
+		let traps_vfx = lint_roblox_traps(vfx_src, Some("src/Client/VFXController.luau"));
+		assert!(
+			traps_vfx.is_empty(),
+			"expected 0 traps for floating VFX BillboardGui, got: {traps_vfx:?}"
+		);
 	}
 }

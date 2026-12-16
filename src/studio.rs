@@ -46,26 +46,14 @@ pub fn is_running(title: Option<String>) -> Result<bool> {
 
 	#[cfg(target_os = "windows")]
 	{
-		let is_studio_running = EnumWindows(|hwnd| -> bool {
-			if !hwnd.IsWindowVisible() {
-				return true;
-			}
-
-			if let Ok(text) = hwnd.GetWindowText() {
-				if let Some(title) = &title {
-					if text == format!("{} - Roblox Studio", title) {
-						return false;
-					}
-				} else if text.contains("Roblox Studio") {
-					return false;
-				}
-			}
-
-			true
-		})
-		.is_err();
-
-		Ok(is_studio_running)
+		let windows = list_studio_windows();
+		if let Some(needle) = title {
+			Ok(windows
+				.iter()
+				.any(|(_, text)| title_matches_studio_window(text, &needle)))
+		} else {
+			Ok(!windows.is_empty())
+		}
 	}
 
 	#[cfg(target_os = "linux")]

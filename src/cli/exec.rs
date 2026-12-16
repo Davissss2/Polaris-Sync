@@ -31,7 +31,7 @@ impl ExecMode {
 /// Execute Luau code in Roblox Studio and return structured result, logs and traceback
 #[derive(Parser)]
 pub struct Exec {
-	/// Luau code to execute (can be file path, or omit when using --file)
+	/// Luau code to execute (or project path followed by code, or omit when using --file)
 	#[arg()]
 	code: Option<String>,
 
@@ -39,7 +39,7 @@ pub struct Exec {
 	#[arg(long = "file")]
 	file: Option<PathBuf>,
 
-	/// Session identifier
+	/// Session identifier (or Luau code when first positional arg is a project path)
 	#[arg()]
 	session: Option<String>,
 
@@ -80,30 +80,89 @@ pub struct Exec {
 	port: Option<u16>,
 }
 
+fn is_project_arg(path: &Path) -> bool {
+	if path.is_dir() {
+		return true;
+	}
+	path.is_file()
+		&& path
+			.file_name()
+			.and_then(|n| n.to_str())
+			.is_some_and(|n| n.ends_with(".project.json"))
+}
+
+fn resolve_exec_inputs(
+	mut code_arg: Option<String>,
+	file_arg: Option<PathBuf>,
+	mut session_arg: Option<String>,
+	mut project_arg: Option<PathBuf>,
+) -> Result<(String, Option<String>, Option<PathBuf>)> {
+	// Support `polaris exec <PROJECT> <code>` and `polaris exec <PROJECT> --file <script.luau>`
+	// seamlessly, and NEVER call `fs::read_to_string` on a directory (which throws Windows os error 5).
+	if project_arg.is_none() {
+		if let Some(ref first) = code_arg {
+			if let Ok(resolved) = Path::new(first).resolve() {
+				if is_project_arg(&resolved) {
+					if file_arg.is_some() {
+						project_arg = Some(resolved);
+						code_arg = None;
+					} else if let Some(second) = session_arg.take() {
+						project_arg = Some(resolved);
+						code_arg = Some(second);
+					} else {
+						bail!(
+							"Argument '{}' is a project/directory, not a Luau script. Pass Luau code after it (e.g. `polaris exec {} \"return 1\"`) or use `--file <script.luau>`.",
+							first,
+							first
+						);
+					}
+				}
+			}
+		}
+	}
+
+	let code = if let Some(file_path) = file_arg {
+		let resolved = file_path.resolve()?;
+		if resolved.is_dir() {
+			bail!(
+				"`--file {}` points to a directory, not a Luau script file.",
+				resolved.display()
+			);
+		}
+		fs::read_to_string(&resolved)?
+	} else if let Some(raw_code) = code_arg {
+		if let Some(path) = Path::new(&raw_code)
+			.resolve()
+			.ok()
+			.and_then(|path| path.is_file().then_some(path))
+		{
+			fs::read_to_string(path)?
+		} else if Path::new(&raw_code).resolve().ok().is_some_and(|path| path.is_dir()) {
+			bail!(
+				"Argument '{}' is a directory, not a Luau script. Pass `--project {}` or provide Luau code / `--file <script.luau>`.",
+				raw_code,
+				raw_code
+			);
+		} else {
+			raw_code
+		}
+	} else {
+		bail!("Provide Luau code as an argument or pass `--file <path>`");
+	};
+
+	Ok((code, session_arg, project_arg))
+}
+
 impl Exec {
 	pub fn main(self) -> Result<()> {
-		let code = if let Some(file_path) = self.file {
-			fs::read_to_string(file_path.resolve()?)?
-		} else if let Some(raw_code) = self.code {
-			if let Some(path) = Path::new(&raw_code)
-				.resolve()
-				.ok()
-				.and_then(|path| path.exists().then_some(path))
-			{
-				fs::read_to_string(path)?
-			} else {
-				raw_code
-			}
-		} else {
-			bail!("Provide Luau code as an argument or pass `--file <path>`");
-		};
+		let (code, session, project) = resolve_exec_inputs(self.code, self.file, self.session, self.project)?;
 
 		if self.standalone {
 			bail!("Standalone mode is not implemented yet");
 		}
 
-		let project_path = client_util::resolve_optional_project(self.project);
-		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
+		let project_path = client_util::resolve_optional_project(project);
+		let target = client_util::resolve_target(project_path.as_deref(), session, self.host, self.port)?;
 		let timeout_ms = normalize_exec_timeout_ms(self.timeout);
 
 		let exec_res = run_exec(
@@ -279,5 +338,30 @@ mod tests {
 		let short_flag = Exec::try_parse_from(["exec", "--file", "install.luau", "-t", "600"]).unwrap();
 		assert_eq!(normalize_exec_timeout_ms(short_flag.timeout), 300_000);
 		assert_eq!(normalize_exec_timeout_ms(0), 1_000);
+	}
+
+	#[test]
+	fn positional_project_dir_does_not_fail_with_access_denied() {
+		let dir = std::env::temp_dir().join(format!("polaris_exec_dir_test_{}", std::process::id()));
+		let _ = fs::create_dir_all(&dir);
+		let dir_str = dir.to_string_lossy().to_string();
+
+		// `polaris exec <projectDir> --mode edit "return 42"`
+		let parsed = Exec::try_parse_from(["exec", &dir_str, "--mode", "edit", "return 42"]).unwrap();
+		let (code, session, project) =
+			resolve_exec_inputs(parsed.code, parsed.file, parsed.session, parsed.project).unwrap();
+		assert_eq!(code, "return 42");
+		assert!(session.is_none());
+		assert!(project.is_some());
+
+		// Directory alone produces a clear error rather than Windows os error 5
+		let err = resolve_exec_inputs(Some(dir_str.clone()), None, None, None).unwrap_err();
+		assert!(err.to_string().contains("directory"));
+
+		// `--file <dir>` produces a clear error rather than Windows os error 5
+		let err2 = resolve_exec_inputs(None, Some(dir.clone()), None, None).unwrap_err();
+		assert!(err2.to_string().contains("directory"));
+
+		let _ = fs::remove_dir_all(&dir);
 	}
 }

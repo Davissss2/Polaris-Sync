@@ -476,6 +476,7 @@ impl Server {
 				.service(router::unregister_route)
 				.service(router::reload_route)
 				.service(router::rescan_workspace)
+				.service(router::expect_playtest)
 				.service(consent::announce)
 				.service(consent::read_pending)
 				.service(consent::decide)

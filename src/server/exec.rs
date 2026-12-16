@@ -41,6 +41,41 @@ fn default_validate() -> bool {
 	true
 }
 
+struct ActiveExecGuard {
+	core: Arc<crate::core::Core>,
+	mode: String,
+	request_id: String,
+}
+
+impl Drop for ActiveExecGuard {
+	fn drop(&mut self) {
+		self.core.end_exec(&self.mode, &self.request_id);
+	}
+}
+
+fn detect_heavy_sync_hint(code: &str) -> Option<&'static str> {
+	if code.contains("ReadVoxels")
+		|| code.contains("WriteVoxels")
+		|| code.contains("FillBlock")
+		|| code.contains("FillBall")
+	{
+		return Some(
+			"Code calls Terrain voxel APIs (ReadVoxels/WriteVoxels/Fill*) which run synchronously on Studio's main thread and block the coroutine watchdog; prefer Terrain:ReplaceMaterial where possible, chunk regions with task.wait(), or increase timeout (--timeout <sec> / timeout=<sec> up to 300s).",
+		);
+	}
+	if code.contains("CreateMeshPartAsync") || code.contains("LoadAsset") || code.contains("InsertService") {
+		return Some(
+			"Code performs bulk asset/mesh network loads; pass `--timeout 90` (CLI) or `timeout=90` (MCP, up to 300s) or split into smaller batches.",
+		);
+	}
+	if code.contains("GetDescendants") {
+		return Some(
+			"Code traverses GetDescendants(); if iterating over a large place without yielding, yield periodically with task.wait() or increase timeout up to 300s.",
+		);
+	}
+	None
+}
+
 #[post("/exec")]
 async fn main(
 	http_request: HttpRequest,
@@ -180,6 +215,34 @@ async fn main(
 		(None, None)
 	};
 
+	let _exec_guard = if let Some(ref req_id) = request_id {
+		if let Err(elapsed) = core.try_begin_exec(&mode, req_id) {
+			core.rpc().cancel(req_id);
+			return HttpResponse::Conflict().json(ExecResult {
+				request_id: String::new(),
+				ok: false,
+				error_code: Some(String::from("EXEC_BUSY")),
+				result: serde_json::Value::Null,
+				logs: Vec::new(),
+				error: Some(format!(
+					"Studio is already executing a previous '{mode}' script ({:.1}s elapsed). Wait for the active batch to finish before sending another exec.",
+					elapsed.as_secs_f64()
+				)),
+				traceback: None,
+				mapped_stack: Vec::new(),
+				mode,
+				duration_ms: 0,
+			});
+		}
+		Some(ActiveExecGuard {
+			core: core.clone(),
+			mode: mode.clone(),
+			request_id: req_id.clone(),
+		})
+	} else {
+		None
+	};
+
 	let exec_timeout_ms = request.timeout_ms.clamp(1000, crate::constants::MAX_EXEC_TIMEOUT_MS);
 	let pushed = queue.push_to_role(
 		server::ExecuteCode {
@@ -251,25 +314,53 @@ async fn main(
 		match waited {
 			Ok(Ok(value)) => match serde_json::from_value::<ExecResult>(value.clone()) {
 				Ok(mut exec_res) => {
+					core.clear_exec_timeout(&mode);
 					core.enrich_exec_result(&mut exec_res);
 					HttpResponse::Ok().json(exec_res)
 				}
 				Err(_) => HttpResponse::Ok().json(value),
 			},
-			Ok(Err(err)) => HttpResponse::GatewayTimeout().json(ExecResult {
-				request_id: req_id,
-				ok: false,
-				error_code: Some(String::from("EXEC_TIMEOUT")),
-				result: serde_json::Value::Null,
-				logs: Vec::new(),
-				error: Some(format!(
-					"{err} (pass `--timeout <sec>` in CLI or `timeout=<sec>` in MCP, up to 300s)"
-				)),
-				traceback: None,
-				mapped_stack: Vec::new(),
-				mode,
-				duration_ms: exec_timeout_ms,
-			}),
+			Ok(Err(err)) => {
+				let prev_timeout_age = core.recent_exec_timeout_age(&mode);
+				core.note_exec_timeout(&mode);
+				let mut notes: Vec<String> = Vec::new();
+				if mode == "edit" && core.is_in_play_mode() {
+					notes.push(String::from(
+						"Studio is currently in Playtest mode (Edit DataModel is paused); stop Playtest or use mode='server'.",
+					));
+				} else if !queue.has_client_with_role(&mode) {
+					notes.push(format!("Studio '{mode}' client disconnected while executing."));
+				} else if let Some(age) = prev_timeout_age {
+					notes.push(format!(
+						"Studio may still be busy processing a previous timed-out batch ({:.1}s ago) that blocked the main thread.",
+						age.as_secs_f64()
+					));
+				}
+				if let Some(heavy_hint) = detect_heavy_sync_hint(&request.code) {
+					notes.push(heavy_hint.to_owned());
+				} else {
+					notes.push(String::from(
+						"Studio may be busy with a heavy batch or sync; pass `--timeout <sec>` (CLI) or `timeout=<sec>` (MCP, up to 300s).",
+					));
+				}
+				let error_code = if mode == "edit" && core.is_in_play_mode() {
+					"IN_PLAY_MODE"
+				} else {
+					"EXEC_TIMEOUT"
+				};
+				HttpResponse::GatewayTimeout().json(ExecResult {
+					request_id: req_id,
+					ok: false,
+					error_code: Some(String::from(error_code)),
+					result: serde_json::Value::Null,
+					logs: Vec::new(),
+					error: Some(format!("{err} — {}", notes.join(" "))),
+					traceback: None,
+					mapped_stack: Vec::new(),
+					mode,
+					duration_ms: exec_timeout_ms,
+				})
+			}
 			Err(err) => HttpResponse::InternalServerError().json(ExecResult {
 				request_id: req_id,
 				ok: false,
@@ -330,6 +421,7 @@ pub async fn result_json(
 		Err(err) => return HttpResponse::BadRequest().body(err.to_string()),
 	};
 
+	core.clear_exec_timeout(&body.result.mode);
 	if core.rpc().complete(&body.result.request_id, payload) {
 		HttpResponse::Ok().finish()
 	} else {
@@ -359,6 +451,7 @@ pub async fn result_msgpack(
 		Err(err) => return HttpResponse::BadRequest().body(err.to_string()),
 	};
 
+	core.clear_exec_timeout(&body.result.mode);
 	if core.rpc().complete(&body.result.request_id, payload) {
 		HttpResponse::Ok().finish()
 	} else {

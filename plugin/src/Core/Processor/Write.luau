@@ -366,10 +366,6 @@ function WriteProcessor:applyUpdate(snapshot: Types.UpdatedSnapshot, initial: bo
 		end
 	end
 
-	if not initial then
-		setWaypoint("Update", instance.Name)
-	end
-
 	return instance
 end
 
@@ -404,10 +400,6 @@ function WriteProcessor:applyRemoval(object: Types.Ref | Instance, initial: bool
 		instance.Parent = nil
 
 		object = instance
-	end
-
-	if not initial then
-		setWaypoint("Remove", (object :: Instance).Name)
 	end
 
 	return object

@@ -69,7 +69,7 @@ if RunService:IsRunning() then
 		-- to avoid Windows WinInet closed-port queue starvation during Playtest start.
 		local probeHost = if host == "localhost" then "127.0.0.1" else host
 
-		local function probeBatch(ports: { number }, timeoutSec: number): (any?, any?, any?)
+		local function probeBatch(ports: { number }, timeoutSec: number): (any?, any?, any?, any?)
 			local results: { [number]: { probe: any, details: any } } = {}
 			local remaining = #ports
 			for idx, port in ports do
@@ -91,6 +91,7 @@ if RunService:IsRunning() then
 			end
 
 			local matched: any = nil
+			local preferredFallback: any = nil
 			local fallback: any = nil
 			local remoteTarget: any = nil
 
@@ -111,18 +112,20 @@ if RunService:IsRunning() then
 						local gameMatch = details.gameId ~= nil
 							and game.GameId ~= 0
 							and details.gameId == game.GameId
-						if placeMatch or gameMatch or port == preferredPort then
+						if placeMatch or gameMatch then
 							matched = item.probe
 							break
 						end
-						if not fallback then
+						if port == preferredPort and not preferredFallback then
+							preferredFallback = item.probe
+						elseif not fallback then
 							fallback = item.probe
 						end
 					end
 				end
 			end
 
-			return matched, fallback, remoteTarget
+			return matched, preferredFallback, fallback, remoteTarget
 		end
 
 		local fastPorts = { preferredPort }
@@ -132,9 +135,13 @@ if RunService:IsRunning() then
 
 		-- Generous probe timeouts (2.5s / 1.5s) prevent heavy Team Create Client
 		-- frame hitches during MeshPart replication from causing false timeouts.
-		local matched, fallback, remoteTarget = probeBatch(fastPorts, 2.5)
+		local hasPublishedIds = game.PlaceId ~= 0 or game.GameId ~= 0
+		local matched, preferredFallback, fallback, remoteTarget = probeBatch(fastPorts, 2.5)
 		if matched then
 			return matched
+		end
+		if not hasPublishedIds and preferredFallback then
+			return preferredFallback
 		end
 		if remoteTarget and type(remoteTarget.port) == "number" then
 			local targetHost = if type(remoteTarget.host) == "string" and remoteTarget.host ~= ""
@@ -143,7 +150,8 @@ if RunService:IsRunning() then
 			return Client.new(targetHost, remoteTarget.port, https)
 		end
 
-		-- Bounded fallback scan (max 3 concurrent) only if fast-path missed
+		-- Bounded fallback scan (max 3 concurrent) to find an exact placeId/gameId match
+		-- across multi-daemon setups before falling back to preferredPort.
 		local extraPorts: { number } = {}
 		for p = 8001, 8010 do
 			if p ~= preferredPort then
@@ -155,9 +163,12 @@ if RunService:IsRunning() then
 			for j = i, math.min(i + 2, #extraPorts) do
 				table.insert(chunk, extraPorts[j])
 			end
-			local m, fb, rt = probeBatch(chunk, 1.5)
+			local m, pf, fb, rt = probeBatch(chunk, 1.5)
 			if m then
 				return m
+			end
+			if pf and not preferredFallback then
+				preferredFallback = pf
 			end
 			if fb and not fallback then
 				fallback = fb
@@ -174,7 +185,7 @@ if RunService:IsRunning() then
 			return Client.new(targetHost, remoteTarget.port, https)
 		end
 
-		return fallback
+		return preferredFallback or fallback
 	end
 
 	task.spawn(function()

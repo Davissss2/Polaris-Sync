@@ -23,6 +23,8 @@ type ExecutorImpl = {
 type Executor = typeof(setmetatable(
 	{} :: {
 		thread: thread?,
+		busy: boolean,
+		busyStartedAt: number,
 	},
 	{} :: ExecutorImpl
 ))
@@ -118,6 +120,8 @@ Executor.__index = Executor
 function Executor.new()
 	return setmetatable({
 		thread = nil,
+		busy = false,
+		busyStartedAt = 0,
 	}, Executor)
 end
 
@@ -144,8 +148,30 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 		return
 	end
 
+	if self.busy then
+		local elapsed = math.floor((os.clock() - self.busyStartedAt) * 10) / 10
+		if requestId and client then
+			client
+				:sendExecResult({
+					requestId = requestId,
+					ok = false,
+					errorCode = "EXEC_BUSY",
+					result = nil,
+					logs = {},
+					error = `Studio Executor is currently busy running a previous script ({elapsed}s elapsed); wait for it to finish before starting another exec`,
+					traceback = nil,
+					mode = execMode,
+					durationMs = 0,
+				})
+				:catch(function() end)
+		end
+		return
+	end
+
 	local finished = false
 	local started = os.clock()
+	self.busy = true
+	self.busyStartedAt = started
 	local logs: { { level: string, message: string } } = {}
 	local timeoutSec = math.clamp((tonumber(timeoutMs) or 15000) / 1000, 1, 300)
 	local execThread: thread? = nil
@@ -156,6 +182,7 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 			return
 		end
 		finished = true
+		self.busy = false
 		if watchdogThread then
 			pcall(task.cancel, watchdogThread)
 			watchdogThread = nil
@@ -193,6 +220,7 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 	end)
 
 	execThread = task.spawn(function()
+		self.thread = coroutine.running()
 		local ok = false
 		local returnValue: any = nil
 		local errorMsg: string? = nil

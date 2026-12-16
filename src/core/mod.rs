@@ -15,6 +15,7 @@ use std::{
 		atomic::{AtomicBool, Ordering},
 		Arc, Mutex, MutexGuard,
 	},
+	time::{Duration, Instant},
 };
 
 use self::{
@@ -98,6 +99,10 @@ pub struct Core {
 	client_relay_ready: AtomicBool,
 	/// Last observed visual scene state (UI/Lighting/SurfaceAppearance) for drift tracking
 	last_visual_state: Mutex<Option<serde_json::Value>>,
+	/// Currently in-flight `/exec` requests keyed by execution mode (`edit`, `server`, `client`)
+	active_execs: Mutex<HashMap<String, (String, Instant)>>,
+	/// Timestamp of the last exec timeout per mode (cleared when any `/exec/result` arrives)
+	last_exec_timeout: Mutex<HashMap<String, Instant>>,
 	vfs: Arc<Vfs>,
 }
 
@@ -174,6 +179,8 @@ impl Core {
 			playtest_logs: Mutex::new(Vec::new()),
 			client_relay_ready: AtomicBool::new(false),
 			last_visual_state: Mutex::new(None),
+			active_execs: Mutex::new(HashMap::new()),
+			last_exec_timeout: Mutex::new(HashMap::new()),
 			vfs,
 		})
 	}
@@ -223,6 +230,8 @@ impl Core {
 			playtest_logs: Mutex::new(Vec::new()),
 			client_relay_ready: AtomicBool::new(false),
 			last_visual_state: Mutex::new(None),
+			active_execs: Mutex::new(HashMap::new()),
+			last_exec_timeout: Mutex::new(HashMap::new()),
 			vfs,
 		})
 	}
@@ -244,6 +253,39 @@ impl Core {
 	pub fn swap_last_visual_state(&self, next: serde_json::Value) -> Option<serde_json::Value> {
 		let mut guard = lock!(self.last_visual_state);
 		guard.replace(next)
+	}
+
+	/// Attempts to reserve an execution slot for `mode`. Returns `Err(elapsed)` if
+	/// another `/exec` request is currently in-flight for the same mode.
+	pub fn try_begin_exec(&self, mode: &str, request_id: &str) -> Result<(), Duration> {
+		let mut map = lock!(self.active_execs);
+		if let Some((_, started)) = map.get(mode) {
+			return Err(started.elapsed());
+		}
+		map.insert(mode.to_owned(), (request_id.to_owned(), Instant::now()));
+		Ok(())
+	}
+
+	pub fn end_exec(&self, mode: &str, request_id: &str) {
+		let mut map = lock!(self.active_execs);
+		if map.get(mode).is_some_and(|(id, _)| id == request_id) {
+			map.remove(mode);
+		}
+	}
+
+	pub fn note_exec_timeout(&self, mode: &str) {
+		lock!(self.last_exec_timeout).insert(mode.to_owned(), Instant::now());
+	}
+
+	pub fn clear_exec_timeout(&self, mode: &str) {
+		lock!(self.last_exec_timeout).remove(mode);
+	}
+
+	pub fn recent_exec_timeout_age(&self, mode: &str) -> Option<Duration> {
+		let map = lock!(self.last_exec_timeout);
+		map.get(mode)
+			.map(Instant::elapsed)
+			.filter(|age| *age <= Duration::from_secs(30))
 	}
 
 	pub fn name(&self) -> String {
