@@ -31,11 +31,7 @@ fn prune_locked(map: &mut HashMap<String, BlobEntry>) {
 	let now = Instant::now();
 	map.retain(|_, entry| now.duration_since(entry.created_at) < BLOB_TTL);
 	while map.len() >= MAX_BLOBS {
-		if let Some(oldest_key) = map
-			.iter()
-			.min_by_key(|(_, e)| e.created_at)
-			.map(|(k, _)| k.clone())
-		{
+		if let Some(oldest_key) = map.iter().min_by_key(|(_, e)| e.created_at).map(|(k, _)| k.clone()) {
 			map.remove(&oldest_key);
 		} else {
 			break;
@@ -74,11 +70,7 @@ pub async fn upload_blob(
 }
 
 #[get("/snapshot-blob/{id}")]
-pub async fn download_blob(
-	http_request: HttpRequest,
-	path: web::Path<String>,
-	auth: web::Data<Auth>,
-) -> HttpResponse {
+pub async fn download_blob(http_request: HttpRequest, path: web::Path<String>, auth: web::Data<Auth>) -> HttpResponse {
 	if let Some(response) = server::unauthorized(&http_request, &auth) {
 		return response;
 	}
@@ -94,11 +86,7 @@ pub async fn download_blob(
 }
 
 #[delete("/snapshot-blob/{id}")]
-pub async fn delete_blob(
-	http_request: HttpRequest,
-	path: web::Path<String>,
-	auth: web::Data<Auth>,
-) -> HttpResponse {
+pub async fn delete_blob(http_request: HttpRequest, path: web::Path<String>, auth: web::Data<Auth>) -> HttpResponse {
 	if let Some(response) = server::unauthorized(&http_request, &auth) {
 		return response;
 	}

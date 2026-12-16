@@ -456,7 +456,10 @@ impl Serve {
 			mode: String::from("multi"),
 			workspace: None,
 			project: None,
-			multi: resolved_paths.iter().map(|p| PathBuf::from(clean_abs_path(p))).collect(),
+			multi: resolved_paths
+				.iter()
+				.map(|p| PathBuf::from(clean_abs_path(p)))
+				.collect(),
 			scripts_only,
 			host: Some(host.clone()),
 			port: Some(port),
@@ -506,8 +509,7 @@ impl Serve {
 
 		let ws_raw = self.workspace.clone().unwrap();
 		let ws_dir = ws_raw.resolve()?;
-		let discovered = crate::server::router::discover_workspace_projects(&ws_dir)
-			.map_err(|e| anyhow::anyhow!(e))?;
+		let discovered = crate::server::router::discover_workspace_projects(&ws_dir).map_err(|e| anyhow::anyhow!(e))?;
 
 		if discovered.is_empty() {
 			bail!(
@@ -741,15 +743,16 @@ impl Serve {
 					}
 				} else if let Ok(all) = sessions::get_all() {
 					if let Some((_, s)) = all.into_iter().find(|(_, s)| {
-						util::process_exists(s.pid) && s.get_address().is_some_and(|a| {
-							client_util::fetch_daemon_status(&client_util::TargetSession {
-								address: a,
-								project_header: None,
-								session_id: None,
-								pid: Some(s.pid),
+						util::process_exists(s.pid)
+							&& s.get_address().is_some_and(|a| {
+								client_util::fetch_daemon_status(&client_util::TargetSession {
+									address: a,
+									project_header: None,
+									session_id: None,
+									pid: Some(s.pid),
+								})
+								.is_some()
 							})
-							.is_some()
-						})
 					}) {
 						healthy = true;
 						pid = Some(s.pid);

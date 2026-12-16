@@ -166,7 +166,7 @@ async fn main(
 			logs: Vec::new(),
 			error: Some(hint.to_owned()),
 			traceback: None,
-				mapped_stack: Vec::new(),
+			mapped_stack: Vec::new(),
 			mode,
 			duration_ms: 0,
 		});
@@ -287,7 +287,7 @@ async fn main(
 			logs: Vec::new(),
 			error: None,
 			traceback: None,
-				mapped_stack: Vec::new(),
+			mapped_stack: Vec::new(),
 			mode,
 			duration_ms: 0,
 		})

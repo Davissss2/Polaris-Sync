@@ -320,8 +320,8 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 	let mut assets_summary: Option<Value> = None;
 	if opts.check_assets {
 		let assets_val = resolve_assets::run_resolve_assets(target, None, &[], false, false, 30_000)?;
-		let exec_ok = assets_val.get("ok").and_then(Value::as_bool).unwrap_or(false)
-			&& assets_val.get("error").is_none();
+		let exec_ok =
+			assets_val.get("ok").and_then(Value::as_bool).unwrap_or(false) && assets_val.get("error").is_none();
 		let decals = assets_val.get("decalCount").and_then(Value::as_u64).unwrap_or(0);
 		let mismatches = assets_val.get("mismatchCount").and_then(Value::as_u64).unwrap_or(0);
 		let remaining = assets_val

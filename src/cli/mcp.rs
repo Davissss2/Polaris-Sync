@@ -582,17 +582,18 @@ fn ensure_project_bridge_running(project_path: &Path, scripts_only: bool) -> Res
 
 fn ensure_workspace_bridge_running(workspace_dir: &Path, scripts_only: bool) -> Result<client_util::TargetSession> {
 	// Reuse an already-running healthy non-live daemon if it already serves projects from this workspace
-	let canon_ws = workspace_dir.canonicalize().unwrap_or_else(|_| workspace_dir.to_path_buf());
+	let canon_ws = workspace_dir
+		.canonicalize()
+		.unwrap_or_else(|_| workspace_dir.to_path_buf());
 	if let Ok(all) = sessions::get_all() {
 		for (id, s) in all {
 			if !crate::util::process_exists(s.pid) {
 				continue;
 			}
-			let serves_ws = s.projects.iter().any(|p| {
-				p.canonicalize()
-					.unwrap_or_else(|_| p.clone())
-					.starts_with(&canon_ws)
-			});
+			let serves_ws = s
+				.projects
+				.iter()
+				.any(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).starts_with(&canon_ws));
 			if !serves_ws {
 				continue;
 			}
@@ -707,6 +708,7 @@ fn ensure_live_bridge_running() -> Result<client_util::TargetSession> {
 	)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_target_or_autostart_with_options(
 	project: Option<PathBuf>,
 	session: Option<String>,
@@ -719,12 +721,7 @@ fn resolve_target_or_autostart_with_options(
 ) -> Result<client_util::TargetSession> {
 	// If no explicit target was supplied and no project is latched yet, prefer
 	// the single live Studio-connected daemon automatically.
-	if project.is_none()
-		&& workspace_override.is_none()
-		&& session.is_none()
-		&& host.is_none()
-		&& port.is_none()
-	{
+	if project.is_none() && workspace_override.is_none() && session.is_none() && host.is_none() && port.is_none() {
 		if let Some((target, proj_path)) = find_connected_fallback_target() {
 			if default_project.is_none() {
 				if let Some(p) = proj_path {
@@ -797,11 +794,9 @@ fn resolve_target_or_autostart_with_options(
 					return Ok(target);
 				}
 				// 2. Auto-detect `games/` workspace before falling back to `liveOnly`!
-				if let Some(games_dir) = detect_workspace_games_dir(
-					resolved_raw_project
-						.as_deref()
-						.or(default_project.as_deref()),
-				) {
+				if let Some(games_dir) =
+					detect_workspace_games_dir(resolved_raw_project.as_deref().or(default_project.as_deref()))
+				{
 					return ensure_workspace_bridge_running(&games_dir, scripts_only_default);
 				}
 				// 3. Zero-config fallback: open Studio place with no local projects or `games/` workspace on disk
@@ -820,16 +815,7 @@ fn resolve_target_or_autostart(
 	auto_start: bool,
 	default_project: &mut Option<PathBuf>,
 ) -> Result<client_util::TargetSession> {
-	resolve_target_or_autostart_with_options(
-		project,
-		session,
-		host,
-		port,
-		auto_start,
-		None,
-		true,
-		default_project,
-	)
+	resolve_target_or_autostart_with_options(project, session, host, port, auto_start, None, true, default_project)
 }
 
 fn format_error_with_hints(val: &Value) -> String {
@@ -2672,8 +2658,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			Ok((val, !exec_ok))
 		}
 		"polaris_install_mesh" => {
-			let mesh_id = opt_str(args, "meshId")
-				.ok_or_else(|| anyhow::anyhow!("Missing required argument 'meshId'"))?;
+			let mesh_id =
+				opt_str(args, "meshId").ok_or_else(|| anyhow::anyhow!("Missing required argument 'meshId'"))?;
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let timeout_ms = opt_timeout_ms(args, 30);
 			let mut body = json!({
@@ -2904,7 +2890,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		"polaris_snapshot" => {
 			let action = opt_str(args, "action").unwrap_or_else(|| String::from("create"));
 			let dir = opt_str(args, "dir").map(PathBuf::from);
-			let resolved_proj = client_util::resolve_optional_project(project.clone().or_else(|| default_project.clone()));
+			let resolved_proj =
+				client_util::resolve_optional_project(project.clone().or_else(|| default_project.clone()));
 			let snap_root = snapshot::resolve_snapshots_root(dir, resolved_proj.as_deref())?;
 			match action.to_ascii_lowercase().as_str() {
 				"list" => {
@@ -2912,7 +2899,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 					Ok((val, false))
 				}
 				"create" => {
-					let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+					let target =
+						resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 					let name = opt_str(args, "name");
 					let paths = opt_str_list(args, "paths").unwrap_or_default();
 					let include = opt_str_list(args, "include").unwrap_or_default();
@@ -2926,7 +2914,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 						.unwrap_or_else(|| String::from("latest"));
 					let paths = opt_str_list(args, "paths").unwrap_or_default();
 					let replace = opt_bool(args, "replace").unwrap_or(true);
-					let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+					let target =
+						resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 					let val = snapshot::run_snapshot_restore(&target, &selector, &paths, replace, &snap_root)?;
 					let ok = val["ok"].as_bool().unwrap_or(false);
 					Ok((val, !ok))
@@ -4079,7 +4068,9 @@ mod tests {
 		let txt = compact_resolve_assets_response(res_val);
 		let s = txt.as_str().unwrap();
 		assert!(s.contains("OK resolve-assets mismatches_found"));
-		assert!(s.contains("Workspace.ChairTemplate.SurfaceAppearance.ColorMap: rbxassetid://11111 -> rbxassetid://22222"));
+		assert!(
+			s.contains("Workspace.ChairTemplate.SurfaceAppearance.ColorMap: rbxassetid://11111 -> rbxassetid://22222")
+		);
 
 		let err_val = json!({
 			"ok": false,

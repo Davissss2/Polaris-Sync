@@ -45,8 +45,8 @@ enum ToolchainCommand {
 }
 
 pub fn default_bin_dir() -> Result<PathBuf> {
-	let base = directories::BaseDirs::new()
-		.ok_or_else(|| anyhow::anyhow!("Could not resolve user local data directory"))?;
+	let base =
+		directories::BaseDirs::new().ok_or_else(|| anyhow::anyhow!("Could not resolve user local data directory"))?;
 	Ok(base.data_local_dir().join("Polaris").join("bin"))
 }
 
@@ -126,8 +126,16 @@ impl Toolchain {
 					argon_info!(
 						"Toolchain dir: {} | luau-lsp: {} | globalTypes.d.luau: {}",
 						bin_dir.display().to_string().bold(),
-						if res["luauLspInstalled"].as_bool().unwrap_or(false) { "installed" } else { "missing" },
-						if res["globalTypesInstalled"].as_bool().unwrap_or(false) { "installed" } else { "missing" },
+						if res["luauLspInstalled"].as_bool().unwrap_or(false) {
+							"installed"
+						} else {
+							"missing"
+						},
+						if res["globalTypesInstalled"].as_bool().unwrap_or(false) {
+							"installed"
+						} else {
+							"missing"
+						},
 					);
 				}
 				Ok(())
@@ -167,7 +175,11 @@ pub fn install_toolchain(dir_override: Option<PathBuf>, force: bool) -> Result<V
 			.with_context(|| format!("Failed to download luau-lsp from {download_url}"))?;
 
 		if !resp.status().is_success() {
-			bail!("Failed to download luau-lsp (HTTP {}) from {}", resp.status(), download_url);
+			bail!(
+				"Failed to download luau-lsp (HTTP {}) from {}",
+				resp.status(),
+				download_url
+			);
 		}
 
 		let bytes = resp.bytes()?;
@@ -304,7 +316,10 @@ fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<()> {
 		if status.success() {
 			return Ok(());
 		}
-		bail!("Failed to extract {} using tar and PowerShell Expand-Archive", zip_path.display());
+		bail!(
+			"Failed to extract {} using tar and PowerShell Expand-Archive",
+			zip_path.display()
+		);
 	}
 
 	#[cfg(not(target_os = "windows"))]

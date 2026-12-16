@@ -8,8 +8,7 @@ use std::{
 };
 
 use crate::{
-	argon_error, argon_info, argon_warn,
-	audit,
+	argon_error, argon_info, argon_warn, audit,
 	cli::{client_util, Cli},
 	logger::Table,
 };
@@ -232,8 +231,8 @@ pub fn rewrite_json_with_resolved(
 			if let Some(did) = decal_id_in_obj {
 				if let Some((img_id, img_url)) = mapping.get(&did) {
 					if let Some(slot) = map.get_mut("imageId") {
-						let already = slot.as_u64() == Some(*img_id)
-							|| slot.as_str().and_then(parse_id_arg) == Some(*img_id);
+						let already =
+							slot.as_u64() == Some(*img_id) || slot.as_str().and_then(parse_id_arg) == Some(*img_id);
 						if !already {
 							*slot = if slot.is_string() {
 								json!(img_id.to_string())
@@ -268,8 +267,8 @@ pub fn run_resolve_assets_from_json(
 	write_back: bool,
 	timeout_ms: u64,
 ) -> Result<Value> {
-	let raw_text = fs::read_to_string(json_path)
-		.with_context(|| format!("Failed to read JSON file {}", json_path.display()))?;
+	let raw_text =
+		fs::read_to_string(json_path).with_context(|| format!("Failed to read JSON file {}", json_path.display()))?;
 	let mut doc: Value = serde_json::from_str(&raw_text)
 		.with_context(|| format!("Failed to parse JSON file {}", json_path.display()))?;
 
@@ -486,11 +485,7 @@ impl ResolveAssets {
 					} else if let Some(img) = issue.get("resolvedImageUrl").and_then(Value::as_str) {
 						format!("use {img}")
 					} else {
-						issue
-							.get("message")
-							.and_then(Value::as_str)
-							.unwrap_or("")
-							.to_owned()
+						issue.get("message").and_then(Value::as_str).unwrap_or("").to_owned()
 					};
 					table.add_row(vec![
 						sev.to_owned(),

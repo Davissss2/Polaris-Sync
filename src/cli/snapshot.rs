@@ -239,7 +239,10 @@ impl RestoreArgs {
 				res["restoredInstances"].as_u64().unwrap_or(0),
 			);
 		} else {
-			argon_error!("Snapshot restore failed: {}", res["error"].as_str().unwrap_or("unknown"));
+			argon_error!(
+				"Snapshot restore failed: {}",
+				res["error"].as_str().unwrap_or("unknown")
+			);
 			std::process::exit(1);
 		}
 		Ok(())
@@ -597,7 +600,11 @@ return {{
 			));
 			continue;
 		}
-		let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("children").to_owned();
+		let kind = entry
+			.get("kind")
+			.and_then(Value::as_str)
+			.unwrap_or("children")
+			.to_owned();
 		let parent_path = entry.get("parentPath").and_then(Value::as_str).map(str::to_owned);
 		let instance_name = entry.get("instanceName").and_then(Value::as_str).map(str::to_owned);
 		let instance_count = entry.get("instanceCount").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -650,8 +657,16 @@ return {{
 	let manifest = SnapshotManifest {
 		name: snap_name.clone(),
 		created_at: Local::now().to_rfc3339(),
-		place_id: exec_res.result.get("placeId").and_then(Value::as_u64).filter(|&id| id != 0),
-		game_id: exec_res.result.get("gameId").and_then(Value::as_u64).filter(|&id| id != 0),
+		place_id: exec_res
+			.result
+			.get("placeId")
+			.and_then(Value::as_u64)
+			.filter(|&id| id != 0),
+		game_id: exec_res
+			.result
+			.get("gameId")
+			.and_then(Value::as_u64)
+			.filter(|&id| id != 0),
 		entries: manifest_entries.clone(),
 	};
 	fs::write(
@@ -967,8 +982,16 @@ mod tests {
 			game_id: None,
 			entries: vec![],
 		};
-		fs::write(root.join("snap_old/manifest.json"), serde_json::to_string(&old_m).unwrap()).unwrap();
-		fs::write(root.join("snap_new/manifest.json"), serde_json::to_string(&new_m).unwrap()).unwrap();
+		fs::write(
+			root.join("snap_old/manifest.json"),
+			serde_json::to_string(&old_m).unwrap(),
+		)
+		.unwrap();
+		fs::write(
+			root.join("snap_new/manifest.json"),
+			serde_json::to_string(&new_m).unwrap(),
+		)
+		.unwrap();
 
 		let listed = run_snapshot_list(&root).unwrap();
 		let arr = listed["snapshots"].as_array().unwrap();

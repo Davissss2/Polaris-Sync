@@ -111,10 +111,20 @@ pub fn run_bind(
 			let probe = "return { placeId = game.PlaceId, gameId = game.GameId, name = game.Name }";
 			if let Ok(exec_res) = exec::run_exec(&target, probe, "edit", 5000, true, false, false) {
 				if exec_res.ok {
-					if let Some(pid) = exec_res.result.get("placeId").and_then(Value::as_u64).filter(|&id| id != 0) {
+					if let Some(pid) = exec_res
+						.result
+						.get("placeId")
+						.and_then(Value::as_u64)
+						.filter(|&id| id != 0)
+					{
 						place_id = Some(pid);
 					}
-					if let Some(gid) = exec_res.result.get("gameId").and_then(Value::as_u64).filter(|&id| id != 0) {
+					if let Some(gid) = exec_res
+						.result
+						.get("gameId")
+						.and_then(Value::as_u64)
+						.filter(|&id| id != 0)
+					{
 						game_id = Some(gid);
 					}
 				}

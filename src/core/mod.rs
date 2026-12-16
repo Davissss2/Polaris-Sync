@@ -728,10 +728,7 @@ impl Core {
 						};
 						obj.entry("file".to_owned())
 							.or_insert_with(|| serde_json::Value::String(file_label));
-						obj.insert(
-							"diskPath".into(),
-							serde_json::Value::String(first.disk_path.clone()),
-						);
+						obj.insert("diskPath".into(), serde_json::Value::String(first.disk_path.clone()));
 						if let Some(ln) = first.line {
 							obj.insert("line".into(), serde_json::json!(ln));
 						}

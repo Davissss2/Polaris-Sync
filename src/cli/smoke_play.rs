@@ -320,6 +320,7 @@ fn fetch_logs_for_mode(
 	val.get("logs").and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_native_smoke_probe(
 	target: &client_util::TargetSession,
 	mode: &str,
@@ -614,6 +615,7 @@ return {
 "#
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_dedup_logs(
 	entries: Vec<Value>,
 	default_role: &str,
@@ -634,8 +636,8 @@ fn push_dedup_logs(
 		if msg.is_empty() {
 			continue;
 		}
-		let is_asset_err = entry.get("assetError").and_then(Value::as_bool).unwrap_or(false)
-			|| is_engine_asset_error_msg(&msg);
+		let is_asset_err =
+			entry.get("assetError").and_then(Value::as_bool).unwrap_or(false) || is_engine_asset_error_msg(&msg);
 		if is_asset_err && level != "error" {
 			level = String::from("error");
 			if let Some(obj) = entry.as_object_mut() {
@@ -668,9 +670,7 @@ fn push_dedup_logs(
 		if level == "error" {
 			if role == "client" {
 				client_errors.push(entry);
-			} else if role == "server" {
-				server_errors.push(entry);
-			} else if !is_asset_err {
+			} else if role == "server" || !is_asset_err {
 				server_errors.push(entry);
 			}
 		} else if level == "warn" {
@@ -1080,7 +1080,9 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 					}
 				}
 			} else {
-				failure_reasons.push(String::from("UI check requested but Client Playtest bridge did not connect"));
+				failure_reasons.push(String::from(
+					"UI check requested but Client Playtest bridge did not connect",
+				));
 				ui_check_result = Some(json!({
 					"ok": false,
 					"error": "Client Playtest bridge not connected",
@@ -1352,9 +1354,7 @@ mod tests {
 		assert!(is_engine_asset_error_msg(
 			"Unable to generate SurfaceAppearance for Workspace.ChairTemplate.SurfaceAppearance"
 		));
-		assert!(is_engine_asset_error_msg(
-			"Asset type does not match requested type"
-		));
+		assert!(is_engine_asset_error_msg("Asset type does not match requested type"));
 		assert!(is_engine_asset_error_msg(
 			"Invalid ContentId rbxassetid://999999 on SurfaceAppearance.ColorMap"
 		));

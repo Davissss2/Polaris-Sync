@@ -1635,11 +1635,7 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		let lhs = lhs.strip_prefix("local ").unwrap_or(lhs).trim();
 		// Strip optional Luau type annotation `foo: TextButton`
 		let ident = lhs.split(':').next().unwrap_or(lhs).trim();
-		if !ident.is_empty()
-			&& ident
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-		{
+		if !ident.is_empty() && ident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
 			Some(ident.to_owned())
 		} else {
 			None
@@ -1656,9 +1652,7 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		let trimmed = code_part.trim();
 
 		// 1. GetDataStore / GetOrderedDataStore without RunService:IsStudio() guard
-		if !has_is_studio_guard
-			&& (code_part.contains("GetDataStore(") || code_part.contains("GetOrderedDataStore("))
-		{
+		if !has_is_studio_guard && (code_part.contains("GetDataStore(") || code_part.contains("GetOrderedDataStore(")) {
 			traps.push(LintWarning {
 				file: file.map(str::to_owned),
 				line: *line_no,
@@ -1725,11 +1719,7 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 			if let Some(pos) = code_part.find("UIGradient") {
 				let after = &code_part[pos + "UIGradient".len()..];
 				if let Some(comma) = after.find(',') {
-					let arg2 = after[comma + 1..]
-						.split(')')
-						.next()
-						.unwrap_or("")
-						.trim();
+					let arg2 = after[comma + 1..].split(')').next().unwrap_or("").trim();
 					if text_button_vars.contains(arg2) {
 						traps.push(LintWarning {
 							file: file.map(str::to_owned),
@@ -1793,8 +1783,7 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		}
 
 		// 8. (2026) BillboardGui over NPCs
-		if (code_part.contains("Instance.new(\"BillboardGui\"")
-			|| code_part.contains("Instance.new('BillboardGui'"))
+		if (code_part.contains("Instance.new(\"BillboardGui\"") || code_part.contains("Instance.new('BillboardGui'"))
 			&& (has_npc_context || code_part.contains(".Head") || code_part.contains("HumanoidRootPart"))
 		{
 			traps.push(LintWarning {
@@ -2121,10 +2110,7 @@ delay(1, function() end)
 		assert!(traps.iter().any(|t| t.rule == "trap-datastore-no-studio-guard"));
 		assert!(traps.iter().any(|t| t.rule == "trap-invoke-client"));
 		assert!(traps.iter().any(|t| t.rule == "trap-lighting-technology-assign"));
-		assert_eq!(
-			traps.iter().filter(|t| t.rule == "trap-legacy-scheduler").count(),
-			3
-		);
+		assert_eq!(traps.iter().filter(|t| t.rule == "trap-legacy-scheduler").count(), 3);
 
 		let safe = r#"
 local RunService = game:GetService("RunService")

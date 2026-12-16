@@ -212,7 +212,7 @@ pub fn run_audit(
 	let project_path = project::resolve(project_arg.unwrap_or_default()).ok();
 	let has_local_project = project_path.as_ref().is_some_and(|p| p.exists());
 
-	let mut report = if let Some(ref p) = project_path.as_ref().filter(|p| p.exists()) {
+	let mut report = if let Some(p) = project_path.as_ref().filter(|p| p.exists()) {
 		Config::load_workspace(p.get_parent());
 		let project = Project::load(p)?;
 		let core = Core::new(project, false)?;

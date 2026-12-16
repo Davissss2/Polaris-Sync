@@ -361,8 +361,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 				issues,
 				warnings,
 				typecheck: None,
-		traps: Vec::new(),
-		trap_count: 0,
+				traps: Vec::new(),
+				trap_count: 0,
 			});
 		}
 	}
@@ -403,8 +403,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 						issues,
 						warnings: Vec::new(),
 						typecheck: None,
-		traps: Vec::new(),
-		trap_count: 0,
+						traps: Vec::new(),
+						trap_count: 0,
 					});
 				}
 			}
@@ -771,7 +771,12 @@ fn run_luau_typecheck(
 		.filter(|p| p.is_file())
 		.or_else(|| {
 			directories::BaseDirs::new()
-				.map(|b| b.data_local_dir().join("Polaris").join("bin").join("globalTypes.d.luau"))
+				.map(|b| {
+					b.data_local_dir()
+						.join("Polaris")
+						.join("bin")
+						.join("globalTypes.d.luau")
+				})
 				.filter(|p| p.is_file())
 		})
 		.or_else(|| {

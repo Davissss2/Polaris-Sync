@@ -66,8 +66,8 @@ pub fn discover_workspace_projects(workspace_dir: &Path) -> Result<Vec<PathBuf>,
 		found.push(direct);
 	}
 
-	let entries = std::fs::read_dir(&root)
-		.map_err(|e| format!("Failed to read workspace directory {}: {e}", root.display()))?;
+	let entries =
+		std::fs::read_dir(&root).map_err(|e| format!("Failed to read workspace directory {}: {e}", root.display()))?;
 
 	let mut subdirs: Vec<PathBuf> = entries
 		.filter_map(|e| e.ok())
@@ -293,9 +293,7 @@ impl Router {
 		}
 
 		// 4. Match by placeName (useful for local unpublished .rbxl files where placeId == 0)
-		let owned_name = place_name
-			.map(str::to_owned)
-			.or_else(|| query_param(req, "placeName"));
+		let owned_name = place_name.map(str::to_owned).or_else(|| query_param(req, "placeName"));
 		if let Some(ref raw_name) = owned_name {
 			let norm = normalize_place_name(raw_name);
 			if !norm.is_empty() && norm != "place1" && norm != "baseplate" {
@@ -330,10 +328,7 @@ impl Router {
 		// 5. For CLI/MCP requests without a project or place hint in multi-project mode,
 		// prefer whichever mounted route currently has a connected Studio editor!
 		if routes.len() > 1 {
-			if let Some(entry) = routes
-				.iter()
-				.find(|r| !r.core.queue().active_edit_clients().is_empty())
-			{
+			if let Some(entry) = routes.iter().find(|r| !r.core.queue().active_edit_clients().is_empty()) {
 				return Ok(entry.core.clone());
 			}
 			if let Some(entry) = routes.iter().find(|r| !r.core.queue().clients().is_empty()) {
@@ -356,10 +351,7 @@ impl Router {
 		if let Some(entry) = routes.iter().find(|r| r.core.queue().has_client_with_role("server")) {
 			return Some(entry.core.clone());
 		}
-		if let Some(entry) = routes
-			.iter()
-			.find(|r| !r.core.queue().active_edit_clients().is_empty())
-		{
+		if let Some(entry) = routes.iter().find(|r| !r.core.queue().active_edit_clients().is_empty()) {
 			return Some(entry.core.clone());
 		}
 		if let Some(entry) = routes.iter().find(|r| !r.core.queue().clients().is_empty()) {
@@ -416,11 +408,7 @@ impl Router {
 }
 
 fn normalize_place_name(raw: &str) -> String {
-	let trimmed = raw
-		.trim()
-		.trim_end_matches(".rbxlx")
-		.trim_end_matches(".rbxl")
-		.trim();
+	let trimmed = raw.trim().trim_end_matches(".rbxlx").trim_end_matches(".rbxl").trim();
 	trimmed
 		.chars()
 		.filter(|c| c.is_ascii_alphanumeric())
@@ -680,8 +668,13 @@ mod tests {
 
 		let found = discover_workspace_projects(&root).unwrap();
 		assert_eq!(found.len(), 2);
-		assert!(found[0].ends_with("AlphaGame/default.project.json") || found[0].ends_with("AlphaGame\\default.project.json"));
-		assert!(found[1].ends_with("BetaGame/custom.project.json") || found[1].ends_with("BetaGame\\custom.project.json"));
+		assert!(
+			found[0].ends_with("AlphaGame/default.project.json")
+				|| found[0].ends_with("AlphaGame\\default.project.json")
+		);
+		assert!(
+			found[1].ends_with("BetaGame/custom.project.json") || found[1].ends_with("BetaGame\\custom.project.json")
+		);
 
 		let _ = fs::remove_dir_all(&root);
 	}
