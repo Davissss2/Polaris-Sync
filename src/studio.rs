@@ -98,6 +98,7 @@ pub fn count_windows() -> Result<usize> {
 	}
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn strip_studio_suffix(window_text: &str) -> &str {
 	if let Some(pos) = window_text.rfind(" - Roblox Studio") {
 		&window_text[..pos]
@@ -106,6 +107,7 @@ fn strip_studio_suffix(window_text: &str) -> &str {
 	}
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn title_matches_studio_window(window_text: &str, needle: &str) -> bool {
 	if !window_text.contains("Roblox Studio") {
 		return false;
@@ -129,6 +131,7 @@ fn title_matches_studio_window(window_text: &str, needle: &str) -> bool {
 		&& (norm_win == norm_needle || norm_win.contains(&norm_needle) || norm_needle.contains(&norm_win))
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_exact_studio_title_match(window_text: &str, needle: &str) -> bool {
 	if !window_text.contains("Roblox Studio") {
 		return false;
