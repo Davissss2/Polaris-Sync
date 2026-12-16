@@ -168,6 +168,8 @@ pub struct DaemonStatus {
 	#[serde(default)]
 	pub validation_errors: Vec<SyntaxIssue>,
 	#[serde(default)]
+	pub client_relay_ready: bool,
+	#[serde(default)]
 	pub multi_project: bool,
 	#[serde(default)]
 	pub route_count: usize,

@@ -781,25 +781,23 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		}));
 	}
 
-	// Adaptive wait for Playtest Server + Client bridges to attach.
-	// Heavy maps (300+ MeshParts) often attach Server in ~1-2s while Client takes 6-25s to replicate.
-	// Never cut Client off after a tiny 2.5s window; wait adaptively up to boot_timeout (or adaptive grace)
-	// and break IMMEDIATELY once both Server and Client are connected.
+	// Wait for the Playtest Server bridge (~2-4s), then allow a brief grace (up to 4s)
+	// for its replicated Client relay (RemoteEvent/RemoteFunction + RunContext=Client Script)
+	// to signal ready. Never burn 30s waiting for a direct Client HTTP bridge since Roblox
+	// blocks HttpService inside the Play Solo Client DataModel.
 	let boot_deadline = Instant::now() + Duration::from_secs(boot_timeout_sec);
-	let max_total_boot_deadline = started_at + Duration::from_secs(boot_timeout_sec.saturating_add(30).min(120));
-	let adaptive_client_grace = Duration::from_secs(boot_timeout_sec.clamp(12, 45));
+	let relay_grace = Duration::from_secs(4);
 
 	let mut server_connected = false;
 	let mut client_connected = false;
-	let mut first_role_at: Option<Instant> = None;
+	let mut client_relay = false;
+	let mut server_connected_at: Option<Instant> = None;
 	let mut client_connected_at: Option<Instant> = None;
 
 	loop {
 		let now = Instant::now();
-		let effective_deadline = if let Some(first_t) = first_role_at {
-			boot_deadline
-				.max(first_t + adaptive_client_grace)
-				.min(max_total_boot_deadline)
+		let effective_deadline = if let Some(srv_t) = server_connected_at {
+			(srv_t + relay_grace).min(boot_deadline)
 		} else {
 			boot_deadline
 		};
@@ -807,25 +805,27 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			break;
 		}
 
-		thread::sleep(Duration::from_millis(150));
+		thread::sleep(Duration::from_millis(120));
 		if let Some(st) = client_util::fetch_daemon_status(target) {
 			let srv = has_role(&st, "server");
-			let cli = has_role(&st, "client");
-			server_connected = server_connected || srv;
-			if cli && !client_connected {
+			let direct_cli = has_role(&st, "client");
+			let relay_cli = st.client_relay_ready;
+			if srv && !server_connected {
+				server_connected = true;
+				server_connected_at = Some(Instant::now());
+			}
+			if (direct_cli || relay_cli) && !client_connected {
 				client_connected = true;
+				client_relay = client_relay || relay_cli;
 				client_connected_at = Some(Instant::now());
 			}
 			if server_connected && client_connected {
 				break;
 			}
-			if (server_connected || client_connected) && first_role_at.is_none() {
-				first_role_at = Some(Instant::now());
-			}
 		}
 	}
 	let boot_time_ms = started_at.elapsed().as_millis() as u64;
-	let client_wait_ms = match (first_role_at, client_connected_at) {
+	let client_wait_ms = match (server_connected_at, client_connected_at) {
 		(Some(f), Some(c)) if c >= f => Some(c.duration_since(f).as_millis() as u64),
 		_ => None,
 	};
@@ -853,42 +853,38 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 
 	if !server_connected && !client_connected {
 		failure_reasons.push(format!(
-			"Timed out after {boot_timeout_sec}s waiting for Playtest server/client plugin bridge to connect"
+			"Timed out after {boot_timeout_sec}s waiting for Playtest server plugin bridge to connect"
 		));
 	} else {
 		// Let the game run for `duration_sec`
 		thread::sleep(Duration::from_secs_f64(duration_sec));
 
-		// Re-check currently live roles right before probing (Client may have finished
-		// connecting during duration, or a bridge may be completing a quick re-subscribe)
+		// Re-check currently live roles right before probing
 		let mut server_live = false;
-		let mut client_live = false;
+		let mut client_direct_live = false;
 		for attempt in 0..10 {
 			if let Some(st) = client_util::fetch_daemon_status(target) {
 				server_live = has_role(&st, "server");
-				client_live = has_role(&st, "client");
+				client_direct_live = has_role(&st, "client");
+				if st.client_relay_ready {
+					client_relay = true;
+					client_connected = true;
+				}
 				server_connected = server_connected || server_live;
-				client_connected = client_connected || client_live;
-				if client_live || server_live {
+				client_connected = client_connected || client_direct_live;
+				if server_live || client_direct_live {
 					break;
 				}
 			}
 			if attempt < 9 {
-				thread::sleep(Duration::from_millis(250));
+				thread::sleep(Duration::from_millis(200));
 			}
 		}
 
-		// Native plugin probe (zero loadstring dependency!) for playerPos + void check + optional UI check
-		let probe_mode = if client_live {
-			"client"
-		} else if server_live {
-			"server"
-		} else if client_connected {
-			"client"
-		} else {
-			"server"
-		};
-		let combined_ui_in_first_probe = opts.check_ui && opts.trigger.is_none() && client_live;
+		// Native plugin probe (zero loadstring): runs on Server (which invokes the replicated
+		// Client relay via RemoteFunction for uiCheck + Client LogService) or direct Client.
+		let probe_mode = if client_direct_live { "client" } else { "server" };
+		let combined_ui_in_first_probe = opts.check_ui && opts.trigger.is_none();
 
 		let mut probe_outcome = run_native_smoke_probe(
 			target,
@@ -898,31 +894,29 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			3.0,
 			true,
 			Some(playtest_start_ts),
-			15_000,
+			18_000,
 		);
 		let mut actual_probe_mode = probe_mode;
 
-		// If primary probe mode failed while the alternate Playtest bridge is live, retry natively on it
 		let primary_ok = matches!(&probe_outcome, Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true));
 		if !primary_ok {
 			let alt_mode = if probe_mode == "client" && server_live {
 				Some("server")
-			} else if probe_mode == "server" && client_live {
+			} else if probe_mode == "server" && client_direct_live {
 				Some("client")
 			} else {
 				None
 			};
 			if let Some(alt) = alt_mode {
-				let alt_ui = opts.check_ui && opts.trigger.is_none() && alt == "client";
 				let alt_res = run_native_smoke_probe(
 					target,
 					alt,
 					opts.void_y,
-					alt_ui,
+					combined_ui_in_first_probe,
 					3.0,
 					true,
 					Some(playtest_start_ts),
-					15_000,
+					18_000,
 				);
 				if matches!(&alt_res, Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true)) {
 					probe_outcome = alt_res;
@@ -934,6 +928,10 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		match probe_outcome {
 			Ok(res) if res.get("ok").and_then(Value::as_bool) == Some(true) => {
 				probe_native = res.get("native").and_then(Value::as_bool).unwrap_or(true);
+				if res.get("clientRelay").and_then(Value::as_bool) == Some(true) {
+					client_relay = true;
+					client_connected = true;
+				}
 				player_spawned = res.get("spawned").and_then(Value::as_bool).unwrap_or(false);
 				fell_to_void = res.get("fellToVoid").and_then(Value::as_bool).unwrap_or(false);
 				if let Some(pos) = res.get("playerPos") {
@@ -958,7 +956,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 					);
 				}
 
-				if actual_probe_mode == "client" && opts.check_ui && opts.trigger.is_none() {
+				if combined_ui_in_first_probe {
 					if let Some(ui) = res.get("uiCheck") {
 						let ui_ok = ui.get("ok").and_then(Value::as_bool).unwrap_or(true);
 						if !ui_ok {
@@ -1002,8 +1000,8 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		if let Some(ref raw_trigger) = opts.trigger {
 			let trig_mode = match opts.trigger_mode.to_ascii_lowercase().as_str() {
 				"server" if server_connected => "server",
-				"client" if client_connected => "client",
-				_ if client_connected => "client",
+				"client" if client_direct_live => "client",
+				_ if client_direct_live => "client",
 				_ => "server",
 			};
 			match resolve_luau_input(raw_trigger) {
@@ -1037,20 +1035,25 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			}
 		}
 
-		// Native UI audit on Client (when not already collected in first probe, e.g. after trigger)
+		// Native UI audit via Client relay on Server (when not already collected in first probe, e.g. after trigger)
 		if opts.check_ui && ui_check_result.is_none() {
-			if client_connected {
+			if client_connected || server_connected {
+				let ui_mode = if client_direct_live { "client" } else { "server" };
 				match run_native_smoke_probe(
 					target,
-					"client",
+					ui_mode,
 					opts.void_y,
 					true,
 					0.5,
 					false,
 					Some(playtest_start_ts),
-					12_000,
+					15_000,
 				) {
 					Ok(res) if res.get("ok").and_then(Value::as_bool) == Some(true) => {
+						if res.get("clientRelay").and_then(Value::as_bool) == Some(true) {
+							client_relay = true;
+							client_connected = true;
+						}
 						let ui = res.get("uiCheck").cloned().unwrap_or_else(|| json!({ "ok": true }));
 						let ui_ok = ui.get("ok").and_then(Value::as_bool).unwrap_or(true);
 						if !ui_ok {
@@ -1059,9 +1062,13 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 							let dg = ui.get("darkGradientCount").and_then(Value::as_u64).unwrap_or(0);
 							let si = ui.get("screenInsetsCount").and_then(Value::as_u64).unwrap_or(0);
 							let sen = ui.get("sensorOrientation").and_then(Value::as_bool).unwrap_or(false);
-							failure_reasons.push(format!(
-								"UI check failed (textOverflow={to}, overlaps={ov}, darkGradients={dg}, screenInsets={si}, sensorOrientation={sen})"
-							));
+							if let Some(ui_err) = ui.get("error").and_then(Value::as_str) {
+								failure_reasons.push(format!("UI check failed: {ui_err}"));
+							} else {
+								failure_reasons.push(format!(
+									"UI check failed (textOverflow={to}, overlaps={ov}, darkGradients={dg}, screenInsets={si}, sensorOrientation={sen})"
+								));
+							}
 						}
 						ui_check_result = Some(ui);
 					}
@@ -1172,7 +1179,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 				&mut warnings,
 			);
 		}
-		if client_connected {
+		if client_direct_live {
 			let cli_logs = fetch_logs_for_mode(target, "client", 3000, Some(playtest_start_ts), true);
 			push_dedup_logs(
 				cli_logs,
@@ -1272,6 +1279,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 	out.insert("stoppedCleanly".into(), json!(stopped_cleanly));
 	out.insert("serverConnected".into(), json!(server_connected));
 	out.insert("clientConnected".into(), json!(client_connected));
+	out.insert("clientRelay".into(), json!(client_relay));
 	out.insert("playerSpawned".into(), json!(player_spawned));
 	out.insert("fellToVoid".into(), json!(fell_to_void));
 	out.insert("voidYThreshold".into(), json!(opts.void_y));

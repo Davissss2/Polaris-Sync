@@ -1459,6 +1459,8 @@ struct HeartbeatBody {
 	place_id: Option<u64>,
 	#[serde(default)]
 	game_id: Option<u64>,
+	#[serde(default)]
+	client_relay_ready: Option<bool>,
 }
 
 /// Keeps a Studio client alive across Edit <-> Playtest transitions and updates
@@ -1492,15 +1494,20 @@ pub async fn heartbeat(
 	if is_play_bridge {
 		core.queue().set_playtest(body.client_id, true);
 		core.queue().set_all_edit_playtest(true);
+		if let Some(relay_ready) = body.client_relay_ready {
+			core.set_client_relay_ready(relay_ready);
+		}
 		core.note_studio_info(place_id, game_id, Some("play"), body.team_create);
 	} else {
 		if let Some(in_playtest) = body.in_playtest {
 			core.queue().set_playtest(body.client_id, in_playtest);
 			if !in_playtest {
 				core.queue().set_all_edit_playtest(false);
+				core.set_client_relay_ready(false);
 			}
 		} else if body.mode.as_deref() == Some("edit") {
 			core.queue().set_all_edit_playtest(false);
+			core.set_client_relay_ready(false);
 		}
 		core.note_studio_info(place_id, game_id, body.mode.as_deref(), body.team_create);
 	}
@@ -2355,6 +2362,9 @@ pub async fn ingest_playtest_logs(
 		body.role.as_str()
 	};
 	let count = body.entries.len();
+	if role == "client" && count > 0 {
+		core.set_client_relay_ready(true);
+	}
 	core.record_playtest_logs(role, body.entries.clone(), body.clear);
 	HttpResponse::Ok().json(serde_json::json!({ "ok": true, "ingested": count }))
 }
@@ -3445,7 +3455,7 @@ pub async fn studio_smoke_probe(
 		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
 	};
 
-	let role = match body.mode.as_str() {
+	let requested_role = match body.mode.as_str() {
 		"edit" | "server" | "client" => body.mode.as_str(),
 		other => {
 			return HttpResponse::BadRequest().json(serde_json::json!({
@@ -3456,11 +3466,22 @@ pub async fn studio_smoke_probe(
 		}
 	};
 
+	// In Roblox Studio Play Solo, HttpService is blocked in the Client DM;
+	// route "client" smoke probes seamlessly through the Server bridge's PlaytestClientRelay.
+	let role = if requested_role == "client"
+		&& !core.queue().has_client_with_role("client")
+		&& core.queue().has_client_with_role("server")
+	{
+		"server"
+	} else {
+		requested_role
+	};
+
 	if !core.queue().has_client_with_role(role) {
 		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
 			"ok": false,
 			"errorCode": "STUDIO_NOT_CONNECTED",
-			"error": format!("No Studio client connected with role '{role}'"),
+			"error": format!("No Studio client connected with role '{requested_role}'"),
 		}));
 	}
 

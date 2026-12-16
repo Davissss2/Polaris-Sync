@@ -44,6 +44,9 @@ struct Status {
 	pending_playtest_changes: usize,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	validation_errors: Vec<SyntaxIssue>,
+	/// Whether the Playtest Server's Client relay (RemoteFunction/RemoteEvent) is ready
+	#[serde(default)]
+	client_relay_ready: bool,
 	multi_project: bool,
 	route_count: usize,
 }
@@ -92,6 +95,7 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 	};
 
 	let route_count = router.list_routes().len();
+	let client_relay_ready = !clients.is_empty() && queue.has_client_with_role("server") && core.client_relay_ready();
 
 	HttpResponse::Ok().json(Status {
 		clients,
@@ -111,6 +115,7 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 		unsynced_changes,
 		pending_playtest_changes,
 		validation_errors,
+		client_relay_ready,
 		multi_project: route_count > 1,
 		route_count,
 	})

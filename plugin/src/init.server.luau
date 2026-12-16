@@ -7,24 +7,38 @@ local Log = require(script.Log)
 Config.load()
 Log.__setLevel(Config:get("LogLevel"))
 
--- During Playtest (Server or Client DataModel), start a lightweight execution
--- bridge so `polaris exec --mode server|client` works seamlessly and the daemon
--- knows Playtest is active without tearing down Edit sync.
+-- During Playtest, start the execution bridge ONLY in the Server DataModel.
+-- In Roblox Studio Play Solo, HttpService is blocked in the Client DataModel,
+-- so Server injects PlaytestClientRelay (RemoteEvent/RemoteFunction + temporary
+-- RunContext=Client Script) to collect native uiCheck & client LogService logs.
 if RunService:IsRunning() then
+	if not RunService:IsServer() then
+		return
+	end
+
 	local Client = require(script.Client)
 	local Executor = require(script.Executor)
 	local LogCapture = require(script.LogCapture)
+	local PlaytestClientRelay = require(script.PlaytestClientRelay)
 	local StudioQuery = require(script.StudioQuery)
 
 	LogCapture.start()
 
-	local role = if RunService:IsServer() then "server" else "client"
+	local role = "server"
 	local host = Config:get("Host")
 	local preferredPort = Config:get("Port")
 	local https = Config:get("Https")
 	local executor = Executor.new()
 	local running = true
 	local activeClient: any = nil
+
+	-- Mount Client relay immediately so early Client warnings/errors and ready
+	-- signal are captured from frame 0 while the Server bridge connects.
+	PlaytestClientRelay.start(function()
+		if running and activeClient and activeClient.isSubscribed then
+			activeClient:sendHeartbeat(role, true, nil, true):catch(function() end)
+		end
+	end)
 
 	plugin.Unloading:Connect(function()
 		running = false
@@ -35,12 +49,19 @@ if RunService:IsRunning() then
 					activeClient:sendPlaytestLogs(role, finalLogs, false):expect()
 				end)
 			end
+			local finalClientLogs = PlaytestClientRelay.drainForDaemon(80)
+			if #finalClientLogs > 0 then
+				pcall(function()
+					activeClient:sendPlaytestLogs("client", finalClientLogs, false):expect()
+				end)
+			end
 			if activeClient.isSubscribed then
 				pcall(function()
 					activeClient:unsubscribe()
 				end)
 			end
 		end
+		PlaytestClientRelay.stop()
 	end)
 
 	local function resolvePlaytestClient(): any?
@@ -202,13 +223,14 @@ if RunService:IsRunning() then
 		end
 
 		-- Reset previous playtest log buffer when Server DataModel starts a new run,
-		-- then periodically flush warn/error logs to the daemon so they survive Playtest stop.
-		if role == "server" then
-			client:sendPlaytestLogs(role, {}, true):catch(function() end)
+		-- then periodically flush server + relayed client logs to the daemon.
+		client:sendPlaytestLogs(role, {}, true):catch(function() end)
+		if PlaytestClientRelay.isReady() then
+			client:sendHeartbeat(role, true, nil, true):catch(function() end)
 		end
 
-		-- Periodic Playtest heartbeat keeps both Server and Client bridges alive
-		-- throughout long boot waits (30s+) and auto-resubscribes on HTTP 410 Gone.
+		-- Periodic Playtest heartbeat keeps Server bridge & clientRelayReady state
+		-- fresh and auto-resubscribes on HTTP 410 Gone.
 		task.spawn(function()
 			while running do
 				task.wait(3)
@@ -216,7 +238,7 @@ if RunService:IsRunning() then
 					break
 				end
 				local hbOk, hbErr = pcall(function()
-					client:sendHeartbeat(role, true, nil):expect()
+					client:sendHeartbeat(role, true, nil, PlaytestClientRelay.isReady()):expect()
 				end)
 				if not hbOk then
 					local msg = if type(hbErr) == "table" and hbErr.message then hbErr.message else tostring(hbErr)
@@ -244,6 +266,10 @@ if RunService:IsRunning() then
 				local batch = LogCapture.drainForDaemon(60)
 				if #batch > 0 then
 					client:sendPlaytestLogs(role, batch, false):catch(function() end)
+				end
+				local cliBatch = PlaytestClientRelay.drainForDaemon(60)
+				if #cliBatch > 0 then
+					client:sendPlaytestLogs("client", cliBatch, false):catch(function() end)
 				end
 			end
 		end)

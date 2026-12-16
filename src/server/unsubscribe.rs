@@ -27,6 +27,7 @@ async fn main(
 	router.unregister_client(request.client_id);
 
 	if !core.queue().is_in_playtest() {
+		core.set_client_relay_ready(false);
 		core.note_studio_info(None, None, Some("edit"), None);
 	}
 

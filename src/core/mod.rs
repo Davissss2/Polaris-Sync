@@ -94,6 +94,8 @@ pub struct Core {
 	validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
 	/// Persistent warn/error log ring buffer captured from Playtest server/client bridges
 	playtest_logs: Mutex<Vec<PlaytestLogEntry>>,
+	/// Whether the Playtest Server's Client relay (RemoteEvent/RemoteFunction + RunContext=Client Script) is live
+	client_relay_ready: AtomicBool,
 	vfs: Arc<Vfs>,
 }
 
@@ -164,6 +166,7 @@ impl Core {
 			validate_luau,
 			validation_errors,
 			playtest_logs: Mutex::new(Vec::new()),
+			client_relay_ready: AtomicBool::new(false),
 			vfs,
 		})
 	}
@@ -207,6 +210,7 @@ impl Core {
 			validate_luau,
 			validation_errors,
 			playtest_logs: Mutex::new(Vec::new()),
+			client_relay_ready: AtomicBool::new(false),
 			vfs,
 		})
 	}
@@ -323,6 +327,14 @@ impl Core {
 
 	pub fn team_create(&self) -> bool {
 		self.team_create.load(Ordering::Relaxed)
+	}
+
+	pub fn client_relay_ready(&self) -> bool {
+		self.client_relay_ready.load(Ordering::Relaxed)
+	}
+
+	pub fn set_client_relay_ready(&self, ready: bool) {
+		self.client_relay_ready.store(ready, Ordering::Relaxed);
 	}
 
 	pub fn scripts_only(&self) -> bool {

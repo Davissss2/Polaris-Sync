@@ -15,6 +15,7 @@ local Stats = game:GetService("Stats")
 local Polaris = script:FindFirstAncestor("Polaris")
 local Dom = require(Polaris.Lib.Dom)
 local LogCapture = require(Polaris.LogCapture)
+local PlaytestClientRelay = require(Polaris.PlaytestClientRelay)
 local recording = require(Polaris.Helpers.recording)
 
 local StudioQuery = {}
@@ -2340,21 +2341,56 @@ function StudioQuery.smokeProbe(data: any): { [string]: any }
 		end
 	end
 
-	if checkUi then
-		local uiOk, uiRes = pcall(runNativeUiCheck)
-		if uiOk then
-			res.uiCheck = uiRes
-		else
-			res.uiCheck = {
-				ok = false,
-				error = tostring(uiRes),
-			}
+	local serverLogs: { { [string]: any } } = {}
+	if collectLogs then
+		local logRes = LogCapture.query("warn", 200, nil, false, sinceTs, true)
+		if type(logRes.logs) == "table" then
+			serverLogs = logRes.logs
 		end
 	end
 
-	if collectLogs then
-		local logRes = LogCapture.query("warn", 200, nil, false, sinceTs, true)
-		res.logs = logRes.logs
+	if role == "server" then
+		-- Bridge Client UI check + Client LogService via RemoteFunction/RemoteEvent relay
+		-- (Roblox blocks HttpService in Client DM during Play Solo).
+		local relayRes = PlaytestClientRelay.runProbe(checkUi, collectLogs, sinceTs, 6.0)
+		res.clientRelay = relayRes.clientRelay == true or PlaytestClientRelay.isReady()
+		if checkUi then
+			if type(relayRes.uiCheck) == "table" then
+				res.uiCheck = relayRes.uiCheck
+			else
+				res.uiCheck = {
+					ok = false,
+					error = tostring(relayRes.error or "Client relay did not return uiCheck"),
+				}
+			end
+		end
+		if collectLogs then
+			local combined: { { [string]: any } } = {}
+			for _, e in serverLogs do
+				table.insert(combined, e)
+			end
+			if type(relayRes.logs) == "table" then
+				for _, ce in relayRes.logs do
+					table.insert(combined, ce)
+				end
+			end
+			res.logs = combined
+		end
+	else
+		if checkUi then
+			local uiOk, uiRes = pcall(runNativeUiCheck)
+			if uiOk then
+				res.uiCheck = uiRes
+			else
+				res.uiCheck = {
+					ok = false,
+					error = tostring(uiRes),
+				}
+			end
+		end
+		if collectLogs then
+			res.logs = serverLogs
+		end
 	end
 
 	return res

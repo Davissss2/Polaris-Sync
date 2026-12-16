@@ -96,6 +96,9 @@ async fn main(
 
 	let mode = if request.role == "edit" { "edit" } else { "play" };
 	core.note_studio_info(place_id, game_id, Some(mode), request.team_create);
+	if request.role == "server" {
+		core.set_client_relay_ready(false);
+	}
 
 	let subscribed = core
 		.queue()

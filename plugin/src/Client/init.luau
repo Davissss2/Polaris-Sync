@@ -231,7 +231,12 @@ function Client:sendSnapshotResult(requestId: string, ok: boolean, snapshot: any
 	})
 end
 
-function Client:sendHeartbeat(mode: string, inPlaytest: boolean, teamCreate: boolean?): Promise.Promise
+function Client:sendHeartbeat(
+	mode: string,
+	inPlaytest: boolean,
+	teamCreate: boolean?,
+	clientRelayReady: boolean?
+): Promise.Promise
 	local url = self:getUrl("heartbeat")
 	local body: { [string]: any } = {
 		clientId = self.clientId,
@@ -242,6 +247,9 @@ function Client:sendHeartbeat(mode: string, inPlaytest: boolean, teamCreate: boo
 	}
 	if type(teamCreate) == "boolean" then
 		body.teamCreate = teamCreate
+	end
+	if type(clientRelayReady) == "boolean" then
+		body.clientRelayReady = clientRelayReady
 	end
 
 	return Http.postJson(url, body, 5)
