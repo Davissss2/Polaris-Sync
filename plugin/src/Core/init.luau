@@ -724,6 +724,181 @@ function Core:__serializeDiffChanges(changes: Types.Changes)
 	return additions, updates, removals
 end
 
+local function roundVisualNum(v: any): any
+	if type(v) == "number" then
+		return math.floor(v * 1000 + 0.5) / 1000
+	end
+	return v
+end
+
+local function color3Hex(c: any): string?
+	if typeof(c) ~= "Color3" then
+		return nil
+	end
+	return string.format("#%02X%02X%02X", math.clamp(math.floor(c.R * 255 + 0.5), 0, 255), math.clamp(math.floor(c.G * 255 + 0.5), 0, 255), math.clamp(math.floor(c.B * 255 + 0.5), 0, 255))
+end
+
+function Core:__collectVisualState(): { [string]: any }
+	local Lighting = game:GetService("Lighting")
+	local StarterGui = game:GetService("StarterGui")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+	-- 1. StarterGui ScreenGuis (DisplayOrder, Enabled, insets, etc.)
+	local screenGuis = {}
+	local orderBuckets: { [number]: { string } } = {}
+	for _, child in ipairs(StarterGui:GetChildren()) do
+		if child:IsA("ScreenGui") then
+			local order = child.DisplayOrder
+			local enabled = child.Enabled
+			if enabled then
+				if not orderBuckets[order] then
+					orderBuckets[order] = {}
+				end
+				table.insert(orderBuckets[order], child.Name)
+			end
+			table.insert(screenGuis, {
+				path = child:GetFullName(),
+				name = child.Name,
+				displayOrder = order,
+				enabled = enabled,
+				resetOnSpawn = child.ResetOnSpawn,
+				zIndexBehavior = tostring(child.ZIndexBehavior),
+				screenInsets = tostring(child.ScreenInsets),
+				ignoreGuiInset = child.IgnoreGuiInset,
+				childCount = #child:GetChildren(),
+			})
+		end
+	end
+	table.sort(screenGuis, function(a, b)
+		if a.displayOrder ~= b.displayOrder then
+			return a.displayOrder < b.displayOrder
+		end
+		return a.name < b.name
+	end)
+
+	local displayOrderCollisions = {}
+	for order, names in pairs(orderBuckets) do
+		if #names > 1 then
+			table.sort(names)
+			table.insert(displayOrderCollisions, {
+				displayOrder = order,
+				screenGuis = names,
+			})
+		end
+	end
+	table.sort(displayOrderCollisions, function(a, b)
+		return a.displayOrder < b.displayOrder
+	end)
+
+	-- 2. Lighting properties & post-processing/sky children
+	local lightingProps: { [string]: any } = {}
+	local lightingScalarKeys = {
+		"ClockTime",
+		"Brightness",
+		"ExposureCompensation",
+		"GlobalShadows",
+		"ShadowSoftness",
+		"EnvironmentDiffuseScale",
+		"EnvironmentSpecularScale",
+		"FogStart",
+		"FogEnd",
+	}
+	for _, k in ipairs(lightingScalarKeys) do
+		local okProp, val = pcall(function()
+			return (Lighting :: any)[k]
+		end)
+		if okProp then
+			lightingProps[k] = roundVisualNum(val)
+		end
+	end
+	local okTech, techVal = pcall(function()
+		return tostring(Lighting.Technology)
+	end)
+	if okTech then
+		lightingProps.Technology = techVal
+	end
+	for _, ck in ipairs({ "Ambient", "OutdoorAmbient", "FogColor" }) do
+		local okCol, colVal = pcall(function()
+			return (Lighting :: any)[ck]
+		end)
+		if okCol then
+			local hex = color3Hex(colVal)
+			if hex then
+				lightingProps[ck] = hex
+			end
+		end
+	end
+
+	local lightingChildren = {}
+	for _, child in ipairs(Lighting:GetChildren()) do
+		if
+			child:IsA("Atmosphere")
+			or child:IsA("Sky")
+			or child:IsA("PostEffect")
+		then
+			local entry: { [string]: any } = {
+				path = child:GetFullName(),
+				name = child.Name,
+				className = child.ClassName,
+			}
+			for _, pk in ipairs({ "Enabled", "Density", "Offset", "Glare", "Haze", "Intensity", "Size", "Threshold", "Brightness", "Contrast", "Saturation" }) do
+				local okP, v = pcall(function()
+					return (child :: any)[pk]
+				end)
+				if okP and v ~= nil then
+					entry[pk] = roundVisualNum(v)
+				end
+			end
+			table.insert(lightingChildren, entry)
+		end
+	end
+	table.sort(lightingChildren, function(a, b)
+		return a.path < b.path
+	end)
+
+	-- 3. SurfaceAppearance inventory across Workspace & ReplicatedStorage (capped at 200)
+	local surfaceAppearances = {}
+	local emptyColorMaps = {}
+	local totalSurfaceAppearances = 0
+	local MAX_SA = 200
+	for _, root in ipairs({ workspace, ReplicatedStorage }) do
+		for _, desc in ipairs(root:GetDescendants()) do
+			if desc:IsA("SurfaceAppearance") then
+				totalSurfaceAppearances += 1
+				local fullPath = desc:GetFullName()
+				local colorMap = tostring(desc.ColorMap or "")
+				if colorMap == "" then
+					table.insert(emptyColorMaps, fullPath)
+				end
+				if #surfaceAppearances < MAX_SA then
+					table.insert(surfaceAppearances, {
+						path = fullPath,
+						colorMap = colorMap,
+						normalMap = tostring(desc.NormalMap or ""),
+						metalnessMap = tostring(desc.MetalnessMap or ""),
+						roughnessMap = tostring(desc.RoughnessMap or ""),
+						alphaMode = tostring(desc.AlphaMode),
+						color = color3Hex(desc.Color),
+					})
+				end
+			end
+		end
+	end
+	table.sort(surfaceAppearances, function(a, b)
+		return a.path < b.path
+	end)
+
+	return {
+		screenGuis = screenGuis,
+		displayOrderCollisions = displayOrderCollisions,
+		lighting = lightingProps,
+		lightingChildren = lightingChildren,
+		surfaceAppearances = surfaceAppearances,
+		surfaceAppearanceCount = totalSurfaceAppearances,
+		emptyColorMaps = emptyColorMaps,
+	}
+end
+
 function Core:__handleDiffRequest(data: Types.DiffRequest)
 	task.spawn(function()
 		local prevScriptsOnly = self.processor.read.scriptsOnly
@@ -739,11 +914,21 @@ function Core:__handleDiffRequest(data: Types.DiffRequest)
 				changes:join(self.processor:diff(child, snapshot.id, false))
 			end
 			local additions, updates, removals = self:__serializeDiffChanges(changes)
+			local visualState = nil
+			if data.includeVisual ~= false then
+				local vOk, vState = pcall(function()
+					return self:__collectVisualState()
+				end)
+				if vOk then
+					visualState = vState
+				end
+			end
 			self.client:sendRpcResult(data.requestId, {
 				ok = true,
 				additions = additions,
 				updates = updates,
 				removals = removals,
+				visualState = visualState,
 			}):expect()
 		end)
 

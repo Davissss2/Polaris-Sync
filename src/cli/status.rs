@@ -227,9 +227,15 @@ pub fn collect_status(
 	let place_match = if live_only {
 		String::from("live")
 	} else if bound_game_id.is_none() && bound_place_ids.is_empty() {
-		warnings.push(String::from(
-			"Project has neither gameId nor placeIds configured in default.project.json (any place accepted).",
-		));
+		if studio_place_id.is_some() || studio_game_id.is_some() {
+			warnings.push(String::from(
+				"E_UNBOUND_PLACE: Project has neither gameId nor placeIds configured in default.project.json; push and auto-sync are blocked until you run `polaris bind --from-studio`.",
+			));
+		} else {
+			warnings.push(String::from(
+				"Project has neither gameId nor placeIds configured in default.project.json (any unpublished local place accepted).",
+			));
+		}
 		String::from("unbound")
 	} else if studio_place_id.is_none() && studio_game_id.is_none() {
 		String::from("unknown")

@@ -39,6 +39,7 @@ pub struct Processor {
 }
 
 impl Processor {
+	#[allow(clippy::too_many_arguments)]
 	pub fn new(
 		queue: Arc<Queue>,
 		tree: Arc<Mutex<Tree>>,
@@ -47,6 +48,8 @@ impl Processor {
 		scripts_only: Arc<AtomicBool>,
 		validate_luau: Arc<AtomicBool>,
 		validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
+		place: Arc<Mutex<Option<u64>>>,
+		game_id: Arc<Mutex<Option<u64>>>,
 	) -> Self {
 		let handler = Arc::new(Handler {
 			queue,
@@ -56,6 +59,8 @@ impl Processor {
 			scripts_only,
 			validate_luau,
 			validation_errors,
+			place,
+			game_id,
 		});
 
 		let handler = handler.clone();
@@ -98,6 +103,8 @@ struct Handler {
 	scripts_only: Arc<AtomicBool>,
 	validate_luau: Arc<AtomicBool>,
 	validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
+	place: Arc<Mutex<Option<u64>>>,
+	game_id: Arc<Mutex<Option<u64>>>,
 }
 
 impl Handler {
@@ -169,6 +176,16 @@ impl Handler {
 					return;
 				} else {
 					lock!(self.validation_errors).clear();
+				}
+			}
+
+			// Hard anti-cross-push guard: never auto-sync disk edits to an unbound published Studio place
+			{
+				let place = *lock!(self.place);
+				let game = *lock!(self.game_id);
+				if let Err((code, reason)) = lock!(self.project).check_strict_place_binding(place, game) {
+					argon_warn!("[{code}] Auto-sync blocked: {reason}");
+					return;
 				}
 			}
 

@@ -17,8 +17,8 @@ use std::{
 
 use crate::{
 	cli::{
-		audit_assets, bind, check, client_util, consent, diff, exec, pull, pull_instance, push, push_instance,
-		resolve_assets, save, serve, ship, smoke_play, snapshot, status, stop, sync_file,
+		audit_assets, bind, bootstrap, check, client_util, consent, diff, exec, pull, pull_instance, push,
+		push_instance, resolve_assets, save, serve, ship, smoke_play, snapshot, status, stop, sync_file,
 	},
 	config::Config,
 	ext::PathExt,
@@ -1020,6 +1020,79 @@ fn compact_diff_text(val: Value, summary_only: bool, max_items: usize) -> Value 
 					.or_else(|| item.as_str())
 					.unwrap_or("?");
 				lines.push(format!("- {path}"));
+			}
+		}
+	}
+	if let Some(drift) = capped.get("visualDrift").and_then(Value::as_array) {
+		if !drift.is_empty() {
+			lines.push(format!("# visualDrift ({})", drift.len()));
+			for d in drift.iter().take(20) {
+				let cat = d.get("category").and_then(Value::as_str).unwrap_or("visual");
+				let path = d.get("path").and_then(Value::as_str).unwrap_or("?");
+				let prop = d.get("property").and_then(Value::as_str).unwrap_or("?");
+				lines.push(format!("  [{cat}] {path}.{prop}: {} -> {}", d["before"], d["after"]));
+			}
+		}
+	}
+	if let Some(vs) = capped.get("visualSummary") {
+		let guis = vs.get("screenGuis").and_then(Value::as_array);
+		let gui_cnt = guis.map_or(0, Vec::len);
+		let cols = vs
+			.get("displayOrderCollisions")
+			.and_then(Value::as_array)
+			.map_or(0, Vec::len);
+		let sa_cnt = vs.get("surfaceAppearanceCount").and_then(Value::as_u64).unwrap_or(0);
+		let empty_sa = vs.get("emptyColorMaps").and_then(Value::as_array).map_or(0, Vec::len);
+		let clock = vs
+			.get("lighting")
+			.and_then(|l| l.get("ClockTime"))
+			.and_then(Value::as_f64)
+			.map(|c| format!("{c:.1}"))
+			.unwrap_or_else(|| String::from("?"));
+		let tech = vs
+			.get("lighting")
+			.and_then(|l| l.get("Technology"))
+			.and_then(Value::as_str)
+			.unwrap_or("?");
+		let bright = vs
+			.get("lighting")
+			.and_then(|l| l.get("Brightness"))
+			.and_then(Value::as_f64)
+			.map(|b| format!("{b:.2}"))
+			.unwrap_or_else(|| String::from("?"));
+		lines.push(format!(
+			"# visual: ScreenGuis={gui_cnt} (orderCollisions={cols}) | Lighting(clock={clock}, bright={bright}, tech={tech}) | SurfaceAppearances={sa_cnt} (emptyColorMap={empty_sa})"
+		));
+		if let Some(arr) = guis {
+			if !arr.is_empty() && !summary_only {
+				let compact_guis: Vec<String> = arr
+					.iter()
+					.take(15)
+					.map(|g| {
+						let name = g.get("name").and_then(Value::as_str).unwrap_or("?");
+						let order = g.get("displayOrder").and_then(Value::as_i64).unwrap_or(0);
+						let en = if g.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+							""
+						} else {
+							",off"
+						};
+						format!("{name}(order={order}{en})")
+					})
+					.collect();
+				lines.push(format!("  UI: {}", compact_guis.join(", ")));
+			}
+		}
+		if let Some(collisions) = vs.get("displayOrderCollisions").and_then(Value::as_array) {
+			for col in collisions {
+				let order = col.get("displayOrder").and_then(Value::as_i64).unwrap_or(0);
+				let names: Vec<&str> = col
+					.get("screenGuis")
+					.and_then(Value::as_array)
+					.map(|a| a.iter().filter_map(Value::as_str).collect())
+					.unwrap_or_default();
+				if !names.is_empty() {
+					lines.push(format!("  WARN DisplayOrder={order} collision: {}", names.join(", ")));
+				}
 			}
 		}
 	}
@@ -2362,7 +2435,13 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		}
 		"polaris_diff" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			let raw = diff::run_diff(&target, opt_bool(args, "scriptsOnly"), opt_timeout_ms(args, 20))?;
+			let include_visual = opt_bool(args, "includeVisual").unwrap_or(true);
+			let raw = diff::run_diff_with_visual(
+				&target,
+				opt_bool(args, "scriptsOnly"),
+				include_visual,
+				opt_timeout_ms(args, 20),
+			)?;
 			let summary_only = opt_bool(args, "summaryOnly").unwrap_or(false);
 			let max_items = opt_usize(args, "maxItems").unwrap_or(50).clamp(1, 500);
 			let ok = raw["ok"].as_bool().unwrap_or(false);
@@ -2621,19 +2700,26 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let lint_traps = opt_bool(args, "lintTraps").unwrap_or(false);
 			let fail_on_traps = opt_bool(args, "failOnTraps").unwrap_or(false);
 			let sourcemap = opt_str(args, "sourcemap").map(PathBuf::from);
+			let filter = check::TypecheckFilter {
+				changed_only: opt_bool(args, "changedOnly").unwrap_or(false),
+				base_ref: opt_str(args, "baseRef"),
+				baseline: opt_str(args, "baseline").map(PathBuf::from),
+				update_baseline: opt_bool(args, "updateBaseline").unwrap_or(false),
+			};
 			let files_vec: Option<Vec<PathBuf>> = opt_str_list(args, "files")
 				.filter(|v| !v.is_empty())
 				.map(|v| v.into_iter().map(PathBuf::from).collect());
 			let target = opt_str(args, "target").map(PathBuf::from).or(project);
 			let use_daemon = opt_bool(args, "useDaemon").unwrap_or(true);
-			let report = check::run_check_full(
+			let report = check::run_check_filtered(
 				target,
 				files_vec.as_deref(),
 				use_daemon,
-				typecheck,
+				typecheck || filter.update_baseline,
 				sourcemap,
 				lint_traps,
 				fail_on_traps,
+				&filter,
 			)?;
 			let ok = report.ok;
 			let val = if opt_bool(args, "compact").unwrap_or(true) {
@@ -2935,6 +3021,9 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let opts = ship::ShipOptions {
 				project: proj_for_check,
 				typecheck: opt_bool(args, "typecheck").unwrap_or(false),
+				changed_only: opt_bool(args, "changedOnly").unwrap_or(false),
+				base_ref: opt_str(args, "baseRef"),
+				baseline: opt_str(args, "baseline").map(PathBuf::from),
 				lint_traps: opt_bool(args, "lintTraps").unwrap_or(true),
 				fail_on_traps: opt_bool(args, "failOnTraps").unwrap_or(false),
 				scripts_only: opt_bool(args, "scriptsOnly").unwrap_or(true),
@@ -3008,6 +3097,21 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				session,
 				host,
 				port,
+			)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_bootstrap" => {
+			let raw_dir = opt_str(args, "dir").ok_or_else(|| anyhow::anyhow!("Missing required argument 'dir'"))?;
+			let target = resolve_target_or_autostart(None, session, host, port, auto_start, default_project)?;
+			let dir = resolve_mcp_path(Path::new(&raw_dir));
+			let val = bootstrap::run_bootstrap(
+				&target,
+				&dir,
+				opt_str(args, "name").as_deref(),
+				opt_bool(args, "force").unwrap_or(false),
+				opt_bool(args, "pullScripts").unwrap_or(true),
+				opt_timeout_ms(args, 90),
 			)?;
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
@@ -3440,12 +3544,13 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_diff",
-			"description": "Show live disk vs Studio differences without modifying either side.",
+			"description": "Show live disk vs Studio differences plus visual drift/summary for StarterGui (DisplayOrder), Lighting, and SurfaceAppearance.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string" },
 					"scriptsOnly": { "type": "boolean" },
+					"includeVisual": { "type": "boolean", "default": true },
 					"summaryOnly": { "type": "boolean", "default": false },
 					"maxItems": { "type": "integer", "default": 50 },
 					"compact": { "type": "boolean", "default": true },
@@ -3615,13 +3720,17 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_check",
-			"description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, require cycles, optional `lintTraps` (roblox-brain traps), and optional `typecheck` via luau-lsp / luau-analyze.",
+			"description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, require cycles, optional `lintTraps` (supports `-- polaris-ignore <rule>`), and optional `typecheck` via luau-lsp / luau-analyze with `changedOnly` and `baseline` support.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"target": { "type": "string" },
 					"files": { "type": "array", "items": { "type": "string" } },
 					"typecheck": { "type": "boolean", "default": false },
+					"changedOnly": { "type": "boolean", "default": false },
+					"baseRef": { "type": "string" },
+					"baseline": { "type": "string" },
+					"updateBaseline": { "type": "boolean", "default": false },
 					"lintTraps": { "type": "boolean", "default": false },
 					"failOnTraps": { "type": "boolean", "default": false },
 					"sourcemap": { "type": "string" },
@@ -3753,6 +3862,9 @@ pub fn tool_definitions() -> Value {
 				"properties": {
 					"project": { "type": "string" },
 					"typecheck": { "type": "boolean", "default": false },
+					"changedOnly": { "type": "boolean", "default": false },
+					"baseRef": { "type": "string" },
+					"baseline": { "type": "string" },
 					"lintTraps": { "type": "boolean", "default": true },
 					"failOnTraps": { "type": "boolean", "default": false },
 					"scriptsOnly": { "type": "boolean", "default": true },
@@ -3802,6 +3914,22 @@ pub fn tool_definitions() -> Value {
 					"gameId": { "type": "integer" },
 					"fromStudio": { "type": "boolean", "default": false },
 					"replace": { "type": "boolean", "default": false }
+				}
+			}
+		},
+		{
+			"name": "polaris_bootstrap",
+			"description": "Bootstrap a local Polaris project directory from a live Roblox Studio place in one atomic call: generates default.project.json (bound to Studio placeId/gameId), polaris.toml (scripts_only=true), pulls all scripts via chunked blob relay (no 100 KB limit), and registers the route on any workspace daemon.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["dir"],
+				"properties": {
+					"dir": { "type": "string" },
+					"name": { "type": "string" },
+					"force": { "type": "boolean", "default": false },
+					"pullScripts": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 90 },
+					"autoStart": { "type": "boolean", "default": true }
 				}
 			}
 		},
@@ -3948,6 +4076,7 @@ mod tests {
 			"polaris_ship",
 			"polaris_snapshot",
 			"polaris_bind",
+			"polaris_bootstrap",
 			"polaris_install_mesh",
 			"polaris_raycast_audit",
 			"polaris_aabb_overlap",
@@ -4197,6 +4326,66 @@ mod tests {
 		assert!(
 			s.contains("idle-ws | http://localhost:8001 | workspace(4) | waiting"),
 			"{s}"
+		);
+
+		// Verify visual drift & compact diff formatting for DisplayOrder, Lighting, and SurfaceAppearance
+		let prev_v = json!({
+			"lighting": { "ClockTime": 14.0, "Brightness": 2.0, "Technology": "Enum.Technology.Future" },
+			"lightingChildren": [],
+			"screenGuis": [
+				{ "path": "StarterGui.HUD", "name": "HUD", "displayOrder": 5, "enabled": true }
+			],
+			"displayOrderCollisions": [],
+			"surfaceAppearances": [
+				{ "path": "Workspace.Rod.SurfaceAppearance", "colorMap": "rbxassetid://111" }
+			],
+			"surfaceAppearanceCount": 1,
+			"emptyColorMaps": []
+		});
+		let curr_v = json!({
+			"lighting": { "ClockTime": 20.5, "Brightness": 2.0, "Technology": "Enum.Technology.Future" },
+			"lightingChildren": [],
+			"screenGuis": [
+				{ "path": "StarterGui.HUD", "name": "HUD", "displayOrder": 10, "enabled": true },
+				{ "path": "StarterGui.Shop", "name": "Shop", "displayOrder": 10, "enabled": true }
+			],
+			"displayOrderCollisions": [{ "displayOrder": 10, "screenGuis": ["HUD", "Shop"] }],
+			"surfaceAppearances": [
+				{ "path": "Workspace.Rod.SurfaceAppearance", "colorMap": "rbxassetid://222" }
+			],
+			"surfaceAppearanceCount": 1,
+			"emptyColorMaps": []
+		});
+		let (drift, summary) = crate::server::sync_ops::compute_visual_drift_and_summary(Some(&prev_v), &curr_v);
+		assert!(drift
+			.iter()
+			.any(|d| d["category"] == "lighting" && d["property"] == "ClockTime"));
+		assert!(drift
+			.iter()
+			.any(|d| d["category"] == "ui" && d["property"] == "displayOrder"));
+		assert!(drift
+			.iter()
+			.any(|d| d["category"] == "surfaceAppearance" && d["property"] == "colorMap"));
+
+		let compact_diff = compact_diff_text(
+			json!({
+				"ok": true,
+				"additions": [],
+				"updates": [],
+				"removals": [],
+				"visualDrift": drift,
+				"visualSummary": summary,
+			}),
+			false,
+			20,
+		);
+		let diff_str = compact_diff.as_str().unwrap();
+		assert!(diff_str.contains("# visualDrift"), "{diff_str}");
+		assert!(diff_str.contains("DisplayOrder=10 collision: HUD, Shop"), "{diff_str}");
+		assert!(diff_str.contains("[lighting] Lighting.ClockTime"), "{diff_str}");
+		assert!(
+			diff_str.contains("[surfaceAppearance] Workspace.Rod.SurfaceAppearance.colorMap"),
+			"{diff_str}"
 		);
 	}
 }

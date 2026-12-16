@@ -28,7 +28,7 @@ mod status;
 mod stop;
 mod subscribe;
 mod switch;
-mod sync_ops;
+pub(crate) mod sync_ops;
 mod unsubscribe;
 mod write;
 
@@ -103,6 +103,7 @@ pub struct Disconnect {
 pub struct DiffRequest {
 	pub request_id: String,
 	pub scripts_only: bool,
+	pub include_visual: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

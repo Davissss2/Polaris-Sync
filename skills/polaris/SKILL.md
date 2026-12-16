@@ -178,13 +178,14 @@ status, pending consent prompts, and any Luau syntax errors blocking sync.
 ### One-shot sync, diff and atomic single-file sync
 
 ```bash
+polaris bootstrap games/MyLiveGame --from-studio --json
 polaris diff --studio --json
 polaris push --studio --scripts-only --json
 polaris pull --studio --dry-run --json
 polaris pull-instance game.StarterGui.HUD -o src/StarterGui/HUD.rbxmx --json
 polaris save --notes "Checkpoint" --json
 polaris sync-file src/ServerScriptService/Main.server.luau --direction auto --json
-polaris check --json
+polaris check --typecheck --changed-only --lint-traps --json
 polaris audit-assets --studio --json
 ```
 

@@ -289,6 +289,34 @@ pub async fn push(
 		});
 	}
 
+	// Hard anti-cross-push lock: block pushing to published places not bound in default.project.json
+	if !body.dry_run {
+		if let Err((code, reason)) = core.check_write_place_binding() {
+			return HttpResponse::Conflict().json(PushResponse {
+				ok: false,
+				error_code: Some(String::from(code)),
+				mode,
+				dry_run: false,
+				studio_connected,
+				acknowledged: false,
+				in_sync: false,
+				checked_scripts: 0,
+				mismatched: Vec::new(),
+				place_id,
+				universe_id,
+				project_name,
+				scripts_only: effective_scripts_only,
+				additions: 0,
+				updates: 0,
+				removals: 0,
+				validation_errors: Vec::new(),
+				compile_errors: Vec::new(),
+				recent_errors: Vec::new(),
+				error: Some(reason),
+			});
+		}
+	}
+
 	let (changes, issues) = match core.rescan_disk(body.scripts_only, body.validate) {
 		Ok(res) => res,
 		Err(err) => {
@@ -700,8 +728,130 @@ pub async fn push(
 struct DiffBody {
 	#[serde(default)]
 	scripts_only: Option<bool>,
+	#[serde(default = "default_true")]
+	include_visual: bool,
 	#[serde(default = "default_timeout_ms")]
 	timeout_ms: u64,
+}
+
+fn diff_object_maps(
+	category: &str,
+	path: &str,
+	prev_obj: &serde_json::Map<String, Value>,
+	curr_obj: &serde_json::Map<String, Value>,
+	drift: &mut Vec<Value>,
+) {
+	let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+	for k in prev_obj.keys().chain(curr_obj.keys()) {
+		if k != "path" && k != "name" && k != "className" {
+			keys.insert(k.as_str());
+		}
+	}
+	for k in keys {
+		let before = prev_obj.get(k);
+		let after = curr_obj.get(k);
+		if before != after {
+			drift.push(serde_json::json!({
+				"category": category,
+				"path": path,
+				"property": k,
+				"before": before.cloned().unwrap_or(Value::Null),
+				"after": after.cloned().unwrap_or(Value::Null),
+			}));
+		}
+	}
+}
+
+fn index_by_path(arr: Option<&Vec<Value>>) -> std::collections::BTreeMap<String, &serde_json::Map<String, Value>> {
+	let mut m = std::collections::BTreeMap::new();
+	if let Some(items) = arr {
+		for item in items {
+			if let Some(obj) = item.as_object() {
+				if let Some(p) = obj.get("path").and_then(Value::as_str) {
+					m.insert(p.to_owned(), obj);
+				}
+			}
+		}
+	}
+	m
+}
+
+fn diff_keyed_arrays(
+	category: &str,
+	prev_arr: Option<&Vec<Value>>,
+	curr_arr: Option<&Vec<Value>>,
+	drift: &mut Vec<Value>,
+) {
+	let prev_map = index_by_path(prev_arr);
+	let curr_map = index_by_path(curr_arr);
+
+	for (path, curr_obj) in &curr_map {
+		if let Some(prev_obj) = prev_map.get(path) {
+			diff_object_maps(category, path, prev_obj, curr_obj, drift);
+		} else {
+			drift.push(serde_json::json!({
+				"category": category,
+				"path": path,
+				"property": "<added>",
+				"before": Value::Null,
+				"after": Value::Object((*curr_obj).clone()),
+			}));
+		}
+	}
+	for path in prev_map.keys() {
+		if !curr_map.contains_key(path) {
+			drift.push(serde_json::json!({
+				"category": category,
+				"path": path,
+				"property": "<removed>",
+				"before": true,
+				"after": Value::Null,
+			}));
+		}
+	}
+}
+
+pub(crate) fn compute_visual_drift_and_summary(prev: Option<&Value>, curr: &Value) -> (Vec<Value>, Value) {
+	let mut drift: Vec<Value> = Vec::new();
+	if let Some(prev_val) = prev {
+		if let (Some(p_light), Some(c_light)) = (
+			prev_val.get("lighting").and_then(Value::as_object),
+			curr.get("lighting").and_then(Value::as_object),
+		) {
+			diff_object_maps("lighting", "Lighting", p_light, c_light, &mut drift);
+		}
+		diff_keyed_arrays(
+			"lighting",
+			prev_val.get("lightingChildren").and_then(Value::as_array),
+			curr.get("lightingChildren").and_then(Value::as_array),
+			&mut drift,
+		);
+		diff_keyed_arrays(
+			"ui",
+			prev_val.get("screenGuis").and_then(Value::as_array),
+			curr.get("screenGuis").and_then(Value::as_array),
+			&mut drift,
+		);
+		diff_keyed_arrays(
+			"surfaceAppearance",
+			prev_val.get("surfaceAppearances").and_then(Value::as_array),
+			curr.get("surfaceAppearances").and_then(Value::as_array),
+			&mut drift,
+		);
+	}
+
+	let summary = serde_json::json!({
+		"hasPreviousBaseline": prev.is_some(),
+		"driftCount": drift.len(),
+		"lighting": curr.get("lighting").cloned().unwrap_or(Value::Null),
+		"lightingChildren": curr.get("lightingChildren").cloned().unwrap_or_else(|| serde_json::json!([])),
+		"screenGuis": curr.get("screenGuis").cloned().unwrap_or_else(|| serde_json::json!([])),
+		"displayOrderCollisions": curr.get("displayOrderCollisions").cloned().unwrap_or_else(|| serde_json::json!([])),
+		"surfaceAppearanceCount": curr.get("surfaceAppearanceCount").and_then(Value::as_u64).unwrap_or(0),
+		"emptyColorMaps": curr.get("emptyColorMaps").cloned().unwrap_or_else(|| serde_json::json!([])),
+	});
+
+	(drift, summary)
 }
 
 #[post("/diff")]
@@ -744,12 +894,14 @@ pub async fn diff(
 	}
 
 	let scripts_only = body.scripts_only.unwrap_or_else(|| core.scripts_only());
+	let include_visual = body.include_visual;
 	let (request_id, rx) = core.rpc().register();
 
 	if let Err(err) = core.queue().push_to_role(
 		DiffRequest {
 			request_id: request_id.clone(),
 			scripts_only,
+			include_visual,
 		},
 		"edit",
 	) {
@@ -765,7 +917,21 @@ pub async fn diff(
 	let id_clone = request_id.clone();
 
 	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
-		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Ok(mut value)) => {
+			if include_visual {
+				if let Some(curr_visual) = value.as_object_mut().and_then(|o| o.remove("visualState")) {
+					if !curr_visual.is_null() {
+						let prev_visual = core.swap_last_visual_state(curr_visual.clone());
+						let (drift, summary) = compute_visual_drift_and_summary(prev_visual.as_ref(), &curr_visual);
+						if let Some(obj) = value.as_object_mut() {
+							obj.insert(String::from("visualDrift"), Value::Array(drift));
+							obj.insert(String::from("visualSummary"), summary);
+						}
+					}
+				}
+			}
+			HttpResponse::Ok().json(value)
+		}
 		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
 			"ok": false,
 			"error": err.to_string(),
@@ -949,6 +1115,20 @@ pub async fn sync_file(
 				"Session is running in live-only mode (no local project on disk).",
 			)),
 		});
+	}
+
+	if body.direction.eq_ignore_ascii_case("push") || body.direction.eq_ignore_ascii_case("auto") {
+		if let Err((code, reason)) = core.check_write_place_binding() {
+			return HttpResponse::Conflict().json(serde_json::json!({
+				"ok": false,
+				"errorCode": code,
+				"path": body.path.to_string_lossy(),
+				"direction": body.direction,
+				"changed": false,
+				"drift": false,
+				"error": reason,
+			}));
+		}
 	}
 
 	let full_path = if body.path.is_absolute() {
@@ -1843,6 +2023,14 @@ pub async fn push_instance(
 		}));
 	}
 
+	if let Err((code, reason)) = core.check_write_place_binding() {
+		return HttpResponse::Conflict().json(serde_json::json!({
+			"ok": false,
+			"errorCode": code,
+			"error": reason,
+		}));
+	}
+
 	let (mut snap, file_count, digest) = match read_instance_file(&body.file) {
 		Ok(res) => res,
 		Err(err) => {
@@ -2420,6 +2608,14 @@ pub async fn studio_sync_files(
 			"ok": false,
 			"errorCode": "STUDIO_NOT_CONNECTED",
 			"error": "No Studio editor connected",
+		}));
+	}
+
+	if let Err((code, reason)) = core.check_write_place_binding() {
+		return HttpResponse::Conflict().json(serde_json::json!({
+			"ok": false,
+			"errorCode": code,
+			"error": reason,
 		}));
 	}
 

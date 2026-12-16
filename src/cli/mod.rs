@@ -13,6 +13,7 @@ use crate::util;
 
 mod audit_assets;
 mod bind;
+mod bootstrap;
 mod build;
 mod check;
 pub(crate) mod client_util;
@@ -197,6 +198,7 @@ impl Cli {
 			Commands::Config(command) => command.main(),
 			Commands::Doc(command) => command.main(),
 			Commands::Bind(command) => command.main(),
+			Commands::Bootstrap(command) => command.main(),
 			Commands::Toolchain(command) => command.main(),
 			Commands::Ship(command) => command.main(),
 			Commands::Snapshot(command) => command.main(),
@@ -210,6 +212,7 @@ pub enum Commands {
 	Init(init::Init),
 	Serve(serve::Serve),
 	Bind(bind::Bind),
+	Bootstrap(bootstrap::Bootstrap),
 	Toolchain(toolchain::Toolchain),
 	Ship(ship::Ship),
 	Snapshot(snapshot::Snapshot),

@@ -25,6 +25,10 @@ pub struct Diff {
 	#[arg(long)]
 	scripts_only: bool,
 
+	/// Omit visual summary & drift for StarterGui (DisplayOrder), Lighting, and SurfaceAppearance
+	#[arg(long = "no-visual")]
+	no_visual: bool,
+
 	/// Timeout in seconds waiting for Studio
 	#[arg(short = 't', long, default_value_t = 20)]
 	timeout: u64,
@@ -47,6 +51,7 @@ pub struct Diff {
 struct DiffPayload {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	scripts_only: Option<bool>,
+	include_visual: bool,
 	timeout_ms: u64,
 }
 
@@ -57,7 +62,7 @@ impl Diff {
 		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
 		let timeout_ms = self.timeout.saturating_mul(1000).clamp(1000, 120_000);
 
-		let value = run_diff(&target, self.scripts_only.then_some(true), timeout_ms)?;
+		let value = run_diff_with_visual(&target, self.scripts_only.then_some(true), !self.no_visual, timeout_ms)?;
 		let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
 
 		if Cli::json() {
@@ -105,15 +110,54 @@ impl Diff {
 			argon_info!("Disk <-> Studio differences ({count}):\n\n{table}");
 		}
 
+		if let Some(drift) = value.get("visualDrift").and_then(Value::as_array) {
+			if !drift.is_empty() {
+				argon_info!("Visual drift detected ({} change(s)):", drift.len());
+				for item in drift.iter().take(25) {
+					println!(
+						"  [{}] {}.{}: {} -> {}",
+						item["category"].as_str().unwrap_or("visual"),
+						item["path"].as_str().unwrap_or("?"),
+						item["property"].as_str().unwrap_or("?"),
+						item["before"],
+						item["after"],
+					);
+				}
+			}
+		}
+
+		if let Some(vs) = value.get("visualSummary") {
+			let guis = vs["screenGuis"].as_array().map_or(0, Vec::len);
+			let collisions = vs["displayOrderCollisions"].as_array().map_or(0, Vec::len);
+			let sa = vs["surfaceAppearanceCount"].as_u64().unwrap_or(0);
+			let empty_sa = vs["emptyColorMaps"].as_array().map_or(0, Vec::len);
+			let clock = vs["lighting"]["ClockTime"].as_f64().unwrap_or(0.0);
+			let tech = vs["lighting"]["Technology"].as_str().unwrap_or("?");
+			argon_info!(
+				"Visual summary: ScreenGuis={guis} (DisplayOrder collisions={collisions}) | Lighting(clock={clock}, tech={tech}) | SurfaceAppearances={sa} (emptyColorMap={empty_sa})"
+			);
+		}
+
 		Ok(())
 	}
 }
 
+#[allow(dead_code)]
 pub fn run_diff(target: &client_util::TargetSession, scripts_only: Option<bool>, timeout_ms: u64) -> Result<Value> {
+	run_diff_with_visual(target, scripts_only, true, timeout_ms)
+}
+
+pub fn run_diff_with_visual(
+	target: &client_util::TargetSession,
+	scripts_only: Option<bool>,
+	include_visual: bool,
+	timeout_ms: u64,
+) -> Result<Value> {
 	let client = client_util::shared_client();
 	let resp = client_util::with_headers_timeout(
 		client.post(format!("{}/diff", target.address)).json(&DiffPayload {
 			scripts_only,
+			include_visual,
 			timeout_ms,
 		}),
 		target,

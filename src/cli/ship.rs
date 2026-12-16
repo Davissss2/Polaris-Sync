@@ -19,6 +19,18 @@ pub struct Ship {
 	#[arg(long)]
 	typecheck: bool,
 
+	/// Restrict typecheck / lint-traps to git-changed `.luau` files (ignores untouched legacy debt)
+	#[arg(long = "changed-only")]
+	changed_only: bool,
+
+	/// Optional git base ref for `--changed-only`
+	#[arg(long = "base-ref")]
+	base_ref: Option<String>,
+
+	/// Baseline JSON file of known typecheck diagnostics to suppress
+	#[arg(long = "baseline")]
+	baseline: Option<PathBuf>,
+
 	/// Run roblox-brain static trap detector (enabled by default)
 	#[arg(long = "no-lint-traps")]
 	no_lint_traps: bool,
@@ -104,6 +116,9 @@ pub struct Ship {
 pub struct ShipOptions {
 	pub project: Option<PathBuf>,
 	pub typecheck: bool,
+	pub changed_only: bool,
+	pub base_ref: Option<String>,
+	pub baseline: Option<PathBuf>,
 	pub lint_traps: bool,
 	pub fail_on_traps: bool,
 	pub scripts_only: bool,
@@ -128,6 +143,9 @@ impl Default for ShipOptions {
 		Self {
 			project: None,
 			typecheck: false,
+			changed_only: false,
+			base_ref: None,
+			baseline: None,
 			lint_traps: true,
 			fail_on_traps: false,
 			scripts_only: true,
@@ -156,6 +174,9 @@ impl Ship {
 		let opts = ShipOptions {
 			project: project_path.or(self.project),
 			typecheck: self.typecheck,
+			changed_only: self.changed_only,
+			base_ref: self.base_ref,
+			baseline: self.baseline,
 			lint_traps: !self.no_lint_traps,
 			fail_on_traps: self.fail_on_traps,
 			scripts_only: !self.allow_non_scripts,
@@ -208,7 +229,13 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 
 	// Stage 1: Offline check (syntax + lint + traps + optional typecheck) — abort before touching Studio
 	let check_started = Instant::now();
-	let check_report = check::run_check_full(
+	let check_filter = check::TypecheckFilter {
+		changed_only: opts.changed_only,
+		base_ref: opts.base_ref.clone(),
+		baseline: opts.baseline.clone(),
+		update_baseline: false,
+	};
+	let check_report = check::run_check_filtered(
 		opts.project.clone(),
 		None,
 		true,
@@ -216,6 +243,7 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 		None,
 		opts.lint_traps,
 		opts.fail_on_traps,
+		&check_filter,
 	)?;
 	let check_ms = check_started.elapsed().as_millis() as u64;
 

@@ -174,6 +174,7 @@ export type ExecuteCode = {
 export type DiffRequest = {
 	requestId: string,
 	scriptsOnly: boolean?,
+	includeVisual: boolean?,
 }
 
 export type PullRequest = {

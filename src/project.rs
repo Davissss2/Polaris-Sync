@@ -173,11 +173,49 @@ impl Project {
 		}
 	}
 
+	pub fn has_place_binding(&self) -> bool {
+		self.game_id.is_some() || !self.place_ids.is_empty()
+	}
+
 	/// Whether this project accepts an editor working on a given place. The
 	/// plugin asks before applying anything; this is the second line, so the
 	/// server itself refuses to serve a project that belongs somewhere else
 	pub fn accepts_place(&self, place_id: Option<u64>, game_id: Option<u64>) -> Result<(), String> {
 		check_place_binding(self.game_id, &self.place_ids, game_id, place_id)
+	}
+
+	/// Hard write/sync guard: refuses pushing or auto-syncing to any published
+	/// Studio place (`placeId != 0` or `gameId != 0`) unless this project
+	/// explicitly binds that place/game in `default.project.json`.
+	/// Prevents cross-project overwrites when an unbound project is present.
+	pub fn check_strict_place_binding(
+		&self,
+		editor_place_id: Option<u64>,
+		editor_game_id: Option<u64>,
+	) -> Result<(), (&'static str, String)> {
+		if self.path.as_os_str().is_empty() {
+			return Ok(());
+		}
+		let place = editor_place_id.filter(|&id| id != 0);
+		let game = editor_game_id.filter(|&id| id != 0);
+		if place.is_none() && game.is_none() {
+			return Ok(());
+		}
+		if !self.has_place_binding() {
+			let hint_id = place.unwrap_or(0);
+			return Err((
+				"E_UNBOUND_PLACE",
+				format!(
+					"Blocked cross-project sync/push: Studio is on published placeId={:?} gameId={:?}, but project '{}' has neither servePlaceIds/placeIds nor gameId bound in default.project.json. Run `polaris bind {} --from-studio` (or `--place-id {hint_id}`) first.",
+					place,
+					game,
+					self.name,
+					self.workspace_dir.display(),
+				),
+			));
+		}
+		self.accepts_place(place, game)
+			.map_err(|reason| ("E_PLACE_MISMATCH", reason))
 	}
 
 	pub fn is_ts(&self) -> bool {
@@ -367,4 +405,56 @@ impl ProjectDetails {
 
 fn default_project_name() -> String {
 	String::from("default")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn sample_project(game_id: Option<u64>, place_ids: Vec<u64>) -> Project {
+		Project {
+			name: String::from("AnimeLegends"),
+			node: ProjectNode {
+				class_name: Some(Ustr::from("DataModel")),
+				..ProjectNode::default()
+			},
+			host: None,
+			port: None,
+			game_id,
+			place_ids,
+			ignore_globs: Vec::new(),
+			sync_rules: Vec::new(),
+			syncback: None,
+			legacy_scripts: None,
+			path: PathBuf::from("games/AnimeLegends/default.project.json"),
+			workspace_dir: PathBuf::from("games/AnimeLegends"),
+		}
+	}
+
+	#[test]
+	fn strict_place_binding_blocks_unbound_published_place() {
+		let unbound = sample_project(None, vec![]);
+		let err = unbound
+			.check_strict_place_binding(Some(132206999939126), Some(10781951102))
+			.unwrap_err();
+		assert_eq!(err.0, "E_UNBOUND_PLACE");
+		assert!(err.1.contains("polaris bind"));
+
+		// Local unpublished .rbxl (placeId=0, gameId=0) still allowed
+		assert!(unbound.check_strict_place_binding(None, None).is_ok());
+		assert!(unbound.check_strict_place_binding(Some(0), Some(0)).is_ok());
+	}
+
+	#[test]
+	fn strict_place_binding_enforces_exact_match_and_allows_bound_place() {
+		let bound = sample_project(Some(10781951102), vec![132206999939126]);
+		assert!(bound
+			.check_strict_place_binding(Some(132206999939126), Some(10781951102))
+			.is_ok());
+
+		let mismatch = bound
+			.check_strict_place_binding(Some(77185698423615), Some(999999))
+			.unwrap_err();
+		assert_eq!(mismatch.0, "E_PLACE_MISMATCH");
+	}
 }

@@ -40,6 +40,30 @@ pub struct Check {
 	/// Fail with non-zero exit code if `--lint-traps` finds any traps
 	#[arg(long = "fail-on-traps")]
 	fail_on_traps: bool,
+
+	/// Restrict typecheck (and lint traps) to git-changed / untracked `.luau` files (ignores untouched legacy debt)
+	#[arg(long = "changed-only")]
+	changed_only: bool,
+
+	/// Optional git base ref for `--changed-only` (e.g. `origin/main` or `HEAD~1`; default: uncommitted changes)
+	#[arg(long = "base-ref")]
+	base_ref: Option<String>,
+
+	/// Baseline JSON file of known typecheck diagnostics to suppress (only NEW errors fail)
+	#[arg(long = "baseline")]
+	baseline: Option<PathBuf>,
+
+	/// Write/refresh the typecheck baseline JSON file (defaults to `.polaris/typecheck-baseline.json`)
+	#[arg(long = "update-baseline")]
+	update_baseline: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TypecheckFilter {
+	pub changed_only: bool,
+	pub base_ref: Option<String>,
+	pub baseline: Option<PathBuf>,
+	pub update_baseline: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +86,12 @@ pub struct TypecheckReport {
 	pub binary: Option<String>,
 	pub error_count: usize,
 	pub warning_count: usize,
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub baselined_count: usize,
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub filtered_out_count: usize,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub changed_files: Vec<String>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub diagnostics: Vec<TypecheckDiagnostic>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,14 +131,21 @@ fn is_client_script_path(path: &Path) -> bool {
 
 impl Check {
 	pub fn main(self) -> Result<()> {
-		let report = run_check_full(
+		let filter = TypecheckFilter {
+			changed_only: self.changed_only,
+			base_ref: self.base_ref,
+			baseline: self.baseline,
+			update_baseline: self.update_baseline,
+		};
+		let report = run_check_filtered(
 			self.target,
 			None,
 			false,
-			self.typecheck,
+			self.typecheck || filter.update_baseline,
 			self.sourcemap,
 			self.lint_traps,
 			self.fail_on_traps,
+			&filter,
 		)?;
 
 		if Cli::json() {
@@ -208,14 +245,66 @@ pub fn run_check_full(
 	lint_traps: bool,
 	fail_on_traps: bool,
 ) -> Result<CheckReport> {
-	let mut report = if let Some(file_list) = files {
-		run_check_files(file_list)?
+	run_check_filtered(
+		target,
+		files,
+		use_daemon,
+		typecheck,
+		sourcemap,
+		lint_traps,
+		fail_on_traps,
+		&TypecheckFilter::default(),
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_check_filtered(
+	target: Option<PathBuf>,
+	files: Option<&[PathBuf]>,
+	use_daemon: bool,
+	typecheck: bool,
+	sourcemap: Option<PathBuf>,
+	lint_traps: bool,
+	fail_on_traps: bool,
+	filter: &TypecheckFilter,
+) -> Result<CheckReport> {
+	let changed_paths: Option<Vec<PathBuf>> = if filter.changed_only && files.is_none() {
+		let root = resolve_check_root(target.as_deref());
+		Some(collect_git_changed_luau_files(&root, filter.base_ref.as_deref()))
+	} else {
+		None
+	};
+
+	let effective_files: Option<&[PathBuf]> = match (files, changed_paths.as_deref()) {
+		(Some(f), _) => Some(f),
+		(None, Some(c)) => Some(c),
+		(None, None) => None,
+	};
+
+	let mut report = if let Some(file_list) = effective_files {
+		if file_list.is_empty() && filter.changed_only {
+			CheckReport {
+				ok: true,
+				issue_count: 0,
+				issues: Vec::new(),
+				warnings: Vec::new(),
+				traps: Vec::new(),
+				trap_count: 0,
+				typecheck: None,
+			}
+		} else {
+			run_check_files(file_list)?
+		}
 	} else {
 		run_check_fast(target.clone(), use_daemon)?
 	};
 
 	if lint_traps {
-		let traps = collect_roblox_traps(target.as_deref(), files);
+		let traps = if filter.changed_only && changed_paths.as_ref().is_some_and(Vec::is_empty) {
+			Vec::new()
+		} else {
+			collect_roblox_traps(target.as_deref(), effective_files)
+		};
 		report.trap_count = traps.len();
 		report.traps = traps;
 		if fail_on_traps && report.trap_count > 0 {
@@ -229,7 +318,13 @@ pub fn run_check_full(
 			Some(list) => list.to_vec(),
 			None => Vec::new(),
 		};
-		let tc = run_luau_typecheck(target.as_deref(), &explicit_files, sourcemap.as_deref());
+		let tc = run_luau_typecheck_filtered(
+			target.as_deref(),
+			&explicit_files,
+			sourcemap.as_deref(),
+			filter,
+			changed_paths.as_deref(),
+		);
 		if tc.ran && tc.error_count > 0 {
 			report.ok = false;
 			report.issue_count = report.issues.len() + tc.error_count;
@@ -660,10 +755,230 @@ fn parse_colon_diagnostic(line: &str) -> Option<TypecheckDiagnostic> {
 	})
 }
 
-fn run_luau_typecheck(
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+struct BaselineKey {
+	file: String,
+	code: String,
+	message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TypecheckBaseline {
+	version: u32,
+	entries: Vec<BaselineKey>,
+}
+
+fn normalize_diag_path(raw: &str, work_dir: Option<&Path>) -> String {
+	let cleaned = raw.trim().replace('\\', "/");
+	let cleaned = cleaned.strip_prefix("./").unwrap_or(&cleaned).to_owned();
+	if let Some(wd) = work_dir {
+		let wd_norm = wd
+			.to_string_lossy()
+			.replace('\\', "/")
+			.trim_start_matches("//?/")
+			.trim_end_matches('/')
+			.to_owned();
+		let low_c = cleaned.trim_start_matches("//?/").to_ascii_lowercase();
+		let low_w = format!("{}/", wd_norm.to_ascii_lowercase());
+		if low_c.starts_with(&low_w) {
+			return cleaned.trim_start_matches("//?/")[wd_norm.len() + 1..].to_owned();
+		}
+	}
+	cleaned
+}
+
+fn resolve_check_root(target: Option<&Path>) -> PathBuf {
+	if let Some(t) = target {
+		let resolved = t.resolve().unwrap_or_else(|_| t.to_path_buf());
+		if resolved.is_file() {
+			return resolved
+				.parent()
+				.map(Path::to_path_buf)
+				.unwrap_or_else(|| env::current_dir().unwrap_or_default());
+		}
+		if let Ok(proj) = project::resolve(resolved.clone()) {
+			if proj.exists() {
+				return proj.get_parent().to_path_buf();
+			}
+		}
+		if resolved.is_dir() {
+			return resolved;
+		}
+	}
+	if let Ok(proj) = project::resolve(PathBuf::new()) {
+		if proj.exists() {
+			return proj.get_parent().to_path_buf();
+		}
+	}
+	env::current_dir().unwrap_or_default()
+}
+
+fn is_luau_path(p: &Path) -> bool {
+	p.extension()
+		.and_then(|e| e.to_str())
+		.is_some_and(|e| e.eq_ignore_ascii_case("luau") || e.eq_ignore_ascii_case("lua"))
+}
+
+fn collect_git_changed_luau_files(root_dir: &Path, base_ref: Option<&str>) -> Vec<PathBuf> {
+	let top_out = Command::new("git")
+		.args(["rev-parse", "--show-toplevel"])
+		.current_dir(root_dir)
+		.output();
+	let Ok(top_out) = top_out else {
+		return Vec::new();
+	};
+	if !top_out.status.success() {
+		return Vec::new();
+	}
+	let git_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+	let canon_root = root_dir.canonicalize().unwrap_or_else(|_| root_dir.to_path_buf());
+	let mut set: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+
+	let mut push_rel = |rel: &str| {
+		let trimmed = rel.trim().trim_matches('"');
+		if trimmed.is_empty() {
+			return;
+		}
+		let full = git_root.join(trimmed);
+		if full.is_file() && is_luau_path(&full) {
+			let canon = full.canonicalize().unwrap_or_else(|_| full.clone());
+			if canon.starts_with(&canon_root) {
+				set.insert(full);
+			}
+		}
+	};
+
+	if let Ok(out) = Command::new("git")
+		.args(["status", "--porcelain", "--untracked-files=all", "--"])
+		.arg(root_dir)
+		.current_dir(&git_root)
+		.output()
+	{
+		if out.status.success() {
+			for line in String::from_utf8_lossy(&out.stdout).lines() {
+				if line.len() < 4 {
+					continue;
+				}
+				let rest = &line[3..];
+				let target_path = rest.split(" -> ").last().unwrap_or(rest);
+				push_rel(target_path);
+			}
+		}
+	}
+
+	if let Some(base) = base_ref.filter(|s| !s.trim().is_empty()) {
+		if let Ok(out) = Command::new("git")
+			.args(["diff", "--name-only", &format!("{base}...HEAD"), "--"])
+			.arg(root_dir)
+			.current_dir(&git_root)
+			.output()
+		{
+			if out.status.success() {
+				for line in String::from_utf8_lossy(&out.stdout).lines() {
+					push_rel(line);
+				}
+			}
+		}
+	}
+
+	set.into_iter().collect()
+}
+
+fn filter_diagnostics_to_changed(
+	diagnostics: Vec<TypecheckDiagnostic>,
+	changed_files: &[PathBuf],
+	work_dir: Option<&Path>,
+) -> (Vec<TypecheckDiagnostic>, usize) {
+	let allowed: std::collections::HashSet<String> = changed_files
+		.iter()
+		.map(|p| normalize_diag_path(&p.to_string_lossy(), work_dir).to_ascii_lowercase())
+		.collect();
+	let before = diagnostics.len();
+	let kept: Vec<TypecheckDiagnostic> = diagnostics
+		.into_iter()
+		.filter(|d| {
+			let norm = normalize_diag_path(&d.file, work_dir).to_ascii_lowercase();
+			allowed.contains(&norm) || allowed.iter().any(|a| a.ends_with(&norm) || norm.ends_with(a))
+		})
+		.collect();
+	let dropped = before.saturating_sub(kept.len());
+	(kept, dropped)
+}
+
+fn apply_typecheck_baseline(
+	diagnostics: Vec<TypecheckDiagnostic>,
+	baseline_path: &Path,
+	work_dir: Option<&Path>,
+	update: bool,
+) -> (Vec<TypecheckDiagnostic>, usize, Option<String>) {
+	let key_of = |d: &TypecheckDiagnostic| BaselineKey {
+		file: normalize_diag_path(&d.file, work_dir),
+		code: d.code.clone(),
+		message: d.message.clone(),
+	};
+
+	if update {
+		let mut entries: Vec<BaselineKey> = diagnostics.iter().map(&key_of).collect();
+		entries.sort_by(|a, b| (&a.file, &a.code, &a.message).cmp(&(&b.file, &b.code, &b.message)));
+		entries.dedup();
+		let count = entries.len();
+		let payload = TypecheckBaseline { version: 1, entries };
+		if let Some(parent) = baseline_path.parent() {
+			let _ = std::fs::create_dir_all(parent);
+		}
+		match serde_json::to_string_pretty(&payload)
+			.ok()
+			.and_then(|s| std::fs::write(baseline_path, s + "\n").ok())
+		{
+			Some(()) => (
+				Vec::new(),
+				count,
+				Some(format!(
+					"Updated typecheck baseline at {} ({count} known diagnostic(s))",
+					baseline_path.display()
+				)),
+			),
+			None => (
+				diagnostics,
+				0,
+				Some(format!("Failed to write baseline at {}", baseline_path.display())),
+			),
+		}
+	} else {
+		let Ok(raw) = std::fs::read_to_string(baseline_path) else {
+			return (
+				diagnostics,
+				0,
+				Some(format!(
+					"Baseline file {} not found (run with `--update-baseline` to create it)",
+					baseline_path.display()
+				)),
+			);
+		};
+		let Ok(parsed) = serde_json::from_str::<TypecheckBaseline>(&raw) else {
+			return (
+				diagnostics,
+				0,
+				Some(format!("Failed to parse baseline file {}", baseline_path.display())),
+			);
+		};
+		let known: std::collections::HashSet<BaselineKey> = parsed.entries.into_iter().collect();
+		let before = diagnostics.len();
+		let remaining: Vec<TypecheckDiagnostic> = diagnostics
+			.into_iter()
+			.filter(|d| !known.contains(&key_of(d)))
+			.collect();
+		let baselined = before.saturating_sub(remaining.len());
+		(remaining, baselined, None)
+	}
+}
+
+fn run_luau_typecheck_filtered(
 	target: Option<&Path>,
 	explicit_files: &[PathBuf],
 	sourcemap_override: Option<&Path>,
+	filter: &TypecheckFilter,
+	changed_files: Option<&[PathBuf]>,
 ) -> TypecheckReport {
 	let Some((bin_path, kind)) = find_luau_analyzer() else {
 		return TypecheckReport {
@@ -672,6 +987,9 @@ fn run_luau_typecheck(
 			binary: None,
 			error_count: 0,
 			warning_count: 0,
+			baselined_count: 0,
+			filtered_out_count: 0,
+			changed_files: Vec::new(),
 			diagnostics: Vec::new(),
 			message: Some(String::from(
 				"Neither `luau-analyze` nor `luau-lsp` found. Run `polaris toolchain install` to auto-install luau-lsp + globalTypes.d.luau into %LOCALAPPDATA%\\Polaris\\bin (or set POLARIS_LUAU_ANALYZE).",
@@ -749,6 +1067,37 @@ fn run_luau_typecheck(
 		}
 	}
 
+	let changed_labels: Vec<String> = changed_files
+		.map(|list| {
+			list.iter()
+				.map(|p| normalize_diag_path(&p.to_string_lossy(), work_dir.as_deref()))
+				.collect()
+		})
+		.unwrap_or_default();
+
+	if let Some(changed) = changed_files {
+		if filter.changed_only {
+			if changed.is_empty() {
+				if let Some(tmp) = temp_sourcemap {
+					let _ = std::fs::remove_file(tmp);
+				}
+				return TypecheckReport {
+					ran: true,
+					available: true,
+					binary: Some(bin_path.to_string_lossy().to_string()),
+					error_count: 0,
+					warning_count: 0,
+					baselined_count: 0,
+					filtered_out_count: 0,
+					changed_files: Vec::new(),
+					diagnostics: Vec::new(),
+					message: Some(String::from("No git-changed .luau/.lua files to typecheck")),
+				};
+			}
+			input_paths = changed.to_vec();
+		}
+	}
+
 	if input_paths.is_empty() {
 		if let Some(tmp) = temp_sourcemap {
 			let _ = std::fs::remove_file(tmp);
@@ -759,6 +1108,9 @@ fn run_luau_typecheck(
 			binary: Some(bin_path.to_string_lossy().to_string()),
 			error_count: 0,
 			warning_count: 0,
+			baselined_count: 0,
+			filtered_out_count: 0,
+			changed_files: changed_labels,
 			diagnostics: Vec::new(),
 			message: Some(String::from("No .luau/.lua files found to typecheck")),
 		};
@@ -830,14 +1182,49 @@ fn run_luau_typecheck(
 				}
 				combined.push_str(&stderr);
 			}
-			let diagnostics = parse_luau_analyze_output(&combined);
+			let mut diagnostics = parse_luau_analyze_output(&combined);
+			let mut filtered_out_count = 0usize;
+			if let Some(changed) = changed_files {
+				if filter.changed_only {
+					let (kept, dropped) = filter_diagnostics_to_changed(diagnostics, changed, work_dir.as_deref());
+					diagnostics = kept;
+					filtered_out_count = dropped;
+				}
+			}
+
+			let mut baselined_count = 0usize;
+			let mut baseline_msg: Option<String> = None;
+			let baseline_path = filter.baseline.clone().or_else(|| {
+				filter.update_baseline.then(|| {
+					work_dir
+						.clone()
+						.unwrap_or_else(|| env::current_dir().unwrap_or_default())
+						.join(".polaris")
+						.join("typecheck-baseline.json")
+				})
+			});
+			if let Some(ref bpath) = baseline_path {
+				let (remaining, bcount, bmsg) =
+					apply_typecheck_baseline(diagnostics, bpath, work_dir.as_deref(), filter.update_baseline);
+				diagnostics = remaining;
+				baselined_count = bcount;
+				baseline_msg = bmsg;
+			}
+
 			let error_count = diagnostics.iter().filter(|d| d.severity == "error").count();
 			let warning_count = diagnostics.iter().filter(|d| d.severity == "warning").count();
-			let message = if !out.status.success() && diagnostics.is_empty() && !combined.trim().is_empty() {
-				Some(combined.trim().to_owned())
-			} else {
-				None
-			};
+			let message = baseline_msg.or_else(|| {
+				if !out.status.success()
+					&& diagnostics.is_empty()
+					&& filtered_out_count == 0
+					&& baselined_count == 0
+					&& !combined.trim().is_empty()
+				{
+					Some(combined.trim().to_owned())
+				} else {
+					None
+				}
+			});
 
 			TypecheckReport {
 				ran: true,
@@ -845,6 +1232,9 @@ fn run_luau_typecheck(
 				binary: Some(bin_path.to_string_lossy().to_string()),
 				error_count,
 				warning_count,
+				baselined_count,
+				filtered_out_count,
+				changed_files: changed_labels,
 				diagnostics,
 				message,
 			}
@@ -855,6 +1245,9 @@ fn run_luau_typecheck(
 			binary: Some(bin_path.to_string_lossy().to_string()),
 			error_count: 0,
 			warning_count: 0,
+			baselined_count: 0,
+			filtered_out_count: 0,
+			changed_files: changed_labels,
 			diagnostics: Vec::new(),
 			message: Some(format!("Failed to execute typechecker: {err}")),
 		},
@@ -895,5 +1288,55 @@ C:\\proj\\src\\Client\\HUD.client.luau:8:12: UnknownGlobal: Unknown global 'fooB
 		assert_eq!(d2[0].column, 20);
 		assert_eq!(d2[0].code, "DeprecatedApi");
 		assert_eq!(d2[0].severity, "warning");
+	}
+
+	#[test]
+	fn filters_typecheck_diagnostics_for_changed_only_and_baseline() {
+		let diags = vec![
+			TypecheckDiagnostic {
+				file: "src/Client/Touched.client.luau".into(),
+				line: 10,
+				column: 1,
+				severity: "error".into(),
+				code: "TypeError".into(),
+				message: "Type 'string' could not be converted into 'number'".into(),
+			},
+			TypecheckDiagnostic {
+				file: "src/Server/Legacy.server.luau".into(),
+				line: 99,
+				column: 5,
+				severity: "error".into(),
+				code: "UnknownGlobal".into(),
+				message: "Unknown global 'oldGlobal'".into(),
+			},
+		];
+
+		let (kept, dropped) =
+			filter_diagnostics_to_changed(diags.clone(), &[PathBuf::from("src/Client/Touched.client.luau")], None);
+		assert_eq!(kept.len(), 1);
+		assert_eq!(dropped, 1);
+		assert_eq!(kept[0].file, "src/Client/Touched.client.luau");
+
+		let baseline_file = env::temp_dir().join(format!("polaris_tc_baseline_{}.json", std::process::id()));
+		let _ = std::fs::remove_file(&baseline_file);
+		let (after_update, bcount, _) = apply_typecheck_baseline(diags.clone(), &baseline_file, None, true);
+		assert!(after_update.is_empty());
+		assert_eq!(bcount, 2);
+
+		let mut shifted = diags;
+		shifted[0].line = 42;
+		shifted.push(TypecheckDiagnostic {
+			file: "src/Client/Touched.client.luau".into(),
+			line: 55,
+			column: 2,
+			severity: "error".into(),
+			code: "TypeError".into(),
+			message: "Brand new regression".into(),
+		});
+		let (remaining, suppressed, _) = apply_typecheck_baseline(shifted, &baseline_file, None, false);
+		assert_eq!(suppressed, 2);
+		assert_eq!(remaining.len(), 1);
+		assert_eq!(remaining[0].message, "Brand new regression");
+		let _ = std::fs::remove_file(&baseline_file);
 	}
 }

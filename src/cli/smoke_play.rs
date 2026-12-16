@@ -183,7 +183,7 @@ fn has_role(status: &client_util::DaemonStatus, role: &str) -> bool {
 	status.client_roles.iter().any(|c| c.role.eq_ignore_ascii_case(role))
 }
 
-fn focus_target_studio(target_title: Option<&str>, action_label: &str) -> Result<()> {
+fn focus_target_studio(candidates: &[String], action_label: &str) -> Result<String> {
 	let studio_count = studio::count_windows().unwrap_or(1);
 
 	#[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -191,40 +191,44 @@ fn focus_target_studio(target_title: Option<&str>, action_label: &str) -> Result
 		if !studio::is_running(None)? {
 			anyhow::bail!("Roblox Studio window not found");
 		}
-		if let Some(title) = target_title {
-			if let Err(err) = studio::focus(Some(title.to_owned())) {
-				if studio_count > 1 {
-					anyhow::bail!(
-						"Refused to send {action_label} with {studio_count} Studio windows open because target window '{title}' could not be matched uniquely ({err})"
-					);
+		let matched_title = if !candidates.is_empty() {
+			match studio::focus_candidates(candidates) {
+				Ok(title) => title,
+				Err(err) => {
+					if studio_count > 1 {
+						anyhow::bail!(
+							"Refused to send {action_label} with {studio_count} Studio windows open because target window ({:?}) could not be uniquely focused ({err})",
+							candidates
+						);
+					}
+					studio::focus_candidates(&[])?
 				}
-				studio::focus(None)?;
 			}
 		} else if studio_count > 1 {
 			anyhow::bail!("Refused to send blind {action_label} while {studio_count} Roblox Studio windows are open");
 		} else {
-			studio::focus(None)?;
-		}
+			studio::focus_candidates(&[])?
+		};
 		thread::sleep(Duration::from_millis(120));
-		Ok(())
+		Ok(matched_title)
 	}
 
 	#[cfg(target_os = "linux")]
 	{
-		let _ = (target_title, action_label, studio_count);
+		let _ = (candidates, action_label, studio_count);
 		anyhow::bail!("Smoke playtest Studio shortcuts are not supported on Linux")
 	}
 }
 
-fn send_play_shortcut(target_title: Option<&str>) -> Result<()> {
-	focus_target_studio(target_title, "F5 (Play)")?;
+fn send_play_shortcut(candidates: &[String]) -> Result<String> {
+	let matched = focus_target_studio(candidates, "F5 (Play)")?;
 
 	#[cfg(target_os = "windows")]
 	{
 		let mut kb = KeyBondingInstance::new().map_err(|e| anyhow::anyhow!("{e:?}"))?;
 		kb.add_key(KeyboardKey::KeyF5);
 		kb.launching();
-		Ok(())
+		Ok(matched)
 	}
 
 	#[cfg(target_os = "macos")]
@@ -232,17 +236,18 @@ fn send_play_shortcut(target_title: Option<&str>) -> Result<()> {
 		Command::new("osascript")
 			.args(["-e", r#"tell application "System Events" to key code 96"#])
 			.output()?;
-		Ok(())
+		Ok(matched)
 	}
 
 	#[cfg(target_os = "linux")]
 	{
+		let _ = matched;
 		anyhow::bail!("Smoke playtest is not supported on Linux")
 	}
 }
 
-fn send_stop_shortcut(target_title: Option<&str>) -> Result<()> {
-	focus_target_studio(target_title, "Shift+F5 (Stop)")?;
+fn send_stop_shortcut(candidates: &[String]) -> Result<()> {
+	focus_target_studio(candidates, "Shift+F5 (Stop)")?;
 
 	#[cfg(target_os = "windows")]
 	{
@@ -679,8 +684,8 @@ fn push_dedup_logs(
 	}
 }
 
-fn stop_play_and_wait(target: &client_util::TargetSession, target_title: Option<&str>, stop_timeout_sec: u64) -> bool {
-	let _ = send_stop_shortcut(target_title);
+fn stop_play_and_wait(target: &client_util::TargetSession, candidates: &[String], stop_timeout_sec: u64) -> bool {
+	let _ = send_stop_shortcut(candidates);
 	let deadline = Instant::now() + Duration::from_secs(stop_timeout_sec.clamp(2, 30));
 	let retry_at = Instant::now() + Duration::from_millis(2500);
 	let mut retried = false;
@@ -695,7 +700,7 @@ fn stop_play_and_wait(target: &client_util::TargetSession, target_title: Option<
 		}
 		if !retried && Instant::now() >= retry_at {
 			retried = true;
-			let _ = send_stop_shortcut(target_title);
+			let _ = send_stop_shortcut(candidates);
 		}
 	}
 
@@ -752,13 +757,34 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		}));
 	}
 
-	let target_title = initial_status
+	let mut target_candidates: Vec<String> = Vec::new();
+	let mut push_cand = |s: &str| {
+		let t = s.trim();
+		if !t.is_empty()
+			&& !target_candidates
+				.iter()
+				.any(|existing| existing.eq_ignore_ascii_case(t))
+		{
+			target_candidates.push(t.to_owned());
+		}
+	};
+	if let Some(edit_name) = initial_status
 		.client_roles
 		.iter()
 		.find(|c| c.role.eq_ignore_ascii_case("edit"))
-		.map(|c| c.name.clone())
-		.or_else(|| initial_status.clients.first().cloned())
-		.filter(|s| !s.trim().is_empty());
+		.map(|c| c.name.as_str())
+	{
+		push_cand(edit_name);
+	}
+	if let Some(ref active) = initial_status.active_project {
+		push_cand(active);
+	}
+	if !initial_status.project_name.is_empty() {
+		push_cand(&initial_status.project_name);
+	}
+	if let Some(first) = initial_status.clients.first() {
+		push_cand(first);
+	}
 
 	clear_daemon_playtest_logs(target);
 	let playtest_start_ts = SystemTime::now()
@@ -768,7 +794,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		.saturating_sub(1);
 
 	let started_at = Instant::now();
-	if let Err(err) = send_play_shortcut(target_title.as_deref()) {
+	if let Err(err) = send_play_shortcut(&target_candidates) {
 		return Ok(json!({
 			"ok": false,
 			"errorCode": "PLAY_START_FAILED",
@@ -1195,7 +1221,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 	}
 
 	// ALWAYS stop Playtest automatically
-	let stopped_cleanly = stop_play_and_wait(target, target_title.as_deref(), stop_timeout_sec);
+	let stopped_cleanly = stop_play_and_wait(target, &target_candidates, stop_timeout_sec);
 	if !stopped_cleanly {
 		failure_reasons.push(format!(
 			"Playtest did not return to Edit mode within {stop_timeout_sec}s after Shift+F5"

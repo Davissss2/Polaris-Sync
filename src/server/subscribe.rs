@@ -63,13 +63,24 @@ async fn main(
 	// place must never be served to this editor, not even by mistake.
 	// Playtest bridges already belong to the open Studio place and may report
 	// transient placeId=0 on Team Create Client startup, so only enforce on edit.
-	if !is_play_bridge {
+	if !is_play_bridge && !core.live_only() {
 		let project = core.project();
 
 		if let Err(reason) = project.accepts_place(place_id, game_id) {
 			trace!("Rejected subscription from {}: {reason}", request.name);
 
 			return HttpResponse::Conflict().body(reason);
+		}
+
+		// In multi-project/workspace mode, also refuse attaching an unbound published place
+		if router.is_multi() {
+			if let Err((code, reason)) = project.check_strict_place_binding(place_id, game_id) {
+				trace!(
+					"Rejected unbound workspace subscription from {}: {reason}",
+					request.name
+				);
+				return HttpResponse::Conflict().body(format!("{code}: {reason}"));
+			}
 		}
 	}
 

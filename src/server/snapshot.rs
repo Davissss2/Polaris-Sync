@@ -33,5 +33,9 @@ async fn main(
 		Err(err) => return HttpResponse::NotFound().body(err),
 	};
 
+	if let Err((code, reason)) = core.check_write_place_binding() {
+		return HttpResponse::Conflict().body(format!("{code}: {reason}"));
+	}
+
 	HttpResponse::Ok().msgpack(core.snapshot(request.instance))
 }

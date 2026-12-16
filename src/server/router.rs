@@ -309,16 +309,10 @@ impl Router {
 				return Ok(routes[0].core.clone());
 			}
 
-			// Otherwise fall back to an unbound project if one exists
-			if let Some(entry) = routes.iter().find(|r| {
-				let p = r.core.project();
-				p.game_id.is_none() && p.place_ids.is_empty()
-			}) {
-				return Ok(entry.core.clone());
-			}
-
+			// Hard anti-cross-push lock (E_UNBOUND_PLACE): in multi-project/workspace mode,
+			// NEVER fall back to an unbound project when Studio reports a published placeId/gameId.
 			return Err(format!(
-				"No mounted project matches placeId={:?} gameId={:?}. Run `polaris bind <project> --place-id {}` to bind it.",
+				"E_UNBOUND_PLACE: No mounted project matches placeId={:?} gameId={:?}. Refusing fallback to an unbound project to prevent cross-project overwrites. Run `polaris bind <project> --place-id {}` or `polaris bootstrap <dir> --from-studio`.",
 				place_id,
 				game_id,
 				place_id.unwrap_or(0)

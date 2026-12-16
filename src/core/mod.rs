@@ -77,9 +77,9 @@ pub struct Core {
 	consent: Arc<Consent>,
 	rpc: Arc<RpcBroker>,
 	/// Place the last editor that subscribed (or tried to) was on
-	place: Mutex<Option<u64>>,
+	place: Arc<Mutex<Option<u64>>>,
 	/// Game (Universe) ID reported by Studio
-	game_id: Mutex<Option<u64>>,
+	game_id: Arc<Mutex<Option<u64>>>,
 	/// Last Studio execution state reported (`edit` or `play`)
 	studio_mode: Mutex<String>,
 	/// Whether Studio reported an active Team Create session
@@ -96,6 +96,8 @@ pub struct Core {
 	playtest_logs: Mutex<Vec<PlaytestLogEntry>>,
 	/// Whether the Playtest Server's Client relay (RemoteEvent/RemoteFunction + RunContext=Client Script) is live
 	client_relay_ready: AtomicBool,
+	/// Last observed visual scene state (UI/Lighting/SurfaceAppearance) for drift tracking
+	last_visual_state: Mutex<Option<serde_json::Value>>,
 	vfs: Arc<Vfs>,
 }
 
@@ -138,6 +140,8 @@ impl Core {
 		trace!("Starting Processor");
 
 		let project = Arc::new(Mutex::new(project));
+		let place = Arc::new(Mutex::new(None));
+		let game_id = Arc::new(Mutex::new(None));
 		let processor = Arc::new(Processor::new(
 			queue.clone(),
 			tree.clone(),
@@ -146,6 +150,8 @@ impl Core {
 			scripts_only.clone(),
 			validate_luau.clone(),
 			validation_errors.clone(),
+			place.clone(),
+			game_id.clone(),
 		));
 
 		trace!("Core initialized successfully!");
@@ -157,8 +163,8 @@ impl Core {
 			processor,
 			consent,
 			rpc,
-			place: Mutex::new(None),
-			game_id: Mutex::new(None),
+			place,
+			game_id,
 			studio_mode: Mutex::new(String::from("edit")),
 			team_create: AtomicBool::new(false),
 			scripts_only,
@@ -167,6 +173,7 @@ impl Core {
 			validation_errors,
 			playtest_logs: Mutex::new(Vec::new()),
 			client_relay_ready: AtomicBool::new(false),
+			last_visual_state: Mutex::new(None),
 			vfs,
 		})
 	}
@@ -184,6 +191,8 @@ impl Core {
 		let validate_luau = Arc::new(AtomicBool::new(true));
 		let validation_errors = Arc::new(Mutex::new(Vec::new()));
 		let project = Arc::new(Mutex::new(project));
+		let place = Arc::new(Mutex::new(None));
+		let game_id = Arc::new(Mutex::new(None));
 		let processor = Arc::new(Processor::new(
 			queue.clone(),
 			tree.clone(),
@@ -192,6 +201,8 @@ impl Core {
 			scripts_only.clone(),
 			validate_luau.clone(),
 			validation_errors.clone(),
+			place.clone(),
+			game_id.clone(),
 		));
 
 		Ok(Core {
@@ -201,8 +212,8 @@ impl Core {
 			processor,
 			consent,
 			rpc,
-			place: Mutex::new(None),
-			game_id: Mutex::new(None),
+			place,
+			game_id,
 			studio_mode: Mutex::new(String::from("edit")),
 			team_create: AtomicBool::new(false),
 			scripts_only,
@@ -211,12 +222,28 @@ impl Core {
 			validation_errors,
 			playtest_logs: Mutex::new(Vec::new()),
 			client_relay_ready: AtomicBool::new(false),
+			last_visual_state: Mutex::new(None),
 			vfs,
 		})
 	}
 
 	pub fn live_only(&self) -> bool {
 		self.live_only
+	}
+
+	/// Hard guard enforced before pushing/auto-syncing to Studio.
+	pub fn check_write_place_binding(&self) -> Result<(), (&'static str, String)> {
+		if self.live_only {
+			return Ok(());
+		}
+		let place = *lock!(self.place);
+		let game = *lock!(self.game_id);
+		self.project().check_strict_place_binding(place, game)
+	}
+
+	pub fn swap_last_visual_state(&self, next: serde_json::Value) -> Option<serde_json::Value> {
+		let mut guard = lock!(self.last_visual_state);
+		guard.replace(next)
 	}
 
 	pub fn name(&self) -> String {
