@@ -345,6 +345,29 @@ impl Router {
 		Ok(routes[0].core.clone())
 	}
 
+	/// Fallback for Playtest `server` / `client` bridges whose DataModel may report
+	/// `placeId=0` or a generic name during Team Create startup: attach to the route
+	/// that already owns an active Studio `server` or `edit` session.
+	pub fn resolve_active_studio_core(&self) -> Option<Arc<Core>> {
+		let routes = self.routes.read().unwrap();
+		if routes.is_empty() {
+			return None;
+		}
+		if let Some(entry) = routes.iter().find(|r| r.core.queue().has_client_with_role("server")) {
+			return Some(entry.core.clone());
+		}
+		if let Some(entry) = routes
+			.iter()
+			.find(|r| !r.core.queue().active_edit_clients().is_empty())
+		{
+			return Some(entry.core.clone());
+		}
+		if let Some(entry) = routes.iter().find(|r| !r.core.queue().clients().is_empty()) {
+			return Some(entry.core.clone());
+		}
+		Some(routes[0].core.clone())
+	}
+
 	/// Reloads `placeIds`/`gameId` bindings from disk on an already-mounted route.
 	pub fn reload_binding(&self, selector: &str) -> Result<RouteInfo, String> {
 		let routes = self.routes.read().unwrap();

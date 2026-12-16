@@ -320,11 +320,21 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 	let mut assets_summary: Option<Value> = None;
 	if opts.check_assets {
 		let assets_val = resolve_assets::run_resolve_assets(target, None, &[], false, false, 30_000)?;
-		let assets_ok = assets_val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+		let exec_ok = assets_val.get("ok").and_then(Value::as_bool).unwrap_or(false)
+			&& assets_val.get("error").is_none();
+		let decals = assets_val.get("decalCount").and_then(Value::as_u64).unwrap_or(0);
+		let mismatches = assets_val.get("mismatchCount").and_then(Value::as_u64).unwrap_or(0);
+		let remaining = assets_val
+			.get("remainingErrors")
+			.and_then(Value::as_u64)
+			.unwrap_or(decals + mismatches);
+		let assets_clean = exec_ok
+			&& assets_val
+				.get("clean")
+				.and_then(Value::as_bool)
+				.unwrap_or(remaining == 0);
 		assets_summary = Some(assets_val.clone());
-		if !assets_ok {
-			let decals = assets_val.get("decalCount").and_then(Value::as_u64).unwrap_or(0);
-			let mismatches = assets_val.get("mismatchCount").and_then(Value::as_u64).unwrap_or(0);
+		if !assets_clean {
 			let reason = if let Some(err) = assets_val.get("error").and_then(Value::as_str) {
 				format!("Studio asset check failed: {err}")
 			} else {

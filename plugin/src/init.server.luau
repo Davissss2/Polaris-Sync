@@ -109,7 +109,9 @@ if RunService:IsRunning() then
 			table.insert(fastPorts, 8000)
 		end
 
-		local matched, fallback, remoteTarget = probeBatch(fastPorts, 0.7)
+		-- Generous probe timeouts (2.5s / 1.5s) prevent heavy Team Create Client
+		-- frame hitches during MeshPart replication from causing false timeouts.
+		local matched, fallback, remoteTarget = probeBatch(fastPorts, 2.5)
 		if matched then
 			return matched
 		end
@@ -132,7 +134,7 @@ if RunService:IsRunning() then
 			for j = i, math.min(i + 2, #extraPorts) do
 				table.insert(chunk, extraPorts[j])
 			end
-			local m, fb, rt = probeBatch(chunk, 0.55)
+			local m, fb, rt = probeBatch(chunk, 1.5)
 			if m then
 				return m
 			end
@@ -157,24 +159,24 @@ if RunService:IsRunning() then
 	task.spawn(function()
 		local client: any = nil
 		local subscribed = false
+		local attempt = 0
 
-		-- Retry up to 4 times on heavy maps where Client DataModel stalls briefly during MeshPart load
-		for attempt = 1, 4 do
-			if not running then
-				return
-			end
+		-- Keep retrying until Playtest ends so heavy Team Create Client DataModels
+		-- that take 10-25s to finish initial replication still register reliably.
+		while running and not subscribed do
+			attempt += 1
 			client = resolvePlaytestClient()
 			if client and running then
 				local ok = pcall(function()
-					client:subscribe(role, false):expect()
+					client:subscribe(role, nil):expect()
 				end)
 				if ok then
 					subscribed = true
 					break
 				end
 			end
-			if attempt < 4 then
-				task.wait(0.5 * attempt)
+			if running then
+				task.wait(math.min(0.35 * attempt, 1.5))
 			end
 		end
 
@@ -183,16 +185,61 @@ if RunService:IsRunning() then
 		end
 		activeClient = client
 
+		local function ensurePlaytestSubscribed(): boolean
+			if not running or not client then
+				return false
+			end
+			local fresh = Client.new(client.host, client.port, client.https)
+			local ok = pcall(function()
+				fresh:subscribe(role, nil):expect()
+			end)
+			if ok then
+				client = fresh
+				activeClient = fresh
+				return true
+			end
+			return false
+		end
+
 		-- Reset previous playtest log buffer when Server DataModel starts a new run,
 		-- then periodically flush warn/error logs to the daemon so they survive Playtest stop.
 		if role == "server" then
 			client:sendPlaytestLogs(role, {}, true):catch(function() end)
 		end
+
+		-- Periodic Playtest heartbeat keeps both Server and Client bridges alive
+		-- throughout long boot waits (30s+) and auto-resubscribes on HTTP 410 Gone.
 		task.spawn(function()
-			while running and client.isSubscribed do
-				task.wait(0.8)
-				if not running then
+			while running do
+				task.wait(3)
+				if not running or not client then
 					break
+				end
+				local hbOk, hbErr = pcall(function()
+					client:sendHeartbeat(role, true, nil):expect()
+				end)
+				if not hbOk then
+					local msg = if type(hbErr) == "table" and hbErr.message then hbErr.message else tostring(hbErr)
+					if
+						string.find(msg, "410", 1, true) ~= nil
+						or string.find(msg, "401", 1, true) ~= nil
+						or string.find(msg, "Not subscribed", 1, true) ~= nil
+						or string.find(msg, "reconnect", 1, true) ~= nil
+					then
+						ensurePlaytestSubscribed()
+					end
+				end
+			end
+		end)
+
+		task.spawn(function()
+			while running do
+				task.wait(0.8)
+				if not running or not client then
+					break
+				end
+				if not client.isSubscribed then
+					continue
 				end
 				local batch = LogCapture.drainForDaemon(60)
 				if #batch > 0 then
@@ -201,13 +248,28 @@ if RunService:IsRunning() then
 			end
 		end)
 
-		while running and client.isSubscribed do
+		while running do
+			if not client or not client.isSubscribed then
+				if not ensurePlaytestSubscribed() then
+					task.wait(0.8)
+					continue
+				end
+			end
+
 			local readOk, message = pcall(function()
 				return client:read():expect()
 			end)
 
 			if not readOk then
-				task.wait(1)
+				local msg = if type(message) == "table" and message.message then message.message else tostring(message)
+				if
+					string.find(msg, "401", 1, true) ~= nil
+					or string.find(msg, "410", 1, true) ~= nil
+					or string.find(msg, "Not subscribed", 1, true) ~= nil
+				then
+					ensurePlaytestSubscribed()
+				end
+				task.wait(0.5)
 				continue
 			end
 
@@ -283,6 +345,30 @@ if RunService:IsRunning() then
 				elseif kind == "ResolveAssetsRequest" and data then
 					task.spawn(function()
 						local qOk, payload = pcall(StudioQuery.resolveAssets, data, false)
+						client:sendRpcResult(
+							data.requestId,
+							if qOk then payload else { ok = false, error = tostring(payload) }
+						):catch(function() end)
+					end)
+				elseif kind == "InstallMeshRequest" and data then
+					task.spawn(function()
+						local qOk, payload = pcall(StudioQuery.installMesh, data, false)
+						client:sendRpcResult(
+							data.requestId,
+							if qOk then payload else { ok = false, error = tostring(payload) }
+						):catch(function() end)
+					end)
+				elseif kind == "RaycastAuditRequest" and data then
+					task.spawn(function()
+						local qOk, payload = pcall(StudioQuery.raycastAudit, data)
+						client:sendRpcResult(
+							data.requestId,
+							if qOk then payload else { ok = false, error = tostring(payload) }
+						):catch(function() end)
+					end)
+				elseif kind == "AabbOverlapRequest" and data then
+					task.spawn(function()
+						local qOk, payload = pcall(StudioQuery.aabbOverlap, data)
 						client:sendRpcResult(
 							data.requestId,
 							if qOk then payload else { ok = false, error = tostring(payload) }

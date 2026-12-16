@@ -59,6 +59,9 @@ pub enum Message {
 	DiagnoseRequest(DiagnoseRequest),
 	SmokeProbeRequest(SmokeProbeRequest),
 	ResolveAssetsRequest(ResolveAssetsRequest),
+	InstallMeshRequest(InstallMeshRequest),
+	RaycastAuditRequest(RaycastAuditRequest),
+	AabbOverlapRequest(AabbOverlapRequest),
 }
 
 impl Message {
@@ -320,6 +323,87 @@ pub struct ResolveAssetsRequest {
 	pub max_instances: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallMeshRequest {
+	pub request_id: String,
+	pub mesh_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub parent: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub name: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub position: Option<Vec<f64>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub rotation: Option<Vec<f64>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub size: Option<Vec<f64>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub scale: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub anchored: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub can_collide: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub collision_fidelity: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub render_fidelity: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub surface_appearance_template: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub pbr: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub placements: Option<Vec<serde_json::Value>>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub replace: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaycastAuditRequest {
+	pub request_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub path: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub min_x: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_x: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub min_z: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_z: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub start_y: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ray_length: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub step: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_samples: Option<usize>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub filter_path: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ignore_paths: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub ignore_water: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AabbOverlapRequest {
+	pub request_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub path: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub mode: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub min_overlap: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_pairs: Option<usize>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ignore_names: Option<Vec<String>>,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthRequest {
@@ -425,6 +509,9 @@ impl Server {
 				.service(sync_ops::studio_diagnose)
 				.service(sync_ops::studio_smoke_probe)
 				.service(sync_ops::studio_resolve_assets)
+				.service(sync_ops::studio_install_mesh)
+				.service(sync_ops::studio_raycast_audit)
+				.service(sync_ops::studio_aabb_overlap)
 				.service(sync_ops::studio_batch)
 				.service(open::main)
 				.service(switch::main)

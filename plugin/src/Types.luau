@@ -125,6 +125,9 @@ export type Message =
 	| DiagnoseRequest
 	| SmokeProbeRequest
 	| ResolveAssetsRequest
+	| InstallMeshRequest
+	| RaycastAuditRequest
+	| AabbOverlapRequest
 export type MessageKind =
 	"SyncChanges"
 	| "SyncDetails"
@@ -148,6 +151,9 @@ export type MessageKind =
 	| "DiagnoseRequest"
 	| "SmokeProbeRequest"
 	| "ResolveAssetsRequest"
+	| "InstallMeshRequest"
+	| "RaycastAuditRequest"
+	| "AabbOverlapRequest"
 
 export type SyncChanges = {
 	SyncChanges: Changes,
@@ -318,6 +324,50 @@ export type ResolveAssetsRequest = {
 	fix: boolean?,
 	checkAll: boolean?,
 	maxInstances: number?,
+}
+
+export type InstallMeshRequest = {
+	requestId: string,
+	meshId: string,
+	parent: string?,
+	name: string?,
+	position: { number }?,
+	rotation: { number }?,
+	size: { number }?,
+	scale: number?,
+	anchored: boolean?,
+	canCollide: boolean?,
+	collisionFidelity: string?,
+	renderFidelity: string?,
+	surfaceAppearanceTemplate: string?,
+	pbr: { [string]: any }?,
+	placements: { { [string]: any } }?,
+	replace: boolean?,
+}
+
+export type RaycastAuditRequest = {
+	requestId: string,
+	path: string?,
+	minX: number?,
+	maxX: number?,
+	minZ: number?,
+	maxZ: number?,
+	startY: number?,
+	rayLength: number?,
+	step: number?,
+	maxSamples: number?,
+	filterPath: string?,
+	ignorePaths: { string }?,
+	ignoreWater: boolean?,
+}
+
+export type AabbOverlapRequest = {
+	requestId: string,
+	path: string?,
+	mode: string?,
+	minOverlap: number?,
+	maxPairs: number?,
+	ignoreNames: { string }?,
 }
 
 return nil

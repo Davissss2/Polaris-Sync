@@ -859,17 +859,38 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		// Let the game run for `duration_sec`
 		thread::sleep(Duration::from_secs_f64(duration_sec));
 
-		// Re-check connected roles right before probing (Client may have finished connecting during duration)
-		if let Some(st) = client_util::fetch_daemon_status(target) {
-			server_connected = server_connected || has_role(&st, "server");
-			client_connected = client_connected || has_role(&st, "client");
+		// Re-check currently live roles right before probing (Client may have finished
+		// connecting during duration, or a bridge may be completing a quick re-subscribe)
+		let mut server_live = false;
+		let mut client_live = false;
+		for attempt in 0..10 {
+			if let Some(st) = client_util::fetch_daemon_status(target) {
+				server_live = has_role(&st, "server");
+				client_live = has_role(&st, "client");
+				server_connected = server_connected || server_live;
+				client_connected = client_connected || client_live;
+				if client_live || server_live {
+					break;
+				}
+			}
+			if attempt < 9 {
+				thread::sleep(Duration::from_millis(250));
+			}
 		}
 
 		// Native plugin probe (zero loadstring dependency!) for playerPos + void check + optional UI check
-		let probe_mode = if client_connected { "client" } else { "server" };
-		let combined_ui_in_first_probe = opts.check_ui && opts.trigger.is_none() && client_connected;
+		let probe_mode = if client_live {
+			"client"
+		} else if server_live {
+			"server"
+		} else if client_connected {
+			"client"
+		} else {
+			"server"
+		};
+		let combined_ui_in_first_probe = opts.check_ui && opts.trigger.is_none() && client_live;
 
-		match run_native_smoke_probe(
+		let mut probe_outcome = run_native_smoke_probe(
 			target,
 			probe_mode,
 			opts.void_y,
@@ -878,7 +899,39 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			true,
 			Some(playtest_start_ts),
 			15_000,
-		) {
+		);
+		let mut actual_probe_mode = probe_mode;
+
+		// If primary probe mode failed while the alternate Playtest bridge is live, retry natively on it
+		let primary_ok = matches!(&probe_outcome, Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true));
+		if !primary_ok {
+			let alt_mode = if probe_mode == "client" && server_live {
+				Some("server")
+			} else if probe_mode == "server" && client_live {
+				Some("client")
+			} else {
+				None
+			};
+			if let Some(alt) = alt_mode {
+				let alt_ui = opts.check_ui && opts.trigger.is_none() && alt == "client";
+				let alt_res = run_native_smoke_probe(
+					target,
+					alt,
+					opts.void_y,
+					alt_ui,
+					3.0,
+					true,
+					Some(playtest_start_ts),
+					15_000,
+				);
+				if matches!(&alt_res, Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true)) {
+					probe_outcome = alt_res;
+					actual_probe_mode = alt;
+				}
+			}
+		}
+
+		match probe_outcome {
 			Ok(res) if res.get("ok").and_then(Value::as_bool) == Some(true) => {
 				probe_native = res.get("native").and_then(Value::as_bool).unwrap_or(true);
 				player_spawned = res.get("spawned").and_then(Value::as_bool).unwrap_or(false);
@@ -895,7 +948,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 				if let Some(logs) = res.get("logs").and_then(Value::as_array) {
 					push_dedup_logs(
 						logs.clone(),
-						probe_mode,
+						actual_probe_mode,
 						&mut seen_logs,
 						&mut seen_asset_msgs,
 						&mut server_errors,
@@ -905,18 +958,20 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 					);
 				}
 
-				if combined_ui_in_first_probe {
+				if actual_probe_mode == "client" && opts.check_ui && opts.trigger.is_none() {
 					if let Some(ui) = res.get("uiCheck") {
 						let ui_ok = ui.get("ok").and_then(Value::as_bool).unwrap_or(true);
 						if !ui_ok {
 							let to = ui.get("textOverflowCount").and_then(Value::as_u64).unwrap_or(0);
 							let ov = ui.get("overlapCount").and_then(Value::as_u64).unwrap_or(0);
+							let dg = ui.get("darkGradientCount").and_then(Value::as_u64).unwrap_or(0);
+							let si = ui.get("screenInsetsCount").and_then(Value::as_u64).unwrap_or(0);
 							let sen = ui.get("sensorOrientation").and_then(Value::as_bool).unwrap_or(false);
 							if let Some(ui_err) = ui.get("error").and_then(Value::as_str) {
 								failure_reasons.push(format!("UI check failed: {ui_err}"));
 							} else {
 								failure_reasons.push(format!(
-									"UI check failed (textOverflow={to}, overlaps={ov}, sensorOrientation={sen})"
+									"UI check failed (textOverflow={to}, overlaps={ov}, darkGradients={dg}, screenInsets={si}, sensorOrientation={sen})"
 								));
 							}
 						}
@@ -1001,9 +1056,11 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 						if !ui_ok {
 							let to = ui.get("textOverflowCount").and_then(Value::as_u64).unwrap_or(0);
 							let ov = ui.get("overlapCount").and_then(Value::as_u64).unwrap_or(0);
+							let dg = ui.get("darkGradientCount").and_then(Value::as_u64).unwrap_or(0);
+							let si = ui.get("screenInsetsCount").and_then(Value::as_u64).unwrap_or(0);
 							let sen = ui.get("sensorOrientation").and_then(Value::as_bool).unwrap_or(false);
 							failure_reasons.push(format!(
-								"UI check failed (textOverflow={to}, overlaps={ov}, sensorOrientation={sen})"
+								"UI check failed (textOverflow={to}, overlaps={ov}, darkGradients={dg}, screenInsets={si}, sensorOrientation={sen})"
 							));
 						}
 						ui_check_result = Some(ui);

@@ -19,8 +19,13 @@ use crate::{
 };
 
 /// A client that has not polled in this long is gone: Studio was closed or
-/// reloaded without unsubscribing.
-const CLIENT_TIMEOUT_MS: u64 = 15_000;
+/// reloaded without unsubscribing. Must stay strictly above `QUEUE_TIMEOUT`
+/// (20s) so an active `/read` long-poll can never expire mid-wait.
+const CLIENT_TIMEOUT_MS: u64 = 35_000;
+
+/// Playtest `server` / `client` bridges can experience multi-second frame
+/// hitches while heavy Team Create maps replicate MeshParts and textures.
+const PLAYTEST_BRIDGE_TIMEOUT_MS: u64 = 90_000;
 
 /// While Studio is running a Playtest, the Edit DataModel pauses long-polling;
 /// keeping its queue alive avoids losing disk edits made during Playtest.
@@ -221,7 +226,9 @@ impl Queue {
 
 		drop(queues);
 
-		Ok(receiver.recv().ok())
+		let msg = receiver.recv().ok();
+		self.touch(id);
+		Ok(msg)
 	}
 
 	pub fn get_timeout(&self, id: u32) -> Result<Option<Message>> {
@@ -236,7 +243,9 @@ impl Queue {
 
 		drop(queues);
 
-		Ok(receiver.recv_timeout(QUEUE_TIMEOUT).ok())
+		let msg = receiver.recv_timeout(QUEUE_TIMEOUT).ok();
+		self.touch(id);
+		Ok(msg)
 	}
 
 	pub fn get_change(&self, id: u32) -> Result<Message> {
@@ -267,6 +276,30 @@ impl Queue {
 			bail!("Already subscribed")
 		}
 
+		let is_play_bridge = role == "server" || role == "client";
+		if is_play_bridge {
+			// Replace any leftover playtest bridge with the same role from a
+			// previous run or reconnect so RPC routing always hits the live DM.
+			let mut evicted = Vec::new();
+			{
+				let mut listeners = write!(self.listeners);
+				listeners.retain(|l| {
+					if !l.is_internal && l.role == role && l.id != id {
+						evicted.push(l.id);
+						false
+					} else {
+						true
+					}
+				});
+			}
+			if !evicted.is_empty() {
+				let mut queues = write!(self.queues);
+				for old_id in evicted {
+					queues.remove(&old_id);
+				}
+			}
+		}
+
 		let (sender, receiver) = crossbeam_channel::bounded(MAX_QUEUED_MESSAGES);
 		let channel = Channel { sender, receiver };
 
@@ -275,7 +308,7 @@ impl Queue {
 			name: name.to_owned(),
 			role: role.to_owned(),
 			is_internal: false,
-			in_playtest: AtomicBool::new(false),
+			in_playtest: AtomicBool::new(is_play_bridge),
 			last_seen: AtomicU64::new(now_ms()),
 		};
 
@@ -287,7 +320,7 @@ impl Queue {
 			if !self.is_in_playtest() {
 				self.flush_playtest_deferred();
 			}
-		} else if role == "server" || role == "client" {
+		} else if is_play_bridge {
 			self.set_all_edit_playtest(true);
 		}
 
@@ -475,7 +508,9 @@ impl Queue {
 
 		self.listeners.write().unwrap().retain(|listener| {
 			let idle = now.saturating_sub(listener.last_seen.load(Ordering::Relaxed));
-			let limit = if listener.in_playtest.load(Ordering::Relaxed) {
+			let limit = if listener.role == "server" || listener.role == "client" {
+				PLAYTEST_BRIDGE_TIMEOUT_MS
+			} else if listener.in_playtest.load(Ordering::Relaxed) {
 				PLAYTEST_TIMEOUT_MS
 			} else {
 				CLIENT_TIMEOUT_MS
@@ -521,6 +556,13 @@ impl Queue {
 		read!(self.listeners)
 			.iter()
 			.any(|listener| !listener.is_internal && listener.role == role)
+	}
+
+	pub fn listener_role(&self, id: u32) -> Option<String> {
+		read!(self.listeners)
+			.iter()
+			.find(|listener| listener.id == id)
+			.map(|listener| listener.role.clone())
 	}
 
 	pub fn client_roles(&self) -> Vec<(String, String)> {

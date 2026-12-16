@@ -18,7 +18,12 @@ use crate::{
 	util,
 };
 
-const DEFAULT_SNAPSHOT_PATHS: &[&str] = &["StarterGui", "Lighting"];
+const DEFAULT_SNAPSHOT_PATHS: &[(&str, bool)] = &[
+	("StarterGui", false),
+	("Lighting", false),
+	("Workspace.Map", true),
+	("ReplicatedStorage.Assets", true),
+];
 
 /// Native Roblox Studio snapshot/restore using `SerializationService:SerializeInstancesAsync`
 #[derive(Parser)]
@@ -29,15 +34,19 @@ pub struct Snapshot {
 
 #[derive(Subcommand)]
 enum SnapshotCommand {
-	/// Serialize StarterGui, Lighting, and selected Studio paths to `.rbxm` snapshots on disk
+	/// Serialize StarterGui, Lighting, Workspace.Map, ReplicatedStorage.Assets, and extra Studio paths to `.rbxm` snapshots
 	Create {
 		/// Snapshot name (defaults to timestamp `snap_YYYYMMDD_HHMMSS`)
 		#[arg()]
 		name: Option<String>,
 
-		/// Comma-separated or repeated Studio paths to snapshot (defaults to StarterGui, Lighting)
+		/// Override default Studio paths to snapshot (comma-separated or repeated)
 		#[arg(short = 'p', long = "paths", value_delimiter = ',')]
 		paths: Vec<String>,
+
+		/// Extra Studio paths to include alongside defaults (e.g. Workspace.Map,ReplicatedStorage.Assets)
+		#[arg(short = 'i', long = "include", value_delimiter = ',')]
+		include: Vec<String>,
 
 		/// Directory to store snapshots (defaults to `<project>/.polaris/snapshots`)
 		#[arg(short = 'o', long = "dir")]
@@ -146,6 +155,7 @@ impl Snapshot {
 			SnapshotCommand::Create {
 				name,
 				paths,
+				include,
 				dir,
 				project,
 				session,
@@ -155,7 +165,7 @@ impl Snapshot {
 				let project_path = client_util::resolve_optional_project(project);
 				let target = client_util::resolve_target(project_path.as_deref(), session, host, port)?;
 				let snap_root = resolve_snapshots_root(dir, project_path.as_deref())?;
-				let res = run_snapshot_create(&target, name, paths, &snap_root)?;
+				let res = run_snapshot_create_with_include(&target, name, paths, include, &snap_root)?;
 				let ok = res["ok"].as_bool().unwrap_or(false);
 				if Cli::json() {
 					println!("{}", serde_json::to_string_pretty(&res)?);
@@ -322,10 +332,21 @@ pub fn run_snapshot_list(snap_root: &Path) -> Result<Value> {
 	}))
 }
 
+#[allow(dead_code)]
 pub fn run_snapshot_create(
 	target: &client_util::TargetSession,
 	name: Option<String>,
 	paths: Vec<String>,
+	snap_root: &Path,
+) -> Result<Value> {
+	run_snapshot_create_with_include(target, name, paths, Vec::new(), snap_root)
+}
+
+pub fn run_snapshot_create_with_include(
+	target: &client_util::TargetSession,
+	name: Option<String>,
+	paths: Vec<String>,
+	include: Vec<String>,
 	snap_root: &Path,
 ) -> Result<Value> {
 	let snap_name = name
@@ -333,31 +354,49 @@ pub fn run_snapshot_create(
 		.map(|s| sanitize_filename(&s))
 		.unwrap_or_else(|| format!("snap_{}", Local::now().format("%Y%m%d_%H%M%S")));
 
-	let raw_paths: Vec<String> = if paths.is_empty() {
-		DEFAULT_SNAPSHOT_PATHS.iter().map(|s| (*s).to_owned()).collect()
+	let mut raw_paths: Vec<(String, bool)> = if paths.is_empty() {
+		DEFAULT_SNAPSHOT_PATHS
+			.iter()
+			.map(|(p, opt)| ((*p).to_owned(), *opt))
+			.collect()
 	} else {
 		paths
 			.into_iter()
 			.map(|s| s.trim().to_owned())
 			.filter(|s| !s.is_empty())
+			.map(|p| (p, false))
 			.collect()
 	};
 
-	let mut plan: Vec<(String, String, String)> = Vec::with_capacity(raw_paths.len());
-	for (idx, p) in raw_paths.iter().enumerate() {
+	for inc in include {
+		let trimmed = inc.trim().to_owned();
+		if trimmed.is_empty() {
+			continue;
+		}
+		if let Some(existing) = raw_paths.iter_mut().find(|(p, _)| p.eq_ignore_ascii_case(&trimmed)) {
+			// Explicit --include promotes an optional default path to required
+			existing.1 = false;
+		} else {
+			raw_paths.push((trimmed, false));
+		}
+	}
+
+	let mut plan: Vec<(String, bool, String, String)> = Vec::with_capacity(raw_paths.len());
+	for (idx, (p, optional)) in raw_paths.iter().enumerate() {
 		let token = format!("snap_up_{}_{}", Uuid::new_v4().simple(), idx);
 		let safe_file = format!("{}_{}.rbxm", idx, sanitize_filename(p));
-		plan.push((p.clone(), token, safe_file));
+		plan.push((p.clone(), *optional, token, safe_file));
 	}
 
 	let daemon_base = target.address.replace("localhost", "127.0.0.1");
 	let auth_token = util::read_token().unwrap_or_default();
 
 	let mut plan_luau = String::from("local PLAN = {\n");
-	for (path, token, _) in &plan {
+	for (path, optional, token, _) in &plan {
 		plan_luau.push_str(&format!(
-			"\t{{ path = {}, token = {} }},\n",
+			"\t{{ path = {}, optional = {}, token = {} }},\n",
 			luau_quote(path),
+			if *optional { "true" } else { "false" },
 			luau_quote(token)
 		));
 	}
@@ -424,11 +463,20 @@ local results = {{}}
 for _, item in ipairs(PLAN) do
 	local inst, resolveErr = resolvePath(item.path)
 	if not inst then
-		table.insert(results, {{
-			path = item.path,
-			ok = false,
-			error = resolveErr,
-		}})
+		if item.optional then
+			table.insert(results, {{
+				path = item.path,
+				ok = true,
+				skipped = true,
+				reason = resolveErr,
+			}})
+		else
+			table.insert(results, {{
+				path = item.path,
+				ok = false,
+				error = resolveErr,
+			}})
+		end
 	else
 		local isService = (inst.Parent == game)
 		local toSerialize = {{}}
@@ -511,7 +559,7 @@ return {{
 		auth = luau_quote(&auth_token),
 	);
 
-	let exec_res = exec::run_exec(target, &script, "edit", 60_000, true, false, false)?;
+	let exec_res = exec::run_exec(target, &script, "edit", 90_000, true, false, false)?;
 	if !exec_res.ok {
 		return Ok(json!({
 			"ok": false,
@@ -532,11 +580,16 @@ return {{
 		.unwrap_or_default();
 
 	let mut manifest_entries: Vec<SnapshotEntryMeta> = Vec::new();
+	let mut skipped: Vec<String> = Vec::new();
 	let mut errors: Vec<String> = Vec::new();
 	let mut total_bytes: usize = 0;
 
 	for (idx, entry) in studio_entries.iter().enumerate() {
 		let path_str = entry.get("path").and_then(Value::as_str).unwrap_or("").to_owned();
+		if entry.get("skipped").and_then(Value::as_bool) == Some(true) {
+			skipped.push(path_str);
+			continue;
+		}
 		if !entry.get("ok").and_then(Value::as_bool).unwrap_or(false) {
 			errors.push(format!(
 				"{path_str}: {}",
@@ -559,14 +612,14 @@ return {{
 			let token = entry
 				.get("token")
 				.and_then(Value::as_str)
-				.unwrap_or_else(|| plan.get(idx).map(|t| t.1.as_str()).unwrap_or(""));
+				.unwrap_or_else(|| plan.get(idx).map(|t| t.2.as_str()).unwrap_or(""));
 			let safe_file = plan
 				.get(idx)
-				.map(|t| t.2.clone())
+				.map(|t| t.3.clone())
 				.unwrap_or_else(|| format!("{idx}_{}.rbxm", sanitize_filename(&path_str)));
 
 			let blob_url = format!("{}/snapshot-blob/{}", target.address, token);
-			let resp = client_util::with_headers_timeout(client.get(&blob_url), target, 30_000).send()?;
+			let resp = client_util::with_headers_timeout(client.get(&blob_url), target, 45_000).send()?;
 			if !resp.status().is_success() {
 				errors.push(format!("{path_str}: failed to download blob (HTTP {})", resp.status()));
 				continue;
@@ -614,6 +667,7 @@ return {{
 		"manifest": snap_dir.join("manifest.json").to_string_lossy(),
 		"totalBytes": total_bytes,
 		"entries": manifest_entries,
+		"skipped": skipped,
 		"errors": errors,
 	}))
 }
@@ -860,7 +914,7 @@ return {{
 		plan_json = luau_quote(&plan_json),
 	);
 
-	let exec_res = exec::run_exec(target, &script, "edit", 60_000, true, false, false)?;
+	let exec_res = exec::run_exec(target, &script, "edit", 90_000, true, false, false)?;
 
 	// Clean up temporary blobs regardless of outcome
 	for tok in uploaded_tokens {

@@ -346,6 +346,17 @@ impl Serve {
 			Some(project_path.clone()),
 		)?;
 
+		let _ = sessions::save_last_daemon(&sessions::LastDaemonConfig {
+			mode: String::from("project"),
+			workspace: None,
+			project: Some(PathBuf::from(clean_abs_path(&project_path))),
+			multi: Vec::new(),
+			scripts_only,
+			host: Some(host.clone()),
+			port: Some(port),
+			no_validate: self.no_validate,
+		});
+
 		let token = resolve_token(self.secure)?;
 		let (bind_place_ids, bind_game_id) = {
 			let p = core.project();
@@ -440,6 +451,17 @@ impl Serve {
 			first_project,
 			resolved_paths.clone(),
 		)?;
+
+		let _ = sessions::save_last_daemon(&sessions::LastDaemonConfig {
+			mode: String::from("multi"),
+			workspace: None,
+			project: None,
+			multi: resolved_paths.iter().map(|p| PathBuf::from(clean_abs_path(p))).collect(),
+			scripts_only,
+			host: Some(host.clone()),
+			port: Some(port),
+			no_validate: self.no_validate,
+		});
 
 		let token = resolve_token(self.secure)?;
 		let server = Server::new_multi(cores, &host, port, token);
@@ -550,6 +572,17 @@ impl Serve {
 			first_project,
 			resolved_paths.clone(),
 		)?;
+
+		let _ = sessions::save_last_daemon(&sessions::LastDaemonConfig {
+			mode: String::from("workspace"),
+			workspace: Some(PathBuf::from(clean_abs_path(&ws_dir))),
+			project: None,
+			multi: Vec::new(),
+			scripts_only,
+			host: Some(host.clone()),
+			port: Some(port),
+			no_validate: self.no_validate,
+		});
 
 		let token = resolve_token(self.secure)?;
 		let routes_summary: Vec<serde_json::Value> = cores
@@ -897,6 +930,17 @@ pub fn spawn_detached_serve(
 
 	args.push("-y".into());
 
+	let _ = sessions::save_last_daemon(&sessions::LastDaemonConfig {
+		mode: String::from("project"),
+		workspace: None,
+		project: Some(PathBuf::from(clean_abs_path(project_path))),
+		multi: Vec::new(),
+		scripts_only,
+		host: host.map(str::to_owned),
+		port,
+		no_validate,
+	});
+
 	let mut prog = Program::new(ProgramName::Polaris);
 	prog.current_dir(project_path.get_parent()).args(args).spawn()?;
 	Ok(())
@@ -912,7 +956,7 @@ pub fn spawn_detached_workspace(
 	no_switch_plugin: bool,
 ) -> Result<()> {
 	let abs_ws = clean_abs_path(workspace_dir);
-	let mut args = vec![String::from("serve"), String::from("--workspace"), abs_ws];
+	let mut args = vec![String::from("serve"), String::from("--workspace"), abs_ws.clone()];
 
 	if let Some(host) = host {
 		args.push("--host".into());
@@ -937,6 +981,17 @@ pub fn spawn_detached_workspace(
 	}
 
 	args.push("-y".into());
+
+	let _ = sessions::save_last_daemon(&sessions::LastDaemonConfig {
+		mode: String::from("workspace"),
+		workspace: Some(PathBuf::from(&abs_ws)),
+		project: None,
+		multi: Vec::new(),
+		scripts_only,
+		host: host.map(str::to_owned),
+		port,
+		no_validate,
+	});
 
 	let mut prog = Program::new(ProgramName::Polaris);
 	let work_dir = workspace_dir.parent().unwrap_or(workspace_dir);

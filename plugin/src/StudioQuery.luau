@@ -1,9 +1,12 @@
 --!strict
+local AssetService = game:GetService("AssetService")
 local CollectionService = game:GetService("CollectionService")
+local InsertService = game:GetService("InsertService")
 local Lighting = game:GetService("Lighting")
 local MarketplaceService = game:GetService("MarketplaceService")
 local PhysicsService = game:GetService("PhysicsService")
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local Selection = game:GetService("Selection")
 local StarterGui = game:GetService("StarterGui")
@@ -2038,7 +2041,37 @@ local function isGuiEffectivelyVisible(gui: Instance): boolean
 	return false
 end
 
+local function isShadowGuiName(name: string): boolean
+	local low = string.lower(name)
+	return low == "shadow" or string.sub(low, -7) == "_shadow"
+end
+
+local function isExcludedFromOverlap(obj: GuiObject): boolean
+	if isShadowGuiName(obj.Name) then
+		return true
+	end
+	if obj:IsA("Frame") and obj.BackgroundTransparency >= 0.99 then
+		return true
+	end
+	if (obj:IsA("ImageLabel") or obj:IsA("ImageButton"))
+		and obj.BackgroundTransparency >= 0.99
+		and (obj.Image == "" or obj.ImageTransparency >= 0.95)
+	then
+		return true
+	end
+	if (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox"))
+		and obj.BackgroundTransparency >= 0.99
+		and (obj.Text == "" or obj.TextTransparency >= 0.95)
+	then
+		return true
+	end
+	return false
+end
+
 local function isGuiVisualLeaf(obj: Instance): boolean
+	if not obj:IsA("GuiObject") or isExcludedFromOverlap(obj) then
+		return false
+	end
 	if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
 		return obj.Text ~= "" and obj.TextTransparency < 0.95
 	end
@@ -2052,6 +2085,27 @@ local function isAncestorOrDescendant(a: Instance, b: Instance): boolean
 	return a:IsDescendantOf(b) or b:IsDescendantOf(a)
 end
 
+local function getDarkGradientMinLuminance(grad: UIGradient): number?
+	if not grad.Enabled then
+		return nil
+	end
+	local ok, keypoints = pcall(function()
+		return grad.Color.Keypoints
+	end)
+	if not ok or type(keypoints) ~= "table" or #keypoints == 0 then
+		return nil
+	end
+	local minLum = 1.0
+	for _, kp in keypoints do
+		local c = kp.Value
+		local lum = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B
+		if lum < minLum then
+			minLum = lum
+		end
+	end
+	return minLum
+end
+
 local function runNativeUiCheck(): { [string]: any }
 	local lp = Players.LocalPlayer
 	local playerGui = if lp then lp:FindFirstChildOfClass("PlayerGui") else nil
@@ -2059,6 +2113,8 @@ local function runNativeUiCheck(): { [string]: any }
 	local issues: { { [string]: any } } = {}
 	local textOverflowCount = 0
 	local overlapCount = 0
+	local darkGradientCount = 0
+	local screenInsetsCount = 0
 	local maxIssues = 60
 
 	local function pushIssue(entry: { [string]: any })
@@ -2084,6 +2140,23 @@ local function runNativeUiCheck(): { [string]: any }
 	if playerGui then
 		for _, gui in playerGui:GetChildren() do
 			if gui:IsA("ScreenGui") and gui.Enabled then
+				local okInsets, insets = pcall(function()
+					return gui.ScreenInsets
+				end)
+				if okInsets and insets ~= Enum.ScreenInsets.CoreUISafeInsets then
+					screenInsetsCount += 1
+					pushIssue({
+						kind = "screenInsets",
+						severity = "error",
+						path = gui:GetFullName(),
+						screenInsets = tostring(insets),
+						expected = "Enum.ScreenInsets.CoreUISafeInsets",
+						detail = "ScreenGui.ScreenInsets is "
+							.. tostring(insets)
+							.. " instead of CoreUISafeInsets (risks TopBar/notch overlap)",
+					})
+				end
+
 				local boxes: { { inst: GuiObject, x1: number, y1: number, x2: number, y2: number, area: number } } = {}
 				for _, desc in gui:GetDescendants() do
 					if desc:IsA("GuiObject") and isGuiEffectivelyVisible(desc) then
@@ -2107,6 +2180,24 @@ local function runNativeUiCheck(): { [string]: any }
 										size = { x = math.floor(sz.X + 0.5), y = math.floor(sz.Y + 0.5) },
 										textBounds = { x = math.floor(tb.X + 0.5), y = math.floor(tb.Y + 0.5) },
 									})
+								end
+
+								if desc:IsA("TextButton") then
+									local grad = desc:FindFirstChildOfClass("UIGradient")
+									if grad then
+										local minLum = getDarkGradientMinLuminance(grad)
+										if minLum ~= nil and minLum < 0.45 then
+											darkGradientCount += 1
+											pushIssue({
+												kind = "darkGradientOnTextButton",
+												severity = "error",
+												path = desc:GetFullName(),
+												gradient = grad.Name,
+												minLuminance = round2(minLum),
+												detail = "Dark UIGradient directly on TextButton with Text ~= '' darkens button text; move UIGradient to a child Frame",
+											})
+										end
+									end
 								end
 							end
 
@@ -2152,14 +2243,22 @@ local function runNativeUiCheck(): { [string]: any }
 		end
 	end
 
+	local totalIssues = textOverflowCount
+		+ overlapCount
+		+ darkGradientCount
+		+ screenInsetsCount
+		+ (if sensorOrientation then 1 else 0)
+
 	return {
-		ok = (not sensorOrientation) and textOverflowCount == 0 and overlapCount == 0,
+		ok = totalIssues == 0,
 		screenOrientation = playerOri,
 		starterOrientation = starterOri,
 		sensorOrientation = sensorOrientation,
 		textOverflowCount = textOverflowCount,
 		overlapCount = overlapCount,
-		issueCount = textOverflowCount + overlapCount + (if sensorOrientation then 1 else 0),
+		darkGradientCount = darkGradientCount,
+		screenInsetsCount = screenInsetsCount,
+		issueCount = totalIssues,
 		issues = issues,
 	}
 end
@@ -2719,8 +2818,12 @@ function StudioQuery.resolveAssets(data: any, withUndo: boolean?): { [string]: a
 
 	local remainingErrors = (decalCount - fixedCount) + mismatchCount
 
+	-- Execution succeeded even when DecalId / asset-type mismatches are found;
+	-- reserve `ok = false` strictly for real runtime / path / transport errors.
 	return {
-		ok = remainingErrors == 0,
+		ok = true,
+		clean = remainingErrors == 0,
+		hasMismatches = remainingErrors > 0,
 		scannedInstances = scannedInstances,
 		scannedReferences = #refs,
 		uniqueAssetCount = #uniqueIds,
@@ -2733,6 +2836,648 @@ function StudioQuery.resolveAssets(data: any, withUndo: boolean?): { [string]: a
 		issues = issues,
 		resolvedImages = resolvedImages,
 		resolvedIds = if #resolvedIds > 0 then resolvedIds else nil,
+	}
+end
+
+local function normalizeAssetUrl(raw: any): string?
+	if type(raw) == "number" and raw > 0 then
+		return "rbxassetid://" .. tostring(math.floor(raw))
+	end
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local trimmed = string.match(raw, "^%s*(.-)%s*$") or ""
+	if trimmed == "" then
+		return nil
+	end
+	if string.find(trimmed, "://", 1, true) then
+		return trimmed
+	end
+	local digits = string.match(trimmed, "^(%d+)$")
+	if digits then
+		return "rbxassetid://" .. digits
+	end
+	return trimmed
+end
+
+local function parseVec3Table(raw: any): Vector3?
+	if type(raw) ~= "table" then
+		return nil
+	end
+	local x = tonumber(raw[1] or raw.x or raw.X)
+	local y = tonumber(raw[2] or raw.y or raw.Y)
+	local z = tonumber(raw[3] or raw.z or raw.Z)
+	if x and y and z then
+		return Vector3.new(x, y, z)
+	end
+	return nil
+end
+
+local function resolveEnumItem(enumGroup: any, raw: any, defaultItem: any): any
+	if type(raw) ~= "string" or raw == "" then
+		return defaultItem
+	end
+	local ok, item = pcall(function()
+		return enumGroup[raw]
+	end)
+	if ok and item ~= nil then
+		return item
+	end
+	return defaultItem
+end
+
+local function computeWorldAabbFromCFrameAndSize(cf: CFrame, sz: Vector3): (Vector3, Vector3)
+	local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+	local hx = sz.X * 0.5
+	local hy = sz.Y * 0.5
+	local hz = sz.Z * 0.5
+	local ex = math.abs(r00) * hx + math.abs(r01) * hy + math.abs(r02) * hz
+	local ey = math.abs(r10) * hx + math.abs(r11) * hy + math.abs(r12) * hz
+	local ez = math.abs(r20) * hx + math.abs(r21) * hy + math.abs(r22) * hz
+	local pos = cf.Position
+	return Vector3.new(pos.X - ex, pos.Y - ey, pos.Z - ez), Vector3.new(pos.X + ex, pos.Y + ey, pos.Z + ez)
+end
+
+local function computeInstanceWorldAabb(inst: Instance): (Vector3?, Vector3?)
+	if inst:IsA("BasePart") then
+		return computeWorldAabbFromCFrameAndSize(inst.CFrame, inst.Size)
+	end
+	if inst:IsA("Model") then
+		local ok, cf, sz = pcall(function()
+			return inst:GetBoundingBox()
+		end)
+		if ok and typeof(cf) == "CFrame" and typeof(sz) == "Vector3" and sz.Magnitude > 0.001 then
+			return computeWorldAabbFromCFrameAndSize(cf, sz)
+		end
+	end
+	local minX, minY, minZ = math.huge, math.huge, math.huge
+	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+	local found = false
+	for _, desc in inst:GetDescendants() do
+		if desc:IsA("BasePart") and not desc:IsA("Terrain") then
+			local bMin, bMax = computeWorldAabbFromCFrameAndSize(desc.CFrame, desc.Size)
+			if bMin.X < minX then minX = bMin.X end
+			if bMin.Y < minY then minY = bMin.Y end
+			if bMin.Z < minZ then minZ = bMin.Z end
+			if bMax.X > maxX then maxX = bMax.X end
+			if bMax.Y > maxY then maxY = bMax.Y end
+			if bMax.Z > maxZ then maxZ = bMax.Z end
+			found = true
+		end
+	end
+	if not found then
+		return nil, nil
+	end
+	return Vector3.new(minX, minY, minZ), Vector3.new(maxX, maxY, maxZ)
+end
+
+local function createMeshPartNative(
+	meshUrl: string,
+	collisionFidelity: Enum.CollisionFidelity,
+	renderFidelity: Enum.RenderFidelity
+): (MeshPart?, string?)
+	local contentGlobal = (getfenv(0) :: any).Content
+	if contentGlobal and type(contentGlobal.fromUri) == "function" then
+		local ok, res = pcall(function()
+			return (AssetService :: any):CreateMeshPartAsync(contentGlobal.fromUri(meshUrl), {
+				CollisionFidelity = collisionFidelity,
+				RenderFidelity = renderFidelity,
+			})
+		end)
+		if ok and typeof(res) == "Instance" and res:IsA("MeshPart") then
+			return res, nil
+		end
+	end
+
+	local okIns, insRes = pcall(function()
+		return (InsertService :: any):CreateMeshPartAsync(meshUrl, collisionFidelity, renderFidelity)
+	end)
+	if okIns and typeof(insRes) == "Instance" and insRes:IsA("MeshPart") then
+		return insRes, nil
+	end
+
+	return nil, "CreateMeshPartAsync failed for " .. meshUrl .. ": " .. tostring(insRes)
+end
+
+-- Native builtin #1: polaris_install_mesh (zero loadstring).
+-- Creates MeshPart via CreateMeshPartAsync + clones a single SurfaceAppearance template (anti-429).
+function StudioQuery.installMesh(data: any, withUndo: boolean?): { [string]: any }
+	local meshUrl = normalizeAssetUrl(data.meshId)
+	if not meshUrl then
+		return { ok = false, error = "Missing or invalid 'meshId'" }
+	end
+
+	local parentPath = if type(data.parent) == "string" and data.parent ~= "" then data.parent else "Workspace"
+	local parentInst, lastValid, suggestions = StudioQuery.resolvePathDetailed(parentPath)
+	if not parentInst then
+		return notFoundPayload(parentPath, lastValid, suggestions)
+	end
+
+	local collisionFidelity = resolveEnumItem(
+		Enum.CollisionFidelity,
+		data.collisionFidelity,
+		Enum.CollisionFidelity.Default
+	)
+	local renderFidelity = resolveEnumItem(
+		Enum.RenderFidelity,
+		data.renderFidelity,
+		Enum.RenderFidelity.Automatic
+	)
+
+	-- Prepare SurfaceAppearance template ONCE before any cloning (prevents HTTP 429 storms)
+	local saTemplate: SurfaceAppearance? = nil
+	local templatePath: string? = nil
+
+	if type(data.surfaceAppearanceTemplate) == "string" and data.surfaceAppearanceTemplate ~= "" then
+		local tmpl, tLast, tSugg = StudioQuery.resolvePathDetailed(data.surfaceAppearanceTemplate)
+		if not tmpl then
+			return notFoundPayload(data.surfaceAppearanceTemplate, tLast, tSugg)
+		end
+		if tmpl:IsA("SurfaceAppearance") then
+			saTemplate = tmpl
+		else
+			saTemplate = tmpl:FindFirstChildOfClass("SurfaceAppearance")
+		end
+		if not saTemplate then
+			return {
+				ok = false,
+				error = "No SurfaceAppearance found at template path " .. data.surfaceAppearanceTemplate,
+			}
+		end
+		templatePath = saTemplate:GetFullName()
+	elseif type(data.pbr) == "table" then
+		local pbr = data.pbr
+		local cm = normalizeAssetUrl(pbr.colorMap)
+		local nm = normalizeAssetUrl(pbr.normalMap)
+		local rm = normalizeAssetUrl(pbr.roughnessMap)
+		local mm = normalizeAssetUrl(pbr.metalnessMap)
+		local am = if type(pbr.alphaMode) == "string" then pbr.alphaMode else "Overlay"
+		if cm or nm or rm or mm then
+			local folder = ReplicatedStorage:FindFirstChild("_PolarisPbrTemplates")
+			if not folder then
+				local f = Instance.new("Folder")
+				f.Name = "_PolarisPbrTemplates"
+				f.Parent = ReplicatedStorage
+				folder = f
+			end
+			local key = table.concat({ cm or "", nm or "", rm or "", mm or "", am }, "|")
+			local existing: SurfaceAppearance? = nil
+			if folder then
+				for _, child in folder:GetChildren() do
+					if child:IsA("SurfaceAppearance") and child:GetAttribute("_PolarisPbrKey") == key then
+						existing = child
+						break
+					end
+				end
+			end
+			if existing then
+				saTemplate = existing
+				templatePath = existing:GetFullName()
+			else
+				local created = Instance.new("SurfaceAppearance")
+				created.Name = if type(data.name) == "string" and data.name ~= ""
+					then data.name .. "_PBR"
+					else "PBR_Template"
+				if cm then writeAssetPropString(created, "ColorMap", cm) end
+				if nm then writeAssetPropString(created, "NormalMap", nm) end
+				if rm then writeAssetPropString(created, "RoughnessMap", rm) end
+				if mm then writeAssetPropString(created, "MetalnessMap", mm) end
+				local alphaEnum = resolveEnumItem(Enum.AlphaMode, am, Enum.AlphaMode.Overlay)
+				pcall(function()
+					created.AlphaMode = alphaEnum
+				end)
+				created:SetAttribute("_PolarisPbrKey", key)
+				if folder then
+					created.Parent = folder
+				end
+				saTemplate = created
+				templatePath = created:GetFullName()
+			end
+		end
+	end
+
+	-- Create the base MeshPart ONCE (outside any placement loop)
+	local baseMesh, createErr = createMeshPartNative(meshUrl, collisionFidelity, renderFidelity)
+	if not baseMesh then
+		return { ok = false, error = createErr or "Failed to create MeshPart" }
+	end
+
+	local anchored = if type(data.anchored) == "boolean" then data.anchored else true
+	local canCollide = if type(data.canCollide) == "boolean" then data.canCollide else true
+	local replace = data.replace == true
+
+	local placements: { { [string]: any } } = {}
+	if type(data.placements) == "table" and #data.placements > 0 then
+		for _, p in data.placements do
+			if type(p) == "table" then
+				table.insert(placements, p)
+			end
+		end
+	else
+		table.insert(placements, {
+			name = data.name,
+			position = data.position,
+			rotation = data.rotation,
+			size = data.size,
+			scale = data.scale,
+		})
+	end
+
+	local installed: { { [string]: any } } = {}
+
+	local function applyInstall()
+		for idx, item in placements do
+			local mesh: MeshPart = if idx == 1 then baseMesh else baseMesh:Clone()
+			local targetName = if type(item.name) == "string" and item.name ~= ""
+				then item.name
+				elseif type(data.name) == "string" and data.name ~= "" then (if #placements > 1
+					then `{data.name}_{idx}`
+					else data.name)
+				else mesh.Name
+
+			if replace then
+				local old = parentInst:FindFirstChild(targetName)
+				if old then
+					pcall(function()
+						old:Destroy()
+					end)
+				end
+			end
+
+			mesh.Name = targetName
+			mesh.Anchored = anchored
+			mesh.CanCollide = canCollide
+
+			local targetSize = parseVec3Table(item.size or data.size)
+			if targetSize then
+				mesh.Size = targetSize
+			elseif type(item.scale or data.scale) == "number" then
+				local sc = tonumber(item.scale or data.scale) :: number
+				if sc > 0 then
+					mesh.Size = mesh.Size * sc
+				end
+			end
+
+			local pos = parseVec3Table(item.position or data.position) or Vector3.new(0, 0, 0)
+			local rot = parseVec3Table(item.rotation or data.rotation)
+			if rot then
+				mesh.CFrame = CFrame.new(pos) * CFrame.Angles(math.rad(rot.X), math.rad(rot.Y), math.rad(rot.Z))
+			else
+				mesh.CFrame = CFrame.new(pos)
+			end
+
+			local hasSa = false
+			if saTemplate then
+				-- Remove any embedded SurfaceAppearance before attaching cloned template
+				for _, ch in mesh:GetChildren() do
+					if ch:IsA("SurfaceAppearance") then
+						ch:Destroy()
+					end
+				end
+				local clonedSa = saTemplate:Clone()
+				clonedSa.Parent = mesh
+				hasSa = true
+			end
+
+			mesh.Parent = parentInst
+			table.insert(installed, {
+				name = mesh.Name,
+				path = mesh:GetFullName(),
+				size = { x = round2(mesh.Size.X), y = round2(mesh.Size.Y), z = round2(mesh.Size.Z) },
+				position = { x = round2(mesh.Position.X), y = round2(mesh.Position.Y), z = round2(mesh.Position.Z) },
+				hasSurfaceAppearance = hasSa,
+			})
+		end
+	end
+
+	if withUndo ~= false and not RunService:IsRunning() then
+		recording.run("Polaris: Install Mesh", applyInstall, false)
+	else
+		applyInstall()
+	end
+
+	return {
+		ok = true,
+		meshId = meshUrl,
+		parent = parentInst:GetFullName(),
+		installedCount = #installed,
+		templatePath = templatePath,
+		instances = installed,
+	}
+end
+
+-- Native builtin #2: polaris_raycast_audit (top-down zenithal grid raycast, zero loadstring).
+function StudioQuery.raycastAudit(data: any): { [string]: any }
+	local minX = tonumber(data.minX)
+	local maxX = tonumber(data.maxX)
+	local minZ = tonumber(data.minZ)
+	local maxZ = tonumber(data.maxZ)
+	local startY = tonumber(data.startY)
+	local rayLength = tonumber(data.rayLength)
+
+	local targetInst: Instance? = nil
+	if type(data.path) == "string" and data.path ~= "" then
+		local inst, lastValid, suggestions = StudioQuery.resolvePathDetailed(data.path)
+		if not inst then
+			return notFoundPayload(data.path, lastValid, suggestions)
+		end
+		targetInst = inst
+	elseif not (minX and maxX and minZ and maxZ) then
+		targetInst = workspace:FindFirstChild("Map") or workspace
+	end
+
+	if targetInst and not (minX and maxX and minZ and maxZ) then
+		local bMin, bMax = computeInstanceWorldAabb(targetInst)
+		if not bMin or not bMax then
+			return {
+				ok = false,
+				error = "Could not compute bounding box for " .. targetInst:GetFullName() .. " (no BaseParts found)",
+			}
+		end
+		minX = minX or bMin.X
+		maxX = maxX or bMax.X
+		minZ = minZ or bMin.Z
+		maxZ = maxZ or bMax.Z
+		startY = startY or (bMax.Y + 50)
+		rayLength = rayLength or math.max(200, (bMax.Y - bMin.Y) + 150)
+	end
+
+	local x0 = minX or -100
+	local x1 = maxX or 100
+	local z0 = minZ or -100
+	local z1 = maxZ or 100
+	if x1 < x0 then x0, x1 = x1, x0 end
+	if z1 < z0 then z0, z1 = z1, z0 end
+
+	local yStart = startY or 200
+	local rLen = math.clamp(rayLength or 500, 10, 5000)
+	local maxSamples = math.clamp(tonumber(data.maxSamples) or 400, 16, 2500)
+
+	local spanX = math.max(1, x1 - x0)
+	local spanZ = math.max(1, z1 - z0)
+	local step = tonumber(data.step)
+	if not step or step <= 0 then
+		local area = spanX * spanZ
+		step = math.max(2, math.sqrt(area / maxSamples))
+	else
+		local estCols = math.floor(spanX / step) + 1
+		local estRows = math.floor(spanZ / step) + 1
+		if estCols * estRows > maxSamples then
+			step = math.sqrt((spanX * spanZ) / maxSamples)
+		end
+	end
+
+	local params = RaycastParams.new()
+	params.IgnoreWater = data.ignoreWater == true
+	if type(data.filterPath) == "string" and data.filterPath ~= "" then
+		local fInst = StudioQuery.resolvePath(data.filterPath)
+		if fInst then
+			params.FilterType = Enum.RaycastFilterType.Include
+			params.FilterDescendantsInstances = { fInst }
+		end
+	elseif type(data.ignorePaths) == "table" and #data.ignorePaths > 0 then
+		local ignored: { Instance } = {}
+		for _, p in data.ignorePaths do
+			if type(p) == "string" then
+				local ig = StudioQuery.resolvePath(p)
+				if ig then
+					table.insert(ignored, ig)
+				end
+			end
+		end
+		if #ignored > 0 then
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = ignored
+		end
+	end
+
+	local totalRays = 0
+	local hitCount = 0
+	local missCount = 0
+	local minHitY = math.huge
+	local maxHitY = -math.huge
+	local sumHitY = 0
+	local holes: { { x: number, z: number } } = {}
+	local hitCounts: { [string]: { name: string, path: string, material: string, count: number } } = {}
+
+	local dir = Vector3.new(0, -rLen, 0)
+	local x = x0
+	while x <= x1 + 0.001 do
+		local z = z0
+		while z <= z1 + 0.001 do
+			totalRays += 1
+			if totalRays % 250 == 0 then
+				task.wait()
+			end
+			local hit = workspace:Raycast(Vector3.new(x, yStart, z), dir, params)
+			if hit then
+				hitCount += 1
+				local hy = hit.Position.Y
+				if hy < minHitY then minHitY = hy end
+				if hy > maxHitY then maxHitY = hy end
+				sumHitY += hy
+				local inst = hit.Instance
+				local key = inst:GetFullName() .. "|" .. hit.Material.Name
+				local bucket = hitCounts[key]
+				if bucket then
+					bucket.count += 1
+				else
+					hitCounts[key] = {
+						name = inst.Name,
+						path = inst:GetFullName(),
+						material = hit.Material.Name,
+						count = 1,
+					}
+				end
+			else
+				missCount += 1
+				if #holes < 40 then
+					table.insert(holes, { x = round2(x), z = round2(z) })
+				end
+			end
+			if totalRays >= maxSamples then
+				break
+			end
+			z += step
+		end
+		if totalRays >= maxSamples then
+			break
+		end
+		x += step
+	end
+
+	local topHits: { { name: string, path: string, material: string, count: number } } = {}
+	for _, entry in hitCounts do
+		table.insert(topHits, entry)
+	end
+	table.sort(topHits, function(a, b)
+		return a.count > b.count
+	end)
+	if #topHits > 20 then
+		local trimmed = {}
+		for i = 1, 20 do
+			trimmed[i] = topHits[i]
+		end
+		topHits = trimmed
+	end
+
+	return {
+		ok = true,
+		bounds = {
+			minX = round2(x0),
+			maxX = round2(x1),
+			minZ = round2(z0),
+			maxZ = round2(z1),
+			startY = round2(yStart),
+			rayLength = round2(rLen),
+		},
+		step = round2(step),
+		totalRays = totalRays,
+		hitCount = hitCount,
+		missCount = missCount,
+		hitRatio = if totalRays > 0 then round2(hitCount / totalRays) else 0,
+		minHitY = if hitCount > 0 then round2(minHitY) else nil,
+		maxHitY = if hitCount > 0 then round2(maxHitY) else nil,
+		avgHitY = if hitCount > 0 then round2(sumHitY / hitCount) else nil,
+		holes = holes,
+		topHits = topHits,
+	}
+end
+
+-- Native builtin #3: polaris_aabb_overlap (spatial AABB collision check for buildings/props, zero loadstring).
+function StudioQuery.aabbOverlap(data: any): { [string]: any }
+	local pathStr = if type(data.path) == "string" and data.path ~= ""
+		then data.path
+		elseif workspace:FindFirstChild("Map") then "Workspace.Map"
+		else "Workspace"
+	local rootInst, lastValid, suggestions = StudioQuery.resolvePathDetailed(pathStr)
+	if not rootInst then
+		return notFoundPayload(pathStr, lastValid, suggestions)
+	end
+
+	local mode = if type(data.mode) == "string" and string.lower(data.mode) == "parts" then "parts" else "children"
+	local minOverlap = math.max(0.01, tonumber(data.minOverlap) or 0.15)
+	local maxPairs = math.clamp(tonumber(data.maxPairs) or 50, 1, 200)
+
+	local ignoreSet: { string } = {}
+	if type(data.ignoreNames) == "table" then
+		for _, n in data.ignoreNames do
+			if type(n) == "string" and n ~= "" then
+				table.insert(ignoreSet, string.lower(n))
+			end
+		end
+	end
+
+	local function isIgnoredName(name: string): boolean
+		local low = string.lower(name)
+		for _, pat in ignoreSet do
+			if string.find(low, pat, 1, true) ~= nil then
+				return true
+			end
+		end
+		return false
+	end
+
+	type AabbEntry = {
+		inst: Instance,
+		path: string,
+		minV: Vector3,
+		maxV: Vector3,
+	}
+
+	local entries: { AabbEntry } = {}
+	local candidates: { Instance } = {}
+
+	if mode == "parts" then
+		for _, desc in rootInst:GetDescendants() do
+			if desc:IsA("BasePart") and not desc:IsA("Terrain") then
+				if not isIgnoredName(desc.Name) then
+					table.insert(candidates, desc)
+				end
+			end
+		end
+	else
+		for _, child in rootInst:GetChildren() do
+			if not child:IsA("Terrain") and not child:IsA("Camera") and not child:IsA("Script") and not child:IsA("ModuleScript") then
+				if not isIgnoredName(child.Name) then
+					table.insert(candidates, child)
+				end
+			end
+		end
+	end
+
+	for idx, inst in candidates do
+		if idx % 300 == 0 then
+			task.wait()
+		end
+		local bMin, bMax = computeInstanceWorldAabb(inst)
+		if bMin and bMax then
+			table.insert(entries, {
+				inst = inst,
+				path = inst:GetFullName(),
+				minV = bMin,
+				maxV = bMax,
+			})
+		end
+	end
+
+	local overlaps: { { [string]: any } } = {}
+	local totalOverlaps = 0
+	local truncated = false
+	local n = #entries
+
+	for i = 1, n do
+		local a = entries[i]
+		if i % 60 == 0 then
+			task.wait()
+		end
+		for j = i + 1, n do
+			local b = entries[j]
+			if not isAncestorOrDescendant(a.inst, b.inst) then
+				local ox = math.min(a.maxV.X, b.maxV.X) - math.max(a.minV.X, b.minV.X)
+				if ox >= minOverlap then
+					local oy = math.min(a.maxV.Y, b.maxV.Y) - math.max(a.minV.Y, b.minV.Y)
+					if oy >= minOverlap then
+						local oz = math.min(a.maxV.Z, b.maxV.Z) - math.max(a.minV.Z, b.minV.Z)
+						if oz >= minOverlap then
+							totalOverlaps += 1
+							local minPen = math.min(ox, oy, oz)
+							local vol = ox * oy * oz
+							if #overlaps < maxPairs then
+								table.insert(overlaps, {
+									a = a.path,
+									b = b.path,
+									overlap = { x = round2(ox), y = round2(oy), z = round2(oz) },
+									minPenetration = round2(minPen),
+									volume = round2(vol),
+								})
+							else
+								truncated = true
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	table.sort(overlaps, function(p, q)
+		if p.minPenetration ~= q.minPenetration then
+			return p.minPenetration > q.minPenetration
+		end
+		return p.volume > q.volume
+	end)
+
+	return {
+		ok = true,
+		clean = totalOverlaps == 0,
+		path = rootInst:GetFullName(),
+		mode = mode,
+		minOverlap = minOverlap,
+		checkedCount = n,
+		overlapCount = totalOverlaps,
+		truncated = truncated,
+		overlaps = overlaps,
 	}
 end
 

@@ -642,6 +642,12 @@ function Core:__startSyncLoop()
 				self:__handleSmokeProbeRequest(data)
 			elseif kind == "ResolveAssetsRequest" then
 				self:__handleResolveAssetsRequest(data)
+			elseif kind == "InstallMeshRequest" then
+				self:__handleInstallMeshRequest(data)
+			elseif kind == "RaycastAuditRequest" then
+				self:__handleRaycastAuditRequest(data)
+			elseif kind == "AabbOverlapRequest" then
+				self:__handleAabbOverlapRequest(data)
 			elseif kind == "SyncAckRequest" then
 				if data.requestId then
 					local ackPayload: { [string]: any } = {
@@ -1406,6 +1412,39 @@ end
 function Core:__handleResolveAssetsRequest(data: Types.ResolveAssetsRequest)
 	task.spawn(function()
 		local ok, payload = pcall(StudioQuery.resolveAssets, data, true)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleInstallMeshRequest(data: Types.InstallMeshRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.installMesh, data, true)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleRaycastAuditRequest(data: Types.RaycastAuditRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.raycastAudit, data)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleAabbOverlapRequest(data: Types.AabbOverlapRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.aabbOverlap, data)
 		if ok then
 			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
 		else

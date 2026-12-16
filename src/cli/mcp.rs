@@ -295,9 +295,70 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
 	args.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Resolves a relative MCP `project` / `workspace` path against CWD, the MCP
+/// workspace root (from `initialize`), ancestor directories, or the persisted
+/// `~/.polaris/last_daemon.json` workspace so `project="games/DeepCast"` works
+/// regardless of which directory spawned the MCP server process.
+fn resolve_mcp_path(raw: &Path) -> PathBuf {
+	if raw.is_absolute() || raw.exists() {
+		return raw.to_path_buf();
+	}
+
+	let mut bases: Vec<PathBuf> = Vec::new();
+	if let Some(mcp_root) = get_mcp_workspace_root() {
+		bases.push(mcp_root);
+	}
+	if let Ok(cwd) = std::env::current_dir() {
+		if !bases.contains(&cwd) {
+			bases.push(cwd);
+		}
+	}
+	if let Some(last) = sessions::load_last_daemon() {
+		if let Some(ws) = last.workspace {
+			if let Some(parent) = ws.parent() {
+				let p = parent.to_path_buf();
+				if !bases.contains(&p) {
+					bases.push(p);
+				}
+			}
+			if !bases.contains(&ws) {
+				bases.push(ws);
+			}
+		}
+		if let Some(proj) = last.project {
+			if let Some(parent) = proj.parent() {
+				let p = parent.to_path_buf();
+				if !bases.contains(&p) {
+					bases.push(p);
+				}
+			}
+		}
+	}
+
+	for base in &bases {
+		let mut cursor = Some(base.as_path());
+		for _depth in 0..=3 {
+			let Some(dir) = cursor else {
+				break;
+			};
+			let direct = dir.join(raw);
+			if direct.exists() {
+				return direct;
+			}
+			let under_games = dir.join("games").join(raw);
+			if under_games.exists() {
+				return under_games;
+			}
+			cursor = dir.parent();
+		}
+	}
+
+	raw.to_path_buf()
+}
+
 fn opt_path(args: &Value, key: &str, default_project: Option<&PathBuf>) -> Option<PathBuf> {
 	opt_str(args, key)
-		.map(PathBuf::from)
+		.map(|s| resolve_mcp_path(Path::new(&s)))
 		.or_else(|| default_project.cloned())
 }
 
@@ -378,12 +439,13 @@ pub(crate) fn detect_workspace_games_dir(hint: Option<&Path>) -> Option<PathBuf>
 
 	let mut roots: Vec<PathBuf> = Vec::new();
 	if let Some(h) = hint {
-		if h.is_file() {
-			if let Some(parent) = h.parent() {
+		let resolved_h = resolve_mcp_path(h);
+		if resolved_h.is_file() {
+			if let Some(parent) = resolved_h.parent() {
 				roots.push(parent.to_path_buf());
 			}
-		} else if h.is_dir() {
-			roots.push(h.to_path_buf());
+		} else if resolved_h.is_dir() {
+			roots.push(resolved_h);
 		}
 	}
 	if let Some(mcp_root) = get_mcp_workspace_root() {
@@ -396,10 +458,20 @@ pub(crate) fn detect_workspace_games_dir(hint: Option<&Path>) -> Option<PathBuf>
 			roots.push(cwd);
 		}
 	}
+	if let Some(last) = sessions::load_last_daemon() {
+		if let Some(ws) = last.workspace {
+			if ws.is_dir()
+				&& server::router::discover_workspace_projects(&ws).is_ok_and(|v| !v.is_empty())
+				&& !roots.contains(&ws)
+			{
+				roots.push(ws);
+			}
+		}
+	}
 
 	for root in roots {
 		let mut cursor = Some(root.as_path());
-		for _depth in 0..=3 {
+		for _depth in 0..=4 {
 			let Some(dir) = cursor else {
 				break;
 			};
@@ -422,6 +494,90 @@ pub(crate) fn detect_workspace_games_dir(hint: Option<&Path>) -> Option<PathBuf>
 	}
 
 	None
+}
+
+/// Attempts to revive the last real (non-`--live`) daemon saved in
+/// `~/.polaris/last_daemon.json` with identical `--workspace` / `--scripts-only` flags.
+fn revive_last_daemon() -> Option<Result<client_util::TargetSession>> {
+	let cfg = sessions::load_last_daemon()?;
+	match cfg.mode.as_str() {
+		"workspace" => {
+			let ws = cfg.workspace?;
+			if !ws.is_dir() {
+				return None;
+			}
+			Some(ensure_workspace_bridge_running(&ws, cfg.scripts_only))
+		}
+		"project" => {
+			let proj = cfg.project?;
+			if !proj.exists() {
+				return None;
+			}
+			Some(ensure_project_bridge_running(&proj, cfg.scripts_only))
+		}
+		_ => None,
+	}
+}
+
+fn ensure_project_bridge_running(project_path: &Path, scripts_only: bool) -> Result<client_util::TargetSession> {
+	let resolved = project::resolve(project_path.to_path_buf())?;
+	if !resolved.exists() {
+		anyhow::bail!("Project file not found: {}", resolved.display());
+	}
+
+	if let Ok(Some((sid, s))) = sessions::find_for_project(&resolved) {
+		if crate::util::process_exists(s.pid) {
+			if let Some(addr) = s.get_address() {
+				let target = client_util::TargetSession {
+					address: addr,
+					project_header: Some(resolved.to_string_lossy().to_string()),
+					session_id: Some(sid),
+					pid: Some(s.pid),
+				};
+				if client_util::fetch_daemon_status(&target).is_some_and(|st| !st.live_only) {
+					return Ok(target);
+				}
+			}
+		}
+	}
+
+	Config::load_workspace(resolved.get_parent());
+	let config = Config::new();
+	let host = config.host.clone();
+	let port = server::get_free_port(&host, config.port);
+	serve::spawn_detached_serve(&resolved, Some(&host), Some(port), scripts_only, false, false)?;
+
+	let target = client_util::TargetSession {
+		address: server::format_address(&host, port),
+		project_header: Some(resolved.to_string_lossy().to_string()),
+		session_id: None,
+		pid: None,
+	};
+
+	let deadline = Instant::now() + Duration::from_millis(6500);
+	let mut daemon_ready_at: Option<Instant> = None;
+	while Instant::now() < deadline {
+		if let Some(st) = client_util::fetch_daemon_status(&target) {
+			if !st.clients.is_empty() {
+				return Ok(target);
+			}
+			let ready = *daemon_ready_at.get_or_insert_with(Instant::now);
+			if ready.elapsed() >= Duration::from_millis(3000) {
+				return Ok(target);
+			}
+		}
+		thread::sleep(Duration::from_millis(150));
+	}
+
+	if client_util::fetch_daemon_status(&target).is_some() {
+		return Ok(target);
+	}
+
+	anyhow::bail!(
+		"Started Polaris daemon for {} on {}, but it did not respond in time.",
+		resolved.display(),
+		target.address
+	)
 }
 
 fn ensure_workspace_bridge_running(workspace_dir: &Path, scripts_only: bool) -> Result<client_util::TargetSession> {
@@ -582,49 +738,73 @@ fn resolve_target_or_autostart_with_options(
 	}
 
 	// Explicit workspace directory passed (e.g. `polaris_status(workspace="games")`)
-	if let Some(ref ws_dir) = workspace_override {
+	if let Some(ref raw_ws) = workspace_override {
+		let ws_dir = resolve_mcp_path(raw_ws);
 		if auto_start && ws_dir.is_dir() {
-			return ensure_workspace_bridge_running(ws_dir, scripts_only_default);
+			return ensure_workspace_bridge_running(&ws_dir, scripts_only_default);
 		}
 	}
 
-	let project_path = client_util::resolve_optional_project(project.clone());
+	let resolved_raw_project = project.as_ref().map(|p| resolve_mcp_path(p));
+	let project_path = client_util::resolve_optional_project(resolved_raw_project.clone());
+
+	// When the caller explicitly names a project (e.g. `project="games/DeepCast"`),
+	// never silently attach to an unrelated `liveOnly` daemon!
+	if let Some(ref explicit_proj) = project_path.clone().or(resolved_raw_project.clone()) {
+		if session.is_none() && host.is_none() && port.is_none() {
+			if let Ok(Some((sid, s))) = sessions::find_for_project(explicit_proj) {
+				if crate::util::process_exists(s.pid) {
+					if let Some(addr) = s.get_address() {
+						let target = client_util::TargetSession {
+							address: addr,
+							project_header: Some(explicit_proj.to_string_lossy().to_string()),
+							session_id: Some(sid),
+							pid: Some(s.pid),
+						};
+						if client_util::fetch_daemon_status(&target).is_some_and(|st| !st.live_only) {
+							if default_project.is_none() && explicit_proj.exists() {
+								*default_project = Some(explicit_proj.clone());
+							}
+							return Ok(target);
+						}
+					}
+				}
+			}
+
+			if auto_start && explicit_proj.exists() {
+				// If the requested project lives inside a `games/` workspace (e.g. `games/DeepCast`),
+				// start the shared workspace daemon `--workspace games --scripts-only -D`!
+				if let Some(games_dir) = detect_workspace_games_dir(Some(explicit_proj)) {
+					let mut target = ensure_workspace_bridge_running(&games_dir, scripts_only_default)?;
+					target.project_header = Some(explicit_proj.to_string_lossy().to_string());
+					*default_project = Some(explicit_proj.clone());
+					return Ok(target);
+				}
+
+				let target = ensure_project_bridge_running(explicit_proj, scripts_only_default)?;
+				*default_project = Some(explicit_proj.clone());
+				return Ok(target);
+			}
+		}
+	}
+
 	match client_util::resolve_target(project_path.as_deref(), session.clone(), host.clone(), port) {
 		Ok(target) => Ok(target),
 		Err(err) => {
 			if auto_start && session.is_none() && host.is_none() && port.is_none() {
-				if let Some(proj) = project_path.or(project) {
-					if proj.exists() {
-						// If caller passed a workspace root / `games/` folder without direct default.project.json
-						if proj.is_dir() && !proj.join("default.project.json").is_file() {
-							if let Some(ws_dir) = detect_workspace_games_dir(Some(&proj)) {
-								return ensure_workspace_bridge_running(&ws_dir, scripts_only_default);
-							}
-						}
-						let _ = switch_project(
-							proj.clone(),
-							None,
-							None,
-							Some(scripts_only_default),
-							false,
-							false,
-							false,
-							true,
-							None,
-							None,
-							false,
-							6000,
-							default_project,
-						);
-						let refreshed = client_util::resolve_optional_project(Some(proj));
-						return client_util::resolve_target(refreshed.as_deref(), None, None, None);
-					}
+				// 1. Auto-recover identical daemon persisted in `~/.polaris/last_daemon.json`
+				if let Some(Ok(target)) = revive_last_daemon() {
+					return Ok(target);
 				}
-				// Auto-detect `games/` workspace before falling back to `liveOnly`!
-				if let Some(games_dir) = detect_workspace_games_dir(default_project.as_deref()) {
+				// 2. Auto-detect `games/` workspace before falling back to `liveOnly`!
+				if let Some(games_dir) = detect_workspace_games_dir(
+					resolved_raw_project
+						.as_deref()
+						.or(default_project.as_deref()),
+				) {
 					return ensure_workspace_bridge_running(&games_dir, scripts_only_default);
 				}
-				// Zero-config fallback: open Studio place with no local projects or `games/` workspace on disk
+				// 3. Zero-config fallback: open Studio place with no local projects or `games/` workspace on disk
 				return ensure_live_bridge_running();
 			}
 			Err(err)
@@ -1577,20 +1757,23 @@ fn compact_audit_assets_response(val: Value) -> Value {
 }
 
 fn compact_resolve_assets_response(val: Value) -> Value {
-	if val.get("error").is_some() {
+	if val.get("error").is_some() || val.get("errorCode").is_some() || val.get("ok") == Some(&Value::Bool(false)) {
 		return Value::String(format_error_with_hints(&val));
 	}
-	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
 	let scanned = val.get("scannedInstances").and_then(Value::as_u64).unwrap_or(0);
 	let refs = val.get("scannedReferences").and_then(Value::as_u64).unwrap_or(0);
 	let uniq = val.get("uniqueAssetCount").and_then(Value::as_u64).unwrap_or(0);
 	let decals = val.get("decalCount").and_then(Value::as_u64).unwrap_or(0);
 	let mismatches = val.get("mismatchCount").and_then(Value::as_u64).unwrap_or(0);
 	let fixed = val.get("fixedCount").and_then(Value::as_u64).unwrap_or(0);
+	let clean = val
+		.get("clean")
+		.and_then(Value::as_bool)
+		.unwrap_or((decals.saturating_sub(fixed) + mismatches) == 0);
 
 	let mut lines = vec![format!(
-		"{} resolve-assets scanned={scanned} refs={refs} unique={uniq} decals={decals} mismatches={mismatches} fixed={fixed}",
-		if ok { "OK" } else { "ERR" }
+		"OK resolve-assets{} scanned={scanned} refs={refs} unique={uniq} decals={decals} mismatches={mismatches} fixed={fixed}",
+		if clean { " clean" } else { " mismatches_found" }
 	)];
 
 	if let Some(issues) = val.get("issues").and_then(Value::as_array) {
@@ -1958,7 +2141,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let mut eff_session = session.clone();
 			let mut eff_host = host.clone();
 			let mut eff_port = port;
-			let workspace_arg = opt_str(args, "workspace").map(PathBuf::from);
+			let workspace_arg = opt_str(args, "workspace").map(|s| resolve_mcp_path(Path::new(&s)));
 			let scripts_only_default = opt_bool(args, "scriptsOnly").unwrap_or(true);
 			if eff_session.is_none() && eff_host.is_none() && eff_port.is_none() {
 				if let Ok(target) = resolve_target_or_autostart_with_options(
@@ -1971,12 +2154,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 					scripts_only_default,
 					default_project,
 				) {
-					if eff_project.is_none() {
+					if let Some(proj_hdr) = target.project_header {
+						eff_project = Some(PathBuf::from(proj_hdr));
+					} else if eff_project.is_none() {
 						eff_project = default_project.clone();
 					}
-					if let Some(sid) = target.session_id {
-						eff_session = Some(sid);
-					} else if let Some(rest) = target
+					if let Some(rest) = target
 						.address
 						.strip_prefix("http://")
 						.or_else(|| target.address.strip_prefix("https://"))
@@ -1987,6 +2170,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 								eff_port = Some(p);
 							}
 						}
+					} else if let Some(sid) = target.session_id {
+						eff_session = Some(sid);
 					}
 				}
 			}
@@ -2453,30 +2638,123 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		"polaris_resolve_assets" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let path = opt_str(args, "path");
+			let from_json = opt_str(args, "fromJson").map(|s| resolve_mcp_path(Path::new(&s)));
+			let write_back = opt_bool(args, "write").unwrap_or(false);
 			let fix = opt_bool(args, "fix").unwrap_or(false);
 			let check_all = opt_bool(args, "checkAll").unwrap_or(false);
 			let timeout_ms = opt_timeout_ms(args, 30);
-			let ids: Vec<u64> = args
-				.get("ids")
-				.and_then(Value::as_array)
-				.map(|arr| {
-					arr.iter()
-						.filter_map(|v| {
-							v.as_u64()
-								.filter(|&n| n > 0)
-								.or_else(|| v.as_str().and_then(resolve_assets::parse_id_arg))
-						})
-						.collect()
-				})
-				.unwrap_or_default();
-			let raw = resolve_assets::run_resolve_assets(&target, path.as_deref(), &ids, fix, check_all, timeout_ms)?;
-			let ok = raw.get("ok").and_then(Value::as_bool).unwrap_or(false);
+			let raw = if let Some(ref json_path) = from_json {
+				resolve_assets::run_resolve_assets_from_json(&target, json_path, write_back, timeout_ms)?
+			} else {
+				let ids: Vec<u64> = args
+					.get("ids")
+					.and_then(Value::as_array)
+					.map(|arr| {
+						arr.iter()
+							.filter_map(|v| {
+								v.as_u64()
+									.filter(|&n| n > 0)
+									.or_else(|| v.as_str().and_then(resolve_assets::parse_id_arg))
+							})
+							.collect()
+					})
+					.unwrap_or_default();
+				resolve_assets::run_resolve_assets(&target, path.as_deref(), &ids, fix, check_all, timeout_ms)?
+			};
+			let exec_ok = raw.get("ok").and_then(Value::as_bool).unwrap_or(false)
+				&& raw.get("error").is_none()
+				&& raw.get("errorCode").is_none();
 			let val = if opt_bool(args, "compact").unwrap_or(true) {
 				compact_resolve_assets_response(raw)
 			} else {
 				raw
 			};
-			Ok((val, !ok))
+			Ok((val, !exec_ok))
+		}
+		"polaris_install_mesh" => {
+			let mesh_id = opt_str(args, "meshId")
+				.ok_or_else(|| anyhow::anyhow!("Missing required argument 'meshId'"))?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 30);
+			let mut body = json!({
+				"meshId": mesh_id,
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+				"replace": opt_bool(args, "replace").unwrap_or(false),
+			});
+			for key in [
+				"parent",
+				"name",
+				"position",
+				"rotation",
+				"size",
+				"scale",
+				"anchored",
+				"canCollide",
+				"collisionFidelity",
+				"renderFidelity",
+				"surfaceAppearanceTemplate",
+				"pbr",
+				"placements",
+			] {
+				if let Some(v) = args.get(key) {
+					if !v.is_null() {
+						body[key] = v.clone();
+					}
+				}
+			}
+			let raw = post_daemon_json(&target, "install-mesh", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			Ok((raw, !ok))
+		}
+		"polaris_raycast_audit" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 30);
+			let mut body = json!({
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+				"ignoreWater": opt_bool(args, "ignoreWater").unwrap_or(false),
+			});
+			for key in [
+				"path",
+				"minX",
+				"maxX",
+				"minZ",
+				"maxZ",
+				"startY",
+				"rayLength",
+				"step",
+				"maxSamples",
+				"filterPath",
+				"ignorePaths",
+			] {
+				if let Some(v) = args.get(key) {
+					if !v.is_null() {
+						body[key] = v.clone();
+					}
+				}
+			}
+			let raw = post_daemon_json(&target, "raycast-audit", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			Ok((raw, !ok))
+		}
+		"polaris_aabb_overlap" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 30);
+			let mut body = json!({
+				"execMode": opt_str(args, "execMode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			for key in ["path", "mode", "minOverlap", "maxPairs", "ignoreNames"] {
+				if let Some(v) = args.get(key) {
+					if !v.is_null() {
+						body[key] = v.clone();
+					}
+				}
+			}
+			let raw = post_daemon_json(&target, "aabb-overlap", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			Ok((raw, !ok))
 		}
 		"polaris_diagnose" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
@@ -2637,7 +2915,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 					let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 					let name = opt_str(args, "name");
 					let paths = opt_str_list(args, "paths").unwrap_or_default();
-					let val = snapshot::run_snapshot_create(&target, name, paths, &snap_root)?;
+					let include = opt_str_list(args, "include").unwrap_or_default();
+					let val = snapshot::run_snapshot_create_with_include(&target, name, paths, include, &snap_root)?;
 					let ok = val["ok"].as_bool().unwrap_or(false);
 					Ok((val, !ok))
 				}
@@ -3309,6 +3588,8 @@ pub fn tool_definitions() -> Value {
 				"properties": {
 					"path": { "type": "string" },
 					"ids": { "type": "array", "items": { "type": "string" } },
+					"fromJson": { "type": "string", "description": "JSON file (e.g. upload_images.mjs output) to batch-resolve DecalId -> ImageId" },
+					"write": { "type": "boolean", "default": false, "description": "Write resolved ImageIds back into fromJson in-place" },
 					"fix": { "type": "boolean", "default": false },
 					"checkAll": { "type": "boolean", "default": false },
 					"compact": { "type": "boolean", "default": true },
@@ -3428,13 +3709,14 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_snapshot",
-			"description": "Native Roblox Studio snapshot/restore using SerializationService:SerializeInstancesAsync on StarterGui, Lighting, and selected paths to protect against destructive Studio edits.",
+			"description": "Native Roblox Studio snapshot/restore using SerializationService:SerializeInstancesAsync on StarterGui, Lighting, Workspace.Map, ReplicatedStorage.Assets (and extra `include` paths) for full 3D scene rollback.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"action": { "type": "string", "enum": ["create", "restore", "list"], "default": "create" },
 					"name": { "type": "string" },
 					"paths": { "type": "array", "items": { "type": "string" } },
+					"include": { "type": "array", "items": { "type": "string" } },
 					"replace": { "type": "boolean", "default": true },
 					"dir": { "type": "string" },
 					"project": { "type": "string" },
@@ -3495,6 +3777,75 @@ pub fn tool_definitions() -> Value {
 					"timeout": { "type": "integer", "default": 5 }
 				}
 			}
+		},
+		{
+			"name": "polaris_install_mesh",
+			"description": "Native mesh installer (zero loadstring): creates a MeshPart via CreateMeshPartAsync and attaches a cloned SurfaceAppearance template (anti-HTTP-429), supporting single or batch placements with atomic Ctrl+Z undo.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["meshId"],
+				"properties": {
+					"meshId": { "type": "string" },
+					"parent": { "type": "string", "default": "Workspace" },
+					"name": { "type": "string" },
+					"position": { "type": "array", "items": { "type": "number" } },
+					"rotation": { "type": "array", "items": { "type": "number" } },
+					"size": { "type": "array", "items": { "type": "number" } },
+					"scale": { "type": "number" },
+					"anchored": { "type": "boolean", "default": true },
+					"canCollide": { "type": "boolean", "default": true },
+					"collisionFidelity": { "type": "string", "enum": ["Default", "Box", "Hull", "PreciseConvexDecomposition"] },
+					"renderFidelity": { "type": "string", "enum": ["Automatic", "Precise", "Performance"] },
+					"surfaceAppearanceTemplate": { "type": "string" },
+					"pbr": { "type": "object" },
+					"placements": { "type": "array", "items": { "type": "object" } },
+					"replace": { "type": "boolean", "default": false },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 30 }
+				}
+			}
+		},
+		{
+			"name": "polaris_raycast_audit",
+			"description": "Native top-down zenithal grid raycast audit (zero loadstring): samples XZ bounds for ground coverage, void holes, elevation min/max/avg, and top hit parts/materials.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"path": { "type": "string" },
+					"minX": { "type": "number" },
+					"maxX": { "type": "number" },
+					"minZ": { "type": "number" },
+					"maxZ": { "type": "number" },
+					"startY": { "type": "number" },
+					"rayLength": { "type": "number" },
+					"step": { "type": "number" },
+					"maxSamples": { "type": "integer", "default": 400 },
+					"filterPath": { "type": "string" },
+					"ignorePaths": { "type": "array", "items": { "type": "string" } },
+					"ignoreWater": { "type": "boolean", "default": false },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 30 }
+				}
+			}
+		},
+		{
+			"name": "polaris_aabb_overlap",
+			"description": "Native spatial AABB overlap audit (zero loadstring): detects intersecting buildings, models, or BaseParts with penetration depth and overlap volume.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"path": { "type": "string" },
+					"mode": { "type": "string", "enum": ["children", "parts"], "default": "children" },
+					"minOverlap": { "type": "number", "default": 0.15 },
+					"maxPairs": { "type": "integer", "default": 50 },
+					"ignoreNames": { "type": "array", "items": { "type": "string" } },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 30 }
+				}
+			}
 		}
 	])
 }
@@ -3530,6 +3881,9 @@ mod tests {
 			"polaris_ship",
 			"polaris_snapshot",
 			"polaris_bind",
+			"polaris_install_mesh",
+			"polaris_raycast_audit",
+			"polaris_aabb_overlap",
 		] {
 			assert!(arr.iter().any(|t| t["name"] == expected), "missing tool {expected}");
 		}
@@ -3705,7 +4059,9 @@ mod tests {
 		let _ = std::fs::remove_dir_all(&root);
 
 		let res_val = json!({
-			"ok": false,
+			"ok": true,
+			"clean": false,
+			"hasMismatches": true,
 			"scannedInstances": 333,
 			"scannedReferences": 12,
 			"uniqueAssetCount": 4,
@@ -3722,7 +4078,15 @@ mod tests {
 		});
 		let txt = compact_resolve_assets_response(res_val);
 		let s = txt.as_str().unwrap();
-		assert!(s.contains("ERR resolve-assets"));
+		assert!(s.contains("OK resolve-assets mismatches_found"));
 		assert!(s.contains("Workspace.ChairTemplate.SurfaceAppearance.ColorMap: rbxassetid://11111 -> rbxassetid://22222"));
+
+		let err_val = json!({
+			"ok": false,
+			"errorCode": "RESOLVE_ASSETS_TIMEOUT",
+			"error": "Timed out waiting for Studio"
+		});
+		let err_txt = compact_resolve_assets_response(err_val);
+		assert!(err_txt.as_str().unwrap().contains("ERR"));
 	}
 }

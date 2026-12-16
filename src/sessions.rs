@@ -358,3 +358,79 @@ fn generate_id(sessions: &Sessions) -> String {
 		index += 1;
 	}
 }
+
+/// Persisted configuration of the last real (non-`--live`) daemon launch so
+/// any MCP tool can auto-recover the exact `--workspace` / `--scripts-only`
+/// daemon after a reboot or daemon crash.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LastDaemonConfig {
+	/// `"workspace"`, `"project"`, or `"multi"`
+	pub mode: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub workspace: Option<PathBuf>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub project: Option<PathBuf>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub multi: Vec<PathBuf>,
+	#[serde(default = "default_scripts_only")]
+	pub scripts_only: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub host: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub port: Option<u16>,
+	#[serde(default)]
+	pub no_validate: bool,
+}
+
+fn default_scripts_only() -> bool {
+	true
+}
+
+pub fn last_daemon_file() -> Result<PathBuf> {
+	Ok(util::get_data_dir()?.join("last_daemon.json"))
+}
+
+pub fn save_last_daemon(cfg: &LastDaemonConfig) -> Result<()> {
+	let path = last_daemon_file()?;
+	if let Some(parent) = path.parent() {
+		fs::create_dir_all(parent)?;
+	}
+	let json = serde_json::to_string_pretty(cfg)? + "\n";
+	let tmp = path.with_extension("json.tmp");
+	fs::write(&tmp, json)?;
+	let _ = fs::rename(&tmp, &path).or_else(|_| {
+		let res = fs::copy(&tmp, &path).map(|_| ());
+		let _ = fs::remove_file(&tmp);
+		res
+	});
+	Ok(())
+}
+
+pub fn load_last_daemon() -> Option<LastDaemonConfig> {
+	let path = last_daemon_file().ok()?;
+	let raw = fs::read_to_string(path).ok()?;
+	serde_json::from_str::<LastDaemonConfig>(&raw).ok()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn last_daemon_config_roundtrip() {
+		let cfg = LastDaemonConfig {
+			mode: String::from("workspace"),
+			workspace: Some(PathBuf::from("C:/Games/games")),
+			project: None,
+			multi: Vec::new(),
+			scripts_only: true,
+			host: Some(String::from("localhost")),
+			port: Some(8000),
+			no_validate: false,
+		};
+		let raw = serde_json::to_string(&cfg).unwrap();
+		let parsed: LastDaemonConfig = serde_json::from_str(&raw).unwrap();
+		assert_eq!(parsed, cfg);
+	}
+}

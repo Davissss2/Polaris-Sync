@@ -51,8 +51,7 @@ function Client:subscribe(role: string?, teamCreate: boolean?): Promise.Promise
 	Log.trace("Client request: subscribe")
 
 	local url = self:getUrl("subscribe")
-
-	return Http.post(url, {
+	local body: { [string]: any } = {
 		clientId = self.clientId,
 		name = self.placeName,
 		-- The server refuses a project bound to another place, so the mistake
@@ -60,8 +59,12 @@ function Client:subscribe(role: string?, teamCreate: boolean?): Promise.Promise
 		placeId = game.PlaceId,
 		gameId = game.GameId,
 		role = role or "edit",
-		teamCreate = teamCreate == true,
-	}, 4)
+	}
+	if type(teamCreate) == "boolean" then
+		body.teamCreate = teamCreate
+	end
+
+	return Http.post(url, body, 6)
 		:andThen(function()
 			self.isSubscribed = true
 		end)
@@ -228,17 +231,20 @@ function Client:sendSnapshotResult(requestId: string, ok: boolean, snapshot: any
 	})
 end
 
-function Client:sendHeartbeat(mode: string, inPlaytest: boolean, teamCreate: boolean): Promise.Promise
+function Client:sendHeartbeat(mode: string, inPlaytest: boolean, teamCreate: boolean?): Promise.Promise
 	local url = self:getUrl("heartbeat")
-
-	return Http.postJson(url, {
+	local body: { [string]: any } = {
 		clientId = self.clientId,
 		mode = mode,
 		inPlaytest = inPlaytest,
-		teamCreate = teamCreate,
 		placeId = game.PlaceId,
 		gameId = game.GameId,
-	}, 4)
+	}
+	if type(teamCreate) == "boolean" then
+		body.teamCreate = teamCreate
+	end
+
+	return Http.postJson(url, body, 5)
 end
 
 function Client:sendPlaytestLogs(role: string, entries: { { [string]: any } }, clearFirst: boolean?): Promise.Promise

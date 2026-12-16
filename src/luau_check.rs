@@ -1559,11 +1559,18 @@ pub fn lint_luau_source_with_role(
 /// - `:InvokeClient(` (server can hang indefinitely if a client disconnects/exploits)
 /// - `Lighting.Technology = ...` (script-not-writable at runtime; throws security error)
 /// - Legacy `wait(`, `spawn(`, `delay(` (prefer `task.wait`, `task.spawn`, `task.delay`)
+/// - 2026 rules:
+///   - `UIGradient` parented directly onto a `TextButton` (darkens/multiplies button text)
+///   - `Motor6D`-only rig code without `AnimationConstraint` support
+///   - `Instance.new("SurfaceAppearance")` inside loops (HTTP 429 / asset gen storm; `:Clone()` a template)
+///   - `BillboardGui` created over NPCs (clutter/z-fighting/draw-calls; use `ProximityPrompt` or HUD)
 pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 	let mut traps = Vec::new();
 	let mut clean_lines: Vec<(usize, String)> = Vec::new();
 	let mut in_block_comment = false;
 	let mut has_is_studio_guard = false;
+	let mut has_animation_constraint = false;
+	let mut has_npc_context = false;
 
 	for (idx, raw_line) in source.lines().enumerate() {
 		let line_no = idx + 1;
@@ -1593,10 +1600,61 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		if code_part.contains("IsStudio(") {
 			has_is_studio_guard = true;
 		}
+		if code_part.contains("AnimationConstraint") {
+			has_animation_constraint = true;
+		}
+		let low = code_part.to_ascii_lowercase();
+		if low.contains("npc")
+			|| low.contains("enemy")
+			|| low.contains("mob")
+			|| low.contains("boss")
+			|| low.contains("shopkeeper")
+			|| low.contains("questgiver")
+			|| low.contains("humanoidrootpart")
+			|| (low.contains("humanoid") && (low.contains("head") || low.contains("rig") || low.contains("model")))
+		{
+			has_npc_context = true;
+		}
 		clean_lines.push((line_no, code_part.to_owned()));
 	}
 
+	if let Some(f) = file {
+		let fl = f.to_ascii_lowercase();
+		if fl.contains("npc") || fl.contains("enemy") || fl.contains("mob") || fl.contains("boss") {
+			has_npc_context = true;
+		}
+	}
+
+	let extract_assigned_ident = |code: &str, needle: &str| -> Option<String> {
+		let eq_pos = code.find('=')?;
+		let needle_pos = code.find(needle)?;
+		if needle_pos < eq_pos {
+			return None;
+		}
+		let lhs = code[..eq_pos].trim();
+		let lhs = lhs.strip_prefix("local ").unwrap_or(lhs).trim();
+		// Strip optional Luau type annotation `foo: TextButton`
+		let ident = lhs.split(':').next().unwrap_or(lhs).trim();
+		if !ident.is_empty()
+			&& ident
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+		{
+			Some(ident.to_owned())
+		} else {
+			None
+		}
+	};
+
+	let mut text_button_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+	let mut ui_gradient_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+	// Track block stack to know accurately if we are inside a `for`/`while`/`repeat` loop
+	let mut block_stack: Vec<bool> = Vec::new(); // true = loop block, false = non-loop block
+	let mut motor6d_flagged = false;
+
 	for (line_no, code_part) in &clean_lines {
+		let trimmed = code_part.trim();
+
 		// 1. GetDataStore / GetOrderedDataStore without RunService:IsStudio() guard
 		if !has_is_studio_guard
 			&& (code_part.contains("GetDataStore(") || code_part.contains("GetOrderedDataStore("))
@@ -1651,6 +1709,143 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 					message: format!("Legacy '{legacy}()' is deprecated and throttled; replace with '{modern}()'"),
 				});
 			}
+		}
+
+		// 5. (2026) Direct UIGradient parented onto a TextButton
+		if code_part.contains("Instance.new(\"TextButton\"") || code_part.contains("Instance.new('TextButton'") {
+			if let Some(ident) = extract_assigned_ident(code_part, "Instance.new(") {
+				text_button_vars.insert(ident);
+			}
+		}
+		if code_part.contains("Instance.new(\"UIGradient\"") || code_part.contains("Instance.new('UIGradient'") {
+			if let Some(ident) = extract_assigned_ident(code_part, "Instance.new(") {
+				ui_gradient_vars.insert(ident);
+			}
+			// Check 2-arg form: Instance.new("UIGradient", textBtn)
+			if let Some(pos) = code_part.find("UIGradient") {
+				let after = &code_part[pos + "UIGradient".len()..];
+				if let Some(comma) = after.find(',') {
+					let arg2 = after[comma + 1..]
+						.split(')')
+						.next()
+						.unwrap_or("")
+						.trim();
+					if text_button_vars.contains(arg2) {
+						traps.push(LintWarning {
+							file: file.map(str::to_owned),
+							line: *line_no,
+							rule: String::from("trap-uigradient-on-textbutton"),
+							message: format!(
+								"UIGradient parented directly to TextButton '{arg2}' multiplies and darkens button TextColor3; apply UIGradient to a child background Frame instead"
+							),
+						});
+					}
+				}
+			}
+		}
+		if let Some(pos) = code_part.find(".Parent") {
+			let after = code_part[pos + ".Parent".len()..].trim_start();
+			if let Some(rest) = after.strip_prefix('=') {
+				if !rest.starts_with('=') {
+					let lhs = code_part[..pos].trim();
+					let rhs = rest.trim().trim_end_matches(';').trim();
+					if ui_gradient_vars.contains(lhs) && text_button_vars.contains(rhs) {
+						traps.push(LintWarning {
+							file: file.map(str::to_owned),
+							line: *line_no,
+							rule: String::from("trap-uigradient-on-textbutton"),
+							message: format!(
+								"UIGradient '{lhs}' parented directly to TextButton '{rhs}' multiplies and darkens button TextColor3; apply UIGradient to a child background Frame instead"
+							),
+						});
+					}
+				}
+			}
+		}
+
+		// 6. (2026) Motor6D-only rig code without AnimationConstraint support
+		if !motor6d_flagged && !has_animation_constraint && code_part.contains("Motor6D") {
+			motor6d_flagged = true;
+			traps.push(LintWarning {
+				file: file.map(str::to_owned),
+				line: *line_no,
+				rule: String::from("trap-motor6d-no-animconstraint"),
+				message: String::from(
+					"Motor6D referenced without AnimationConstraint fallback; modern Roblox rigs migrate joints to AnimationConstraint",
+				),
+			});
+		}
+
+		// 7. (2026) Instance.new("SurfaceAppearance") inside a loop (HTTP 429 / engine asset storm)
+		let in_loop = block_stack.iter().any(|&is_loop| is_loop);
+		if in_loop
+			&& (code_part.contains("Instance.new(\"SurfaceAppearance\"")
+				|| code_part.contains("Instance.new('SurfaceAppearance'"))
+		{
+			traps.push(LintWarning {
+				file: file.map(str::to_owned),
+				line: *line_no,
+				rule: String::from("trap-surfaceappearance-in-loop"),
+				message: String::from(
+					"Instance.new(\"SurfaceAppearance\") inside a loop triggers HTTP 429 / texture generation storms; create one template outside the loop and :Clone() it",
+				),
+			});
+		}
+
+		// 8. (2026) BillboardGui over NPCs
+		if (code_part.contains("Instance.new(\"BillboardGui\"")
+			|| code_part.contains("Instance.new('BillboardGui'"))
+			&& (has_npc_context || code_part.contains(".Head") || code_part.contains("HumanoidRootPart"))
+		{
+			traps.push(LintWarning {
+				file: file.map(str::to_owned),
+				line: *line_no,
+				rule: String::from("trap-billboardgui-on-npc"),
+				message: String::from(
+					"BillboardGui on NPCs adds draw-call overhead and visual clutter/z-fighting; prefer ProximityPrompt or a pooled screen-space indicator",
+				),
+			});
+		}
+
+		// Update simple line-based Luau block/loop stack after scanning line statements
+		let words: Vec<&str> = trimmed
+			.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+			.filter(|w| !w.is_empty())
+			.collect();
+		let mut i = 0;
+		while i < words.len() {
+			match words[i] {
+				"for" | "while" => {
+					// Count as loop if `do` appears on this line (or multiline header)
+					if words[i + 1..].contains(&"do") || i == 0 {
+						block_stack.push(true);
+					}
+				}
+				"repeat" => {
+					block_stack.push(true);
+				}
+				"function" => {
+					block_stack.push(false);
+				}
+				"if" => {
+					// Only count block `if ... then`, not inline ternary `if a then b else c`
+					let has_else_expr = words[i + 1..].contains(&"else") && !words[i + 1..].contains(&"end");
+					if words[i + 1..].contains(&"then") && !has_else_expr {
+						block_stack.push(false);
+					}
+				}
+				"do" => {
+					// Standalone `do` block (not preceded by `for`/`while` on same line)
+					if i == 0 {
+						block_stack.push(false);
+					}
+				}
+				"end" | "until" => {
+					let _ = block_stack.pop();
+				}
+				_ => {}
+			}
+			i += 1;
 		}
 	}
 
@@ -1944,5 +2139,53 @@ end
 "#;
 		let safe_traps = lint_roblox_traps(safe, Some("src/Server/Safe.server.luau"));
 		assert!(safe_traps.is_empty(), "expected 0 traps, got: {safe_traps:?}");
+	}
+
+	#[test]
+	fn lint_roblox_traps_2026_rules_detect_and_allow_safe_patterns() {
+		let bad = r#"
+local playBtn = Instance.new("TextButton")
+local grad = Instance.new("UIGradient")
+grad.Parent = playBtn
+local motor = rig:FindFirstChildOfClass("Motor6D")
+for _, part in ipairs(parts) do
+	local sa = Instance.new("SurfaceAppearance")
+	sa.Parent = part
+end
+local npcHead = npcModel:FindFirstChild("Head")
+local tag = Instance.new("BillboardGui")
+tag.Adornee = npcHead
+"#;
+		let traps = lint_roblox_traps(bad, Some("src/Client/HudAndNpc.client.luau"));
+		assert!(
+			traps.iter().any(|t| t.rule == "trap-uigradient-on-textbutton"),
+			"missing uigradient trap: {traps:?}"
+		);
+		assert!(
+			traps.iter().any(|t| t.rule == "trap-motor6d-no-animconstraint"),
+			"missing motor6d trap: {traps:?}"
+		);
+		assert!(
+			traps.iter().any(|t| t.rule == "trap-surfaceappearance-in-loop"),
+			"missing surfaceappearance loop trap: {traps:?}"
+		);
+		assert!(
+			traps.iter().any(|t| t.rule == "trap-billboardgui-on-npc"),
+			"missing billboardgui npc trap: {traps:?}"
+		);
+
+		let good = r#"
+local bgFrame = Instance.new("Frame")
+local grad = Instance.new("UIGradient")
+grad.Parent = bgFrame
+local joint = rig:FindFirstChildOfClass("AnimationConstraint") or rig:FindFirstChildOfClass("Motor6D")
+local saTemplate = Instance.new("SurfaceAppearance")
+for _, part in ipairs(parts) do
+	local sa = saTemplate:Clone()
+	sa.Parent = part
+end
+"#;
+		let good_traps = lint_roblox_traps(good, Some("src/Client/Clean.client.luau"));
+		assert!(good_traps.is_empty(), "expected 0 traps, got: {good_traps:?}");
 	}
 }

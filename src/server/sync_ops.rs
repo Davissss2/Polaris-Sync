@@ -34,10 +34,10 @@ use crate::{
 	},
 	luau_check::{self, SyntaxIssue},
 	server::{
-		self, Auth, CompileCheckRequest, DiagnoseRequest, DiffRequest, GetLogsRequest, InspectFileRequest,
-		InspectInstanceRequest, PullInstanceRequest, PullRequest, PushInstanceRequest, ResolveAssetsRequest, Router,
-		SavePlaceRequest, SearchRequest, SetPropsRequest, SmokeProbeRequest, SyncAckRequest, SyncChanges, TreeRequest,
-		VerifySyncRequest,
+		self, AabbOverlapRequest, Auth, CompileCheckRequest, DiagnoseRequest, DiffRequest, GetLogsRequest,
+		InspectFileRequest, InspectInstanceRequest, InstallMeshRequest, PullInstanceRequest, PullRequest,
+		PushInstanceRequest, RaycastAuditRequest, ResolveAssetsRequest, Router, SavePlaceRequest, SearchRequest,
+		SetPropsRequest, SmokeProbeRequest, SyncAckRequest, SyncChanges, TreeRequest, VerifySyncRequest,
 	},
 	util,
 };
@@ -1487,15 +1487,23 @@ pub async fn heartbeat(
 	}
 
 	core.queue().touch(body.client_id);
-	if let Some(in_playtest) = body.in_playtest {
-		core.queue().set_playtest(body.client_id, in_playtest);
-		if !in_playtest {
+	let role = core.queue().listener_role(body.client_id);
+	let is_play_bridge = matches!(role.as_deref(), Some("server") | Some("client"));
+	if is_play_bridge {
+		core.queue().set_playtest(body.client_id, true);
+		core.queue().set_all_edit_playtest(true);
+		core.note_studio_info(place_id, game_id, Some("play"), body.team_create);
+	} else {
+		if let Some(in_playtest) = body.in_playtest {
+			core.queue().set_playtest(body.client_id, in_playtest);
+			if !in_playtest {
+				core.queue().set_all_edit_playtest(false);
+			}
+		} else if body.mode.as_deref() == Some("edit") {
 			core.queue().set_all_edit_playtest(false);
 		}
-	} else if body.mode.as_deref() == Some("edit") {
-		core.queue().set_all_edit_playtest(false);
+		core.note_studio_info(place_id, game_id, body.mode.as_deref(), body.team_create);
 	}
-	core.note_studio_info(place_id, game_id, body.mode.as_deref(), body.team_create);
 
 	HttpResponse::Ok().finish()
 }
@@ -2336,6 +2344,10 @@ pub async fn ingest_playtest_logs(
 		Ok(core) => core,
 		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
 	};
+
+	if let Some(cid) = body.client_id {
+		core.queue().touch(cid);
+	}
 
 	let role = if body.role.is_empty() {
 		"playtest"
@@ -3574,6 +3586,329 @@ pub async fn studio_resolve_assets(
 		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
 			"ok": false,
 			"errorCode": "RESOLVE_ASSETS_TIMEOUT",
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallMeshBody {
+	mesh_id: String,
+	#[serde(default)]
+	parent: Option<String>,
+	#[serde(default)]
+	name: Option<String>,
+	#[serde(default)]
+	position: Option<Vec<f64>>,
+	#[serde(default)]
+	rotation: Option<Vec<f64>>,
+	#[serde(default)]
+	size: Option<Vec<f64>>,
+	#[serde(default)]
+	scale: Option<f64>,
+	#[serde(default)]
+	anchored: Option<bool>,
+	#[serde(default)]
+	can_collide: Option<bool>,
+	#[serde(default)]
+	collision_fidelity: Option<String>,
+	#[serde(default)]
+	render_fidelity: Option<String>,
+	#[serde(default)]
+	surface_appearance_template: Option<String>,
+	#[serde(default)]
+	pbr: Option<serde_json::Value>,
+	#[serde(default)]
+	placements: Option<Vec<serde_json::Value>>,
+	#[serde(default)]
+	replace: bool,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/install-mesh")]
+pub async fn studio_install_mesh(
+	http_request: HttpRequest,
+	body: web::Json<InstallMeshBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		InstallMeshRequest {
+			request_id: request_id.clone(),
+			mesh_id: body.mesh_id.clone(),
+			parent: body.parent.clone(),
+			name: body.name.clone(),
+			position: body.position.clone(),
+			rotation: body.rotation.clone(),
+			size: body.size.clone(),
+			scale: body.scale,
+			anchored: body.anchored,
+			can_collide: body.can_collide,
+			collision_fidelity: body.collision_fidelity.clone(),
+			render_fidelity: body.render_fidelity.clone(),
+			surface_appearance_template: body.surface_appearance_template.clone(),
+			pbr: body.pbr.clone(),
+			placements: body.placements.clone(),
+			replace: body.replace,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(2000, 120_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "INSTALL_MESH_TIMEOUT",
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RaycastAuditBody {
+	#[serde(default)]
+	path: Option<String>,
+	#[serde(default)]
+	min_x: Option<f64>,
+	#[serde(default)]
+	max_x: Option<f64>,
+	#[serde(default)]
+	min_z: Option<f64>,
+	#[serde(default)]
+	max_z: Option<f64>,
+	#[serde(default)]
+	start_y: Option<f64>,
+	#[serde(default)]
+	ray_length: Option<f64>,
+	#[serde(default)]
+	step: Option<f64>,
+	#[serde(default)]
+	max_samples: Option<usize>,
+	#[serde(default)]
+	filter_path: Option<String>,
+	#[serde(default)]
+	ignore_paths: Option<Vec<String>>,
+	#[serde(default)]
+	ignore_water: bool,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/raycast-audit")]
+pub async fn studio_raycast_audit(
+	http_request: HttpRequest,
+	body: web::Json<RaycastAuditBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		RaycastAuditRequest {
+			request_id: request_id.clone(),
+			path: body.path.clone(),
+			min_x: body.min_x,
+			max_x: body.max_x,
+			min_z: body.min_z,
+			max_z: body.max_z,
+			start_y: body.start_y,
+			ray_length: body.ray_length,
+			step: body.step,
+			max_samples: body.max_samples,
+			filter_path: body.filter_path.clone(),
+			ignore_paths: body.ignore_paths.clone(),
+			ignore_water: body.ignore_water,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(2000, 120_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "RAYCAST_AUDIT_TIMEOUT",
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AabbOverlapBody {
+	#[serde(default)]
+	path: Option<String>,
+	#[serde(default)]
+	mode: Option<String>,
+	#[serde(default)]
+	min_overlap: Option<f64>,
+	#[serde(default)]
+	max_pairs: Option<usize>,
+	#[serde(default)]
+	ignore_names: Option<Vec<String>>,
+	#[serde(default = "default_push_mode")]
+	exec_mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/aabb-overlap")]
+pub async fn studio_aabb_overlap(
+	http_request: HttpRequest,
+	body: web::Json<AabbOverlapBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.exec_mode.as_str() {
+		"edit" | "server" | "client" => body.exec_mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		AabbOverlapRequest {
+			request_id: request_id.clone(),
+			path: body.path.clone(),
+			mode: body.mode.clone(),
+			min_overlap: body.min_overlap,
+			max_pairs: body.max_pairs,
+			ignore_names: body.ignore_names.clone(),
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(2000, 120_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "AABB_OVERLAP_TIMEOUT",
 			"error": err.to_string(),
 		})),
 		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({

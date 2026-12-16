@@ -44,14 +44,26 @@ async fn main(
 	let place_id = request.place_id.filter(|&id| id != 0);
 	let game_id = request.game_id.filter(|&id| id != 0);
 
+	let is_play_bridge = request.role == "server" || request.role == "client";
 	let core = match router.resolve_with_name(&http_request, None, place_id, game_id, Some(&request.name)) {
 		Ok(core) => core,
-		Err(reason) => return HttpResponse::Conflict().body(reason),
+		Err(reason) => {
+			if is_play_bridge {
+				match router.resolve_active_studio_core() {
+					Some(core) => core,
+					None => return HttpResponse::Conflict().body(reason),
+				}
+			} else {
+				return HttpResponse::Conflict().body(reason);
+			}
+		}
 	};
 
 	// The plugin chooses what to apply, but a project that is bound to another
-	// place must never be served to this editor, not even by mistake
-	{
+	// place must never be served to this editor, not even by mistake.
+	// Playtest bridges already belong to the open Studio place and may report
+	// transient placeId=0 on Team Create Client startup, so only enforce on edit.
+	if !is_play_bridge {
 		let project = core.project();
 
 		if let Err(reason) = project.accepts_place(place_id, game_id) {
