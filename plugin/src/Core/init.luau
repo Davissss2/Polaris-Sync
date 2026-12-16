@@ -638,6 +638,10 @@ function Core:__startSyncLoop()
 				self:__handleSetPropsRequest(data)
 			elseif kind == "DiagnoseRequest" then
 				self:__handleDiagnoseRequest(data)
+			elseif kind == "SmokeProbeRequest" then
+				self:__handleSmokeProbeRequest(data)
+			elseif kind == "ResolveAssetsRequest" then
+				self:__handleResolveAssetsRequest(data)
 			elseif kind == "SyncAckRequest" then
 				if data.requestId then
 					local ackPayload: { [string]: any } = {
@@ -1338,7 +1342,15 @@ end
 
 function Core:__handleGetLogsRequest(data: Types.GetLogsRequest)
 	task.spawn(function()
-		local ok, payload = pcall(LogCapture.query, data.level, data.limit, data.contains, data.clear)
+		local ok, payload = pcall(
+			LogCapture.query,
+			data.level,
+			data.limit,
+			data.contains,
+			data.clear,
+			data.sinceTs,
+			data.includeHistory
+		)
 		if ok then
 			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
 		else
@@ -1372,6 +1384,28 @@ end
 function Core:__handleDiagnoseRequest(data: Types.DiagnoseRequest)
 	task.spawn(function()
 		local ok, payload = pcall(StudioQuery.diagnose, data)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleSmokeProbeRequest(data: Types.SmokeProbeRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.smokeProbe, data)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleResolveAssetsRequest(data: Types.ResolveAssetsRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.resolveAssets, data, true)
 		if ok then
 			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
 		else

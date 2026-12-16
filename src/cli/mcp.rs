@@ -9,16 +9,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
 	io::{self, BufRead, Write},
-	path::PathBuf,
-	sync::{Arc, Mutex},
+	path::{Path, PathBuf},
+	sync::{Arc, Mutex, OnceLock, RwLock},
 	thread,
 	time::{Duration, Instant},
 };
 
 use crate::{
 	cli::{
-		audit_assets, bind, check, client_util, consent, diff, exec, pull, pull_instance, push, push_instance, save,
-		serve, ship, smoke_play, snapshot, status, stop, sync_file,
+		audit_assets, bind, check, client_util, consent, diff, exec, pull, pull_instance, push, push_instance,
+		resolve_assets, save, serve, ship, smoke_play, snapshot, status, stop, sync_file,
 	},
 	config::Config,
 	ext::PathExt,
@@ -26,6 +26,55 @@ use crate::{
 	project::{self, Project},
 	server, sessions,
 };
+
+static MCP_WORKSPACE_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+fn workspace_root_cell() -> &'static RwLock<Option<PathBuf>> {
+	MCP_WORKSPACE_ROOT.get_or_init(|| RwLock::new(None))
+}
+
+fn parse_file_uri_to_path(uri: &str) -> Option<PathBuf> {
+	let raw = uri.strip_prefix("file://")?;
+	// Handle file:///C:/... on Windows as well as file:///home/... on Unix
+	let decoded = raw.replace("%20", " ");
+	#[cfg(target_os = "windows")]
+	{
+		let trimmed = decoded.trim_start_matches('/');
+		if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+			return Some(PathBuf::from(trimmed.replace('/', "\\")));
+		}
+	}
+	Some(PathBuf::from(decoded))
+}
+
+fn record_mcp_workspace_root(params: &Value) {
+	let candidate = params
+		.get("workspaceFolders")
+		.and_then(Value::as_array)
+		.and_then(|arr| arr.first())
+		.and_then(|f| f.get("uri"))
+		.and_then(Value::as_str)
+		.and_then(parse_file_uri_to_path)
+		.or_else(|| {
+			params
+				.get("rootUri")
+				.and_then(Value::as_str)
+				.and_then(parse_file_uri_to_path)
+		})
+		.or_else(|| params.get("rootPath").and_then(Value::as_str).map(PathBuf::from));
+
+	if let Some(path) = candidate {
+		if path.exists() {
+			if let Ok(mut guard) = workspace_root_cell().write() {
+				*guard = Some(path);
+			}
+		}
+	}
+}
+
+fn get_mcp_workspace_root() -> Option<PathBuf> {
+	workspace_root_cell().read().ok().and_then(|g| g.clone())
+}
 
 /// Start built-in Model Context Protocol (MCP) server over stdio
 #[derive(Parser)]
@@ -162,22 +211,25 @@ pub fn handle_rpc_request(
 	default_project: &mut Option<PathBuf>,
 ) -> RpcResponse {
 	match method {
-		"initialize" => RpcResponse {
-			jsonrpc: "2.0",
-			id,
-			result: Some(json!({
-				"protocolVersion": "2024-11-05",
-				"capabilities": {
-					"tools": {}
-				},
-				"serverInfo": {
-					"name": "polaris",
-					"version": env!("CARGO_PKG_VERSION")
-				},
-				"instructions": "Polaris syncs local Roblox projects with live Studio (and auto-starts a zero-config live bridge for any open Studio place even without default.project.json). Start with `polaris_diagnose(scope='all')` for 1-shot health/UI/perf/remotes/errors, or `polaris_batch` to bundle multiple reads in 1 call. Prefer polaris_tree, polaris_inspect (supports batch `paths`, `@selection`, and `aroundLine`), polaris_search, polaris_set_props (supports nested `children` in `create`, plus `select`/`focus`), polaris_logs (stack traces + local file hints + `mode='lastPlaytest'`), and polaris_project_map over polaris_exec. All tools return compact plain text by default (`compact=false` for raw JSON)."
-			})),
-			error: None,
-		},
+		"initialize" => {
+			record_mcp_workspace_root(params);
+			RpcResponse {
+				jsonrpc: "2.0",
+				id,
+				result: Some(json!({
+					"protocolVersion": "2024-11-05",
+					"capabilities": {
+						"tools": {}
+					},
+					"serverInfo": {
+						"name": "polaris",
+						"version": env!("CARGO_PKG_VERSION")
+					},
+					"instructions": "Polaris syncs local Roblox projects with live Studio (auto-detecting `games/` workspaces with `--scripts-only` by default, or falling back to a zero-config live bridge). Start with `polaris_diagnose(scope='all')` for 1-shot health/UI/perf/remotes/errors, or `polaris_batch` to bundle multiple reads in 1 call. Use `polaris_resolve_assets` to validate/resolve DecalId -> ImageId on SurfaceAppearance and ImageLabel before Play. Prefer polaris_tree, polaris_inspect, polaris_search, polaris_set_props, polaris_logs, and polaris_project_map over polaris_exec. All tools return compact plain text by default (`compact=false` for raw JSON)."
+				})),
+				error: None,
+			}
+		}
 		"ping" => RpcResponse {
 			jsonrpc: "2.0",
 			id,
@@ -310,6 +362,136 @@ fn find_connected_fallback_target() -> Option<(client_util::TargetSession, Optio
 	}
 }
 
+/// Auto-detects a multi-game `games/` workspace directory (or `POLARIS_WORKSPACE` env var)
+/// containing one or more Roblox projects so `polaris_status(autoStart=true)` serves the real
+/// workspace with `--scripts-only` instead of falling back to `liveOnly`.
+pub(crate) fn detect_workspace_games_dir(hint: Option<&Path>) -> Option<PathBuf> {
+	if let Ok(env_ws) = std::env::var("POLARIS_WORKSPACE") {
+		let trimmed = env_ws.trim();
+		if !trimmed.is_empty() {
+			let p = PathBuf::from(trimmed);
+			if p.is_dir() && server::router::discover_workspace_projects(&p).is_ok_and(|v| !v.is_empty()) {
+				return Some(p);
+			}
+		}
+	}
+
+	let mut roots: Vec<PathBuf> = Vec::new();
+	if let Some(h) = hint {
+		if h.is_file() {
+			if let Some(parent) = h.parent() {
+				roots.push(parent.to_path_buf());
+			}
+		} else if h.is_dir() {
+			roots.push(h.to_path_buf());
+		}
+	}
+	if let Some(mcp_root) = get_mcp_workspace_root() {
+		if !roots.contains(&mcp_root) {
+			roots.push(mcp_root);
+		}
+	}
+	if let Ok(cwd) = std::env::current_dir() {
+		if !roots.contains(&cwd) {
+			roots.push(cwd);
+		}
+	}
+
+	for root in roots {
+		let mut cursor = Some(root.as_path());
+		for _depth in 0..=3 {
+			let Some(dir) = cursor else {
+				break;
+			};
+			let games_sub = dir.join("games");
+			if games_sub.is_dir()
+				&& server::router::discover_workspace_projects(&games_sub).is_ok_and(|v| !v.is_empty())
+			{
+				return Some(games_sub);
+			}
+			if dir
+				.file_name()
+				.and_then(|n| n.to_str())
+				.is_some_and(|n| n.eq_ignore_ascii_case("games"))
+				&& server::router::discover_workspace_projects(dir).is_ok_and(|v| !v.is_empty())
+			{
+				return Some(dir.to_path_buf());
+			}
+			cursor = dir.parent();
+		}
+	}
+
+	None
+}
+
+fn ensure_workspace_bridge_running(workspace_dir: &Path, scripts_only: bool) -> Result<client_util::TargetSession> {
+	// Reuse an already-running healthy non-live daemon if it already serves projects from this workspace
+	let canon_ws = workspace_dir.canonicalize().unwrap_or_else(|_| workspace_dir.to_path_buf());
+	if let Ok(all) = sessions::get_all() {
+		for (id, s) in all {
+			if !crate::util::process_exists(s.pid) {
+				continue;
+			}
+			let serves_ws = s.projects.iter().any(|p| {
+				p.canonicalize()
+					.unwrap_or_else(|_| p.clone())
+					.starts_with(&canon_ws)
+			});
+			if !serves_ws {
+				continue;
+			}
+			if let Some(addr) = s.get_address() {
+				let target = client_util::TargetSession {
+					address: addr,
+					project_header: None,
+					session_id: Some(id),
+					pid: Some(s.pid),
+				};
+				if client_util::fetch_daemon_status(&target).is_some() {
+					return Ok(target);
+				}
+			}
+		}
+	}
+
+	let config = Config::new();
+	let host = config.host.clone();
+	let port = server::get_free_port(&host, config.port);
+	serve::spawn_detached_workspace(workspace_dir, Some(&host), Some(port), scripts_only, false, false)?;
+
+	let target = client_util::TargetSession {
+		address: server::format_address(&host, port),
+		project_header: None,
+		session_id: Some(String::from("workspace")),
+		pid: None,
+	};
+
+	let deadline = Instant::now() + Duration::from_millis(6500);
+	let mut daemon_ready_at: Option<Instant> = None;
+	while Instant::now() < deadline {
+		if let Some(st) = client_util::fetch_daemon_status(&target) {
+			if !st.clients.is_empty() {
+				return Ok(target);
+			}
+			let ready = *daemon_ready_at.get_or_insert_with(Instant::now);
+			if ready.elapsed() >= Duration::from_millis(3500) {
+				return Ok(target);
+			}
+		}
+		thread::sleep(Duration::from_millis(150));
+	}
+
+	if client_util::fetch_daemon_status(&target).is_some() {
+		return Ok(target);
+	}
+
+	anyhow::bail!(
+		"Started workspace daemon for {} on {}, but it did not respond in time.",
+		workspace_dir.display(),
+		target.address
+	)
+}
+
 fn ensure_live_bridge_running() -> Result<client_util::TargetSession> {
 	// Reuse an already-running healthy live/project daemon if present
 	if let Ok(all) = sessions::get_all() {
@@ -369,17 +551,24 @@ fn ensure_live_bridge_running() -> Result<client_util::TargetSession> {
 	)
 }
 
-fn resolve_target_or_autostart(
+fn resolve_target_or_autostart_with_options(
 	project: Option<PathBuf>,
 	session: Option<String>,
 	host: Option<String>,
 	port: Option<u16>,
 	auto_start: bool,
+	workspace_override: Option<PathBuf>,
+	scripts_only_default: bool,
 	default_project: &mut Option<PathBuf>,
 ) -> Result<client_util::TargetSession> {
 	// If no explicit target was supplied and no project is latched yet, prefer
 	// the single live Studio-connected daemon automatically.
-	if project.is_none() && session.is_none() && host.is_none() && port.is_none() {
+	if project.is_none()
+		&& workspace_override.is_none()
+		&& session.is_none()
+		&& host.is_none()
+		&& port.is_none()
+	{
 		if let Some((target, proj_path)) = find_connected_fallback_target() {
 			if default_project.is_none() {
 				if let Some(p) = proj_path {
@@ -392,6 +581,13 @@ fn resolve_target_or_autostart(
 		}
 	}
 
+	// Explicit workspace directory passed (e.g. `polaris_status(workspace="games")`)
+	if let Some(ref ws_dir) = workspace_override {
+		if auto_start && ws_dir.is_dir() {
+			return ensure_workspace_bridge_running(ws_dir, scripts_only_default);
+		}
+	}
+
 	let project_path = client_util::resolve_optional_project(project.clone());
 	match client_util::resolve_target(project_path.as_deref(), session.clone(), host.clone(), port) {
 		Ok(target) => Ok(target),
@@ -399,11 +595,17 @@ fn resolve_target_or_autostart(
 			if auto_start && session.is_none() && host.is_none() && port.is_none() {
 				if let Some(proj) = project_path.or(project) {
 					if proj.exists() {
+						// If caller passed a workspace root / `games/` folder without direct default.project.json
+						if proj.is_dir() && !proj.join("default.project.json").is_file() {
+							if let Some(ws_dir) = detect_workspace_games_dir(Some(&proj)) {
+								return ensure_workspace_bridge_running(&ws_dir, scripts_only_default);
+							}
+						}
 						let _ = switch_project(
 							proj.clone(),
 							None,
 							None,
-							None,
+							Some(scripts_only_default),
 							false,
 							false,
 							false,
@@ -418,12 +620,36 @@ fn resolve_target_or_autostart(
 						return client_util::resolve_target(refreshed.as_deref(), None, None, None);
 					}
 				}
-				// Zero-config fallback: open Studio place with no default.project.json on disk
+				// Auto-detect `games/` workspace before falling back to `liveOnly`!
+				if let Some(games_dir) = detect_workspace_games_dir(default_project.as_deref()) {
+					return ensure_workspace_bridge_running(&games_dir, scripts_only_default);
+				}
+				// Zero-config fallback: open Studio place with no local projects or `games/` workspace on disk
 				return ensure_live_bridge_running();
 			}
 			Err(err)
 		}
 	}
+}
+
+fn resolve_target_or_autostart(
+	project: Option<PathBuf>,
+	session: Option<String>,
+	host: Option<String>,
+	port: Option<u16>,
+	auto_start: bool,
+	default_project: &mut Option<PathBuf>,
+) -> Result<client_util::TargetSession> {
+	resolve_target_or_autostart_with_options(
+		project,
+		session,
+		host,
+		port,
+		auto_start,
+		None,
+		true,
+		default_project,
+	)
 }
 
 fn format_error_with_hints(val: &Value) -> String {
@@ -1311,6 +1537,7 @@ fn compact_audit_assets_response(val: Value) -> Value {
 			let msg = issue.get("message").and_then(Value::as_str).unwrap_or("");
 			let loc = issue
 				.get("file")
+				.or_else(|| issue.get("instancePath"))
 				.or_else(|| issue.get("path"))
 				.and_then(Value::as_str)
 				.unwrap_or("?");
@@ -1346,6 +1573,60 @@ fn compact_audit_assets_response(val: Value) -> Value {
 			}
 		}
 	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_resolve_assets_response(val: Value) -> Value {
+	if val.get("error").is_some() {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+	let scanned = val.get("scannedInstances").and_then(Value::as_u64).unwrap_or(0);
+	let refs = val.get("scannedReferences").and_then(Value::as_u64).unwrap_or(0);
+	let uniq = val.get("uniqueAssetCount").and_then(Value::as_u64).unwrap_or(0);
+	let decals = val.get("decalCount").and_then(Value::as_u64).unwrap_or(0);
+	let mismatches = val.get("mismatchCount").and_then(Value::as_u64).unwrap_or(0);
+	let fixed = val.get("fixedCount").and_then(Value::as_u64).unwrap_or(0);
+
+	let mut lines = vec![format!(
+		"{} resolve-assets scanned={scanned} refs={refs} unique={uniq} decals={decals} mismatches={mismatches} fixed={fixed}",
+		if ok { "OK" } else { "ERR" }
+	)];
+
+	if let Some(issues) = val.get("issues").and_then(Value::as_array) {
+		for issue in issues.iter().take(40) {
+			let kind = issue.get("kind").and_then(Value::as_str).unwrap_or("?");
+			let path = issue.get("path").and_then(Value::as_str).unwrap_or("?");
+			let prop = issue.get("property").and_then(Value::as_str).unwrap_or("?");
+			let cur = issue.get("assetUrl").and_then(Value::as_str).unwrap_or("?");
+			let fixed_tag = if issue.get("fixed").and_then(Value::as_bool) == Some(true) {
+				" [FIXED]"
+			} else {
+				""
+			};
+			if let Some(res_url) = issue.get("resolvedImageUrl").and_then(Value::as_str) {
+				lines.push(format!("  [{kind}] {path}.{prop}: {cur} -> {res_url}{fixed_tag}"));
+			} else {
+				let msg = issue.get("message").and_then(Value::as_str).unwrap_or("");
+				lines.push(format!("  [{kind}] {path}.{prop}: {msg}"));
+			}
+		}
+	}
+
+	if let Some(resolved_ids) = val.get("resolvedIds").and_then(Value::as_array) {
+		for item in resolved_ids.iter().take(40) {
+			let cur = item.get("assetUrl").and_then(Value::as_str).unwrap_or("?");
+			let tname = item.get("assetTypeName").and_then(Value::as_str).unwrap_or("?");
+			if let Some(img) = item.get("resolvedImageUrl").and_then(Value::as_str) {
+				lines.push(format!("  [id] {cur} ({tname}) -> {img}"));
+			} else if let Some(err) = item.get("error").and_then(Value::as_str) {
+				lines.push(format!("  [id] {cur}: ERR {err}"));
+			} else {
+				lines.push(format!("  [id] {cur} ({tname}) ok"));
+			}
+		}
+	}
+
 	Value::String(lines.join("\n"))
 }
 
@@ -1677,10 +1958,19 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let mut eff_session = session.clone();
 			let mut eff_host = host.clone();
 			let mut eff_port = port;
+			let workspace_arg = opt_str(args, "workspace").map(PathBuf::from);
+			let scripts_only_default = opt_bool(args, "scriptsOnly").unwrap_or(true);
 			if eff_session.is_none() && eff_host.is_none() && eff_port.is_none() {
-				if let Ok(target) =
-					resolve_target_or_autostart(eff_project.clone(), None, None, None, auto_start, default_project)
-				{
+				if let Ok(target) = resolve_target_or_autostart_with_options(
+					eff_project.clone(),
+					None,
+					None,
+					None,
+					auto_start,
+					workspace_arg,
+					scripts_only_default,
+					default_project,
+				) {
 					if eff_project.is_none() {
 						eff_project = default_project.clone();
 					}
@@ -2160,6 +2450,34 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			};
 			Ok((final_val, !ok))
 		}
+		"polaris_resolve_assets" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let path = opt_str(args, "path");
+			let fix = opt_bool(args, "fix").unwrap_or(false);
+			let check_all = opt_bool(args, "checkAll").unwrap_or(false);
+			let timeout_ms = opt_timeout_ms(args, 30);
+			let ids: Vec<u64> = args
+				.get("ids")
+				.and_then(Value::as_array)
+				.map(|arr| {
+					arr.iter()
+						.filter_map(|v| {
+							v.as_u64()
+								.filter(|&n| n > 0)
+								.or_else(|| v.as_str().and_then(resolve_assets::parse_id_arg))
+						})
+						.collect()
+				})
+				.unwrap_or_default();
+			let raw = resolve_assets::run_resolve_assets(&target, path.as_deref(), &ids, fix, check_all, timeout_ms)?;
+			let ok = raw.get("ok").and_then(Value::as_bool).unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_resolve_assets_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
+		}
 		"polaris_diagnose" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let timeout_ms = opt_timeout_ms(args, 20);
@@ -2259,7 +2577,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let opts = smoke_play::SmokePlayOptions {
 				duration_sec: args.get("duration").and_then(Value::as_f64).unwrap_or(3.0),
 				void_y: args.get("voidY").and_then(Value::as_f64).unwrap_or(-50.0),
-				boot_timeout_sec: opt_u64(args, "bootTimeout").unwrap_or(15),
+				boot_timeout_sec: opt_u64(args, "bootTimeout").unwrap_or(30),
 				stop_timeout_sec: opt_u64(args, "stopTimeout").unwrap_or(8),
 				require_player: opt_bool(args, "requirePlayer").unwrap_or(true),
 				client_probe: opt_str(args, "clientProbe"),
@@ -2289,7 +2607,9 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 					.or_else(|| args.get("duration"))
 					.and_then(Value::as_f64)
 					.unwrap_or(3.0),
+				boot_timeout_sec: opt_u64(args, "bootTimeout").unwrap_or(30),
 				check_ui: opt_bool(args, "checkUi").unwrap_or(false),
+				check_assets: opt_bool(args, "checkAssets").unwrap_or(false),
 				client_probe: opt_str(args, "clientProbe"),
 				server_probe: opt_str(args, "serverProbe"),
 				trigger: opt_str(args, "trigger"),
@@ -2684,11 +3004,13 @@ pub fn tool_definitions() -> Value {
 	json!([
 		{
 			"name": "polaris_status",
-			"description": "Check Studio connection, placeId match, mode, Team Create, consent prompt and Luau errors (auto-starts live bridge if Studio is open).",
+			"description": "Check Studio connection, placeId match, mode, Team Create, consent prompt and Luau errors (auto-detects `games/` workspace with `--scripts-only` by default when autoStart=true, or falls back to live bridge).",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"project": { "type": "string" },
+					"workspace": { "type": "string" },
+					"scriptsOnly": { "type": "boolean", "default": true },
 					"session": { "type": "string" },
 					"host": { "type": "string" },
 					"port": { "type": "integer" },
@@ -2964,7 +3286,7 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_audit_assets",
-			"description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references. With studio=true verifies preload + Sound.TimeLength > 0.05 (mute/403). With resolveImages=true batch-resolves DecalId -> real ImageId.",
+			"description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references. With studio=true runs native Studio SurfaceAppearance/ImageLabel DecalId validation plus preload & Sound.TimeLength > 0.05 checks.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
@@ -2975,6 +3297,23 @@ pub fn tool_definitions() -> Value {
 					"includeOkChecks": { "type": "boolean", "default": false },
 					"maxIssues": { "type": "integer", "default": 50 },
 					"compact": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 30 }
+				}
+			}
+		},
+		{
+			"name": "polaris_resolve_assets",
+			"description": "Fast native Studio validator/resolver (no loadstring): scans live SurfaceAppearance (ColorMap/NormalMap/MetalnessMap/RoughnessMap), ImageLabel/ImageButton, MeshPart.TextureID, or explicit IDs to detect DecalId/AssetType mismatches before Play and resolve DecalId -> ImageId (with optional fix=true).",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"path": { "type": "string" },
+					"ids": { "type": "array", "items": { "type": "string" } },
+					"fix": { "type": "boolean", "default": false },
+					"checkAll": { "type": "boolean", "default": false },
+					"compact": { "type": "boolean", "default": true },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 30 }
 				}
 			}
@@ -3038,13 +3377,13 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_smoke_play",
-			"description": "Atomic Smoke Playtest: starts Play for N seconds, captures separate Server/Client errors with disk-mapped stacktraces, checks player spawn & void fall, plus optional UI audit (TextFits, overlaps, Sensor orientation), client/server probes, and Core Loop trigger in 1 call.",
+			"description": "Atomic Smoke Playtest (native plugin probe, zero loadstring): starts Play for N seconds with adaptive heavy-map Client wait, captures Server/Client + SurfaceAppearance/ContentId engine errors, checks player spawn & void fall, plus native UI audit (TextFits, overlaps, Sensor orientation) in 1 call.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"duration": { "type": "number", "default": 3.0 },
 					"voidY": { "type": "number", "default": -50.0 },
-					"bootTimeout": { "type": "integer", "default": 15 },
+					"bootTimeout": { "type": "integer", "default": 30 },
 					"stopTimeout": { "type": "integer", "default": 8 },
 					"requirePlayer": { "type": "boolean", "default": true },
 					"checkUi": { "type": "boolean", "default": false },
@@ -3060,7 +3399,7 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_ship",
-			"description": "1-shot verified ship: runs offline Luau check (+ traps/typecheck), aborts before touching Studio on failure, otherwise pushes with --scripts-only + SHA-256 verification and runs smoke-play returning 1 compact PASS/FAIL JSON.",
+			"description": "1-shot verified ship: runs offline Luau check (+ traps/typecheck), aborts before touching Studio on failure, otherwise pushes with --scripts-only + SHA-256 verification, optional pre-Play DecalId->ImageId asset check, and native smoke-play returning 1 compact PASS/FAIL JSON.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
@@ -3071,7 +3410,9 @@ pub fn tool_definitions() -> Value {
 					"scriptsOnly": { "type": "boolean", "default": true },
 					"verifyScope": { "type": "string", "enum": ["auto", "changed", "all", "none"], "default": "auto" },
 					"smokeDuration": { "type": "number", "default": 3.0 },
+					"bootTimeout": { "type": "integer", "default": 30 },
 					"checkUi": { "type": "boolean", "default": false },
+					"checkAssets": { "type": "boolean", "default": false },
 					"clientProbe": { "type": "string" },
 					"serverProbe": { "type": "string" },
 					"trigger": { "type": "string" },
@@ -3333,5 +3674,55 @@ mod tests {
 		assert_eq!(capped_exec["logs"].as_array().unwrap().len(), 2);
 		assert_eq!(capped_exec["logsTruncated"], 1);
 		assert_eq!(capped_exec["resultTruncated"], true);
+	}
+
+	#[test]
+	fn detects_workspace_games_dir_and_formats_resolve_assets() {
+		let unique = format!(
+			"polaris_ws_test_{}_{}",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap_or_default()
+				.as_nanos()
+		);
+		let root = std::env::temp_dir().join(unique);
+		let games_dir = root.join("games");
+		let game_dir = games_dir.join("TestGame");
+		std::fs::create_dir_all(&game_dir).unwrap();
+		std::fs::write(
+			game_dir.join("default.project.json"),
+			r#"{ "name": "TestGame", "tree": { "$className": "DataModel" } }"#,
+		)
+		.unwrap();
+
+		let detected_from_root = detect_workspace_games_dir(Some(&root));
+		assert_eq!(detected_from_root.as_deref(), Some(games_dir.as_path()));
+
+		let detected_from_games = detect_workspace_games_dir(Some(&games_dir));
+		assert_eq!(detected_from_games.as_deref(), Some(games_dir.as_path()));
+
+		let _ = std::fs::remove_dir_all(&root);
+
+		let res_val = json!({
+			"ok": false,
+			"scannedInstances": 333,
+			"scannedReferences": 12,
+			"uniqueAssetCount": 4,
+			"decalCount": 1,
+			"mismatchCount": 0,
+			"fixedCount": 0,
+			"issues": [{
+				"kind": "decal_instead_of_image",
+				"path": "Workspace.ChairTemplate.SurfaceAppearance",
+				"property": "ColorMap",
+				"assetUrl": "rbxassetid://11111",
+				"resolvedImageUrl": "rbxassetid://22222"
+			}]
+		});
+		let txt = compact_resolve_assets_response(res_val);
+		let s = txt.as_str().unwrap();
+		assert!(s.contains("ERR resolve-assets"));
+		assert!(s.contains("Workspace.ChairTemplate.SurfaceAppearance.ColorMap: rbxassetid://11111 -> rbxassetid://22222"));
 	}
 }

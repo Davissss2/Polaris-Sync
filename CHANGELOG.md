@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), that adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-16
+
+### Added
+
+- Native `SmokeProbeRequest` (`POST /smoke-probe`) in the Studio plugin (`StudioQuery.smokeProbe`): `polaris smoke-play` and `polaris ship --check-ui` now run `playerPos`, void check, UI audit (`TextFits`, overlaps, `ScreenOrientation=Sensor`), and Playtest log capture natively without calling `loadstring()` (fixing `Polaris.Executor:201 loadstring() is not available` on Client/Server)
+- Adaptive Client connect wait in `polaris smoke-play` and `polaris ship` (`--boot-timeout` default 30s + adaptive grace after Server connects, plus 4x Playtest bridge retry in `init.server.luau`) so heavy maps with 300+ MeshParts connect reliably before probing
+- Engine/asset error capture in `LogCapture.luau` + `smoke-play`: detects and promotes `Unable to generate SurfaceAppearance`, `Asset type does not match requested type`, and `ContentId` errors across `MessageOut` and `LogService:GetLogHistory()` (Server, Client, and post-Play Edit history) into `assetErrors`
+- Real detached daemon flag `polaris serve --daemon` (`-D`) across single-project, `--workspace`, `--multi`, and `--live` modes, with fixed Windows Job Object detachment (no conflicting `DETACHED_PROCESS | CREATE_NO_WINDOW` flags, `\\?\` verbatim path stripping for WMI `Win32_Process.Create`) and readiness probe output
+- Automatic `games/` workspace detection in MCP `polaris_status(autoStart=true)` (respecting `POLARIS_WORKSPACE`, MCP `rootUri`/`workspaceFolders`, and `cwd` ancestors) starting `--workspace games --scripts-only` by default instead of falling back to `liveOnly`
+- Native `polaris resolve-assets` CLI command, `polaris_resolve_assets` MCP tool, `POST /resolve-assets` endpoint, and `StudioQuery.resolveAssets` plugin handler (zero `loadstring`): validates live Studio `SurfaceAppearance` (`ColorMap`/`NormalMap`/`MetalnessMap`/`RoughnessMap`), `ImageLabel`/`ImageButton`, and `MeshPart.TextureID` to detect `DecalId`/AssetType mismatches before Play, resolve `DecalId -> ImageId`, and optionally `--fix` with `Ctrl+Z` undo; also integrated into `polaris audit-assets --studio` and `polaris ship --check-assets`
+
 ## [0.1.8] - 2026-12-14
 
 ### Added

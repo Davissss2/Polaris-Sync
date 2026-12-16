@@ -57,6 +57,8 @@ pub enum Message {
 	SearchRequest(SearchRequest),
 	SetPropsRequest(SetPropsRequest),
 	DiagnoseRequest(DiagnoseRequest),
+	SmokeProbeRequest(SmokeProbeRequest),
+	ResolveAssetsRequest(ResolveAssetsRequest),
 }
 
 impl Message {
@@ -240,6 +242,10 @@ pub struct GetLogsRequest {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub contains: Option<String>,
 	pub clear: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub since_ts: Option<u64>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub include_history: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -284,6 +290,34 @@ pub struct DiagnoseRequest {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub path: Option<String>,
 	pub max_issues: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmokeProbeRequest {
+	pub request_id: String,
+	pub void_y: f64,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub check_ui: bool,
+	pub wait_character_sec: f64,
+	pub collect_logs: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub since_ts: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveAssetsRequest {
+	pub request_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub path: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub ids: Vec<u64>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub fix: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub check_all: bool,
+	pub max_instances: usize,
 }
 
 #[derive(Deserialize, Debug)]
@@ -389,6 +423,8 @@ impl Server {
 				.service(sync_ops::studio_project_map)
 				.service(sync_ops::studio_check)
 				.service(sync_ops::studio_diagnose)
+				.service(sync_ops::studio_smoke_probe)
+				.service(sync_ops::studio_resolve_assets)
 				.service(sync_ops::studio_batch)
 				.service(open::main)
 				.service(switch::main)

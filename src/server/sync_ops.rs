@@ -35,8 +35,9 @@ use crate::{
 	luau_check::{self, SyntaxIssue},
 	server::{
 		self, Auth, CompileCheckRequest, DiagnoseRequest, DiffRequest, GetLogsRequest, InspectFileRequest,
-		InspectInstanceRequest, PullInstanceRequest, PullRequest, PushInstanceRequest, Router, SavePlaceRequest,
-		SearchRequest, SetPropsRequest, SyncAckRequest, SyncChanges, TreeRequest, VerifySyncRequest,
+		InspectInstanceRequest, PullInstanceRequest, PullRequest, PushInstanceRequest, ResolveAssetsRequest, Router,
+		SavePlaceRequest, SearchRequest, SetPropsRequest, SmokeProbeRequest, SyncAckRequest, SyncChanges, TreeRequest,
+		VerifySyncRequest,
 	},
 	util,
 };
@@ -2199,6 +2200,10 @@ struct LogsBody {
 	clear: bool,
 	#[serde(default = "default_push_mode")]
 	mode: String,
+	#[serde(default)]
+	since_ts: Option<u64>,
+	#[serde(default)]
+	include_history: bool,
 	#[serde(default = "default_timeout_ms")]
 	timeout_ms: u64,
 }
@@ -2271,6 +2276,8 @@ pub async fn studio_logs(
 			limit: body.limit.clamp(1, 200),
 			contains: body.contains.clone(),
 			clear: body.clear,
+			since_ts: body.since_ts,
+			include_history: body.include_history,
 		},
 		role,
 	) {
@@ -3250,6 +3257,8 @@ pub async fn studio_batch(
 					limit: (q.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize).clamp(1, 200),
 					contains: q.get("contains").and_then(Value::as_str).map(str::to_owned),
 					clear: q.get("clear").and_then(Value::as_bool).unwrap_or(false),
+					since_ts: q.get("sinceTs").and_then(Value::as_u64),
+					include_history: q.get("includeHistory").and_then(Value::as_bool).unwrap_or(false),
 				},
 				q_mode,
 			),
@@ -3375,4 +3384,201 @@ pub async fn studio_batch(
 		"failed": failed,
 		"results": results,
 	}))
+}
+
+fn default_void_y() -> f64 {
+	-50.0
+}
+
+fn default_wait_char_sec() -> f64 {
+	2.5
+}
+
+fn default_resolve_max_instances() -> usize {
+	20_000
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SmokeProbeBody {
+	#[serde(default = "default_void_y")]
+	void_y: f64,
+	#[serde(default)]
+	check_ui: bool,
+	#[serde(default = "default_wait_char_sec")]
+	wait_character_sec: f64,
+	#[serde(default = "default_true")]
+	collect_logs: bool,
+	#[serde(default)]
+	since_ts: Option<u64>,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/smoke-probe")]
+pub async fn studio_smoke_probe(
+	http_request: HttpRequest,
+	body: web::Json<SmokeProbeBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		SmokeProbeRequest {
+			request_id: request_id.clone(),
+			void_y: body.void_y,
+			check_ui: body.check_ui,
+			wait_character_sec: body.wait_character_sec.clamp(0.0, 10.0),
+			collect_logs: body.collect_logs,
+			since_ts: body.since_ts,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(1000, 60_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(mut value)) => {
+			core.enrich_log_value(&mut value);
+			HttpResponse::Ok().json(value)
+		}
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "SMOKE_PROBE_TIMEOUT",
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveAssetsBody {
+	#[serde(default)]
+	path: Option<String>,
+	#[serde(default)]
+	ids: Vec<u64>,
+	#[serde(default)]
+	fix: bool,
+	#[serde(default)]
+	check_all: bool,
+	#[serde(default = "default_resolve_max_instances")]
+	max_instances: usize,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/resolve-assets")]
+pub async fn studio_resolve_assets(
+	http_request: HttpRequest,
+	body: web::Json<ResolveAssetsBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		ResolveAssetsRequest {
+			request_id: request_id.clone(),
+			path: body.path.clone(),
+			ids: body.ids.clone(),
+			fix: body.fix,
+			check_all: body.check_all,
+			max_instances: body.max_instances.clamp(100, 100_000),
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(2000, 120_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "RESOLVE_ASSETS_TIMEOUT",
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
 }

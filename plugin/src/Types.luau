@@ -123,6 +123,8 @@ export type Message =
 	| SearchRequest
 	| SetPropsRequest
 	| DiagnoseRequest
+	| SmokeProbeRequest
+	| ResolveAssetsRequest
 export type MessageKind =
 	"SyncChanges"
 	| "SyncDetails"
@@ -144,6 +146,8 @@ export type MessageKind =
 	| "SearchRequest"
 	| "SetPropsRequest"
 	| "DiagnoseRequest"
+	| "SmokeProbeRequest"
+	| "ResolveAssetsRequest"
 
 export type SyncChanges = {
 	SyncChanges: Changes,
@@ -266,6 +270,8 @@ export type GetLogsRequest = {
 	limit: number?,
 	contains: string?,
 	clear: boolean?,
+	sinceTs: number?,
+	includeHistory: boolean?,
 }
 
 export type SearchRequest = {
@@ -294,6 +300,24 @@ export type DiagnoseRequest = {
 	scope: string?,
 	path: string?,
 	maxIssues: number?,
+}
+
+export type SmokeProbeRequest = {
+	requestId: string,
+	voidY: number?,
+	checkUi: boolean?,
+	waitCharacterSec: number?,
+	collectLogs: boolean?,
+	sinceTs: number?,
+}
+
+export type ResolveAssetsRequest = {
+	requestId: string,
+	path: string?,
+	ids: { number }?,
+	fix: boolean?,
+	checkAll: boolean?,
+	maxInstances: number?,
 }
 
 return nil

@@ -1,5 +1,6 @@
 --!strict
 local LogService = game:GetService("LogService")
+local RunService = game:GetService("RunService")
 
 local MAX_BUFFER = 250
 local MAX_STACK_LINES = 6
@@ -13,6 +14,7 @@ export type LogEntry = {
 	level: string,
 	msg: string,
 	stack: string?,
+	assetError: boolean?,
 }
 
 local buffer: { LogEntry } = {}
@@ -39,6 +41,69 @@ local function mapType(messageType: Enum.MessageType): string
 	else
 		return "output"
 	end
+end
+
+local function isEngineAssetError(msg: string): boolean
+	local low = string.lower(msg)
+	if string.find(low, "unable to generate surfaceappearance", 1, true) then
+		return true
+	end
+	if string.find(low, "asset type does not match requested type", 1, true) then
+		return true
+	end
+	if string.find(low, "invalid contentid", 1, true) or string.find(low, "invalid content", 1, true) then
+		return true
+	end
+	if string.find(low, "surfaceappearance", 1, true) then
+		if
+			string.find(low, "unable", 1, true)
+			or string.find(low, "failed", 1, true)
+			or string.find(low, "error", 1, true)
+			or string.find(low, "invalid", 1, true)
+			or string.find(low, "not match", 1, true)
+		then
+			return true
+		end
+	end
+	if string.find(low, "contentid", 1, true) then
+		if
+			string.find(low, "invalid", 1, true)
+			or string.find(low, "failed", 1, true)
+			or string.find(low, "unable", 1, true)
+			or string.find(low, "error", 1, true)
+			or string.find(low, "not match", 1, true)
+			or string.find(low, "mismatch", 1, true)
+			or string.find(low, "denied", 1, true)
+			or string.find(low, "403", 1, true)
+			or string.find(low, "404", 1, true)
+		then
+			return true
+		end
+	end
+	if
+		string.find(low, "failed to load", 1, true)
+		or string.find(low, "unable to download", 1, true)
+		or string.find(low, "could not fetch", 1, true)
+	then
+		if
+			string.find(low, "rbxassetid", 1, true)
+			or string.find(low, "content", 1, true)
+			or string.find(low, "surfaceappearance", 1, true)
+			or string.find(low, "texture", 1, true)
+			or string.find(low, "image", 1, true)
+			or string.find(low, "decal", 1, true)
+			or string.find(low, "mesh", 1, true)
+			or string.find(low, "sound", 1, true)
+			or string.find(low, "animation", 1, true)
+		then
+			return true
+		end
+	end
+	return false
+end
+
+local function isPolarisInternal(msg: string): boolean
+	return string.sub(msg, 1, 9) == "[Polaris]" or string.find(msg, "Polaris.Log", 1, true) ~= nil
 end
 
 local function makeKey(level: string, msg: string): string
@@ -74,6 +139,130 @@ end
 
 local LogCapture = {}
 
+local function recordMessage(
+	message: string,
+	messageType: Enum.MessageType,
+	tsOverride: number?,
+	fromHistory: boolean?
+)
+	local level = mapType(messageType)
+	local assetErr = isEngineAssetError(message)
+	if assetErr and level ~= "error" then
+		level = "error"
+	end
+	local clockNow = os.clock()
+
+	-- Attach Roblox MessageInfo stack frames directly to the preceding MessageError
+	-- so drainRecentErrors / drainForDaemon never lose line numbers or call stacks.
+	if not fromHistory and level == "info" and lastErrorEntry and (clockNow - lastErrorClock) <= STACK_ATTACH_WINDOW_SEC then
+		local trimmed = string.match(message, "^%s*(.-)%s*$") or message
+		if trimmed == "Stack Begin" then
+			collectingStack = true
+			table.clear(pendingStackLines)
+			return
+		elseif collectingStack then
+			if trimmed == "Stack End" then
+				flushPendingStack()
+				return
+			end
+			if #pendingStackLines < MAX_STACK_LINES and trimmed ~= "" then
+				table.insert(pendingStackLines, trimmed)
+			end
+			return
+		end
+	elseif not fromHistory and collectingStack then
+		flushPendingStack()
+	end
+
+	local msg = message
+	if #msg > 1024 then
+		msg = string.sub(msg, 1, 1024) .. "... <truncated>"
+	end
+	local now = if tsOverride and tsOverride > 0 then math.floor(tsOverride) else math.floor(os.time())
+
+	local key = makeKey(level, msg)
+	local existing = byKey[key]
+	if existing then
+		if fromHistory then
+			if now > (existing.lastTs or existing.ts) then
+				existing.lastTs = now
+			end
+			if assetErr then
+				existing.assetError = true
+			end
+			return
+		end
+		nextSeq += 1
+		touchEntry(existing, now)
+		if assetErr then
+			existing.assetError = true
+		end
+		if level == "error" then
+			lastErrorEntry = existing
+			lastErrorClock = clockNow
+			collectingStack = false
+			table.clear(pendingStackLines)
+		end
+		return
+	end
+
+	nextSeq += 1
+	local entry: LogEntry = {
+		seq = nextSeq,
+		ts = now,
+		count = 1,
+		level = level,
+		msg = msg,
+		assetError = if assetErr then true else nil,
+	}
+	byKey[key] = entry
+	table.insert(buffer, entry)
+	if #buffer > MAX_BUFFER then
+		local evicted = table.remove(buffer, 1)
+		if evicted then
+			local evictedKey = makeKey(evicted.level, evicted.msg)
+			if byKey[evictedKey] == evicted then
+				byKey[evictedKey] = nil
+			end
+			if lastErrorEntry == evicted then
+				lastErrorEntry = nil
+				collectingStack = false
+			end
+		end
+	end
+
+	if not fromHistory and level == "error" then
+		lastErrorEntry = entry
+		lastErrorClock = clockNow
+		collectingStack = false
+		table.clear(pendingStackLines)
+	end
+end
+
+function LogCapture.ingestLogHistory(sinceTs: number?)
+	local ok, history = pcall(function()
+		return LogService:GetLogHistory()
+	end)
+	if not ok or type(history) ~= "table" then
+		return
+	end
+	local minTs = sinceTs or 0
+	for _, item in history do
+		if type(item) == "table" and type(item.message) == "string" and item.message ~= "" then
+			local itemTs = tonumber(item.timestamp) or 0
+			if minTs <= 0 or itemTs >= minTs then
+				if not isPolarisInternal(item.message) then
+					local mType = item.messageType or Enum.MessageType.MessageOutput
+					local lvl = mapType(mType)
+					if lvl == "error" or lvl == "warn" or isEngineAssetError(item.message) then
+						recordMessage(item.message, mType, if itemTs > 0 then itemTs else nil, true)
+					end
+				end
+			end
+		end
+	end
+end
+
 function LogCapture.start()
 	if started then
 		return
@@ -82,82 +271,14 @@ function LogCapture.start()
 
 	pcall(function()
 		LogService.MessageOut:Connect(function(message: string, messageType: Enum.MessageType)
-			local level = mapType(messageType)
-			local clockNow = os.clock()
-
-			-- Attach Roblox MessageInfo stack frames directly to the preceding MessageError
-			-- so drainRecentErrors / drainForDaemon never lose line numbers or call stacks.
-			if level == "info" and lastErrorEntry and (clockNow - lastErrorClock) <= STACK_ATTACH_WINDOW_SEC then
-				local trimmed = string.match(message, "^%s*(.-)%s*$") or message
-				if trimmed == "Stack Begin" then
-					collectingStack = true
-					table.clear(pendingStackLines)
-					return
-				elseif collectingStack then
-					if trimmed == "Stack End" then
-						flushPendingStack()
-						return
-					end
-					if #pendingStackLines < MAX_STACK_LINES and trimmed ~= "" then
-						table.insert(pendingStackLines, trimmed)
-					end
-					return
-				end
-			elseif collectingStack then
-				flushPendingStack()
-			end
-
-			local msg = message
-			if #msg > 1024 then
-				msg = string.sub(msg, 1, 1024) .. "... <truncated>"
-			end
-			local now = math.floor(os.time())
-			nextSeq += 1
-
-			local key = makeKey(level, msg)
-			local existing = byKey[key]
-			if existing then
-				touchEntry(existing, now)
-				if level == "error" then
-					lastErrorEntry = existing
-					lastErrorClock = clockNow
-					collectingStack = false
-					table.clear(pendingStackLines)
-				end
-				return
-			end
-
-			local entry: LogEntry = {
-				seq = nextSeq,
-				ts = now,
-				count = 1,
-				level = level,
-				msg = msg,
-			}
-			byKey[key] = entry
-			table.insert(buffer, entry)
-			if #buffer > MAX_BUFFER then
-				local evicted = table.remove(buffer, 1)
-				if evicted then
-					local evictedKey = makeKey(evicted.level, evicted.msg)
-					if byKey[evictedKey] == evicted then
-						byKey[evictedKey] = nil
-					end
-					if lastErrorEntry == evicted then
-						lastErrorEntry = nil
-						collectingStack = false
-					end
-				end
-			end
-
-			if level == "error" then
-				lastErrorEntry = entry
-				lastErrorClock = clockNow
-				collectingStack = false
-				table.clear(pendingStackLines)
-			end
+			recordMessage(message, messageType, nil, false)
 		end)
 	end)
+
+	-- In Playtest, immediately backfill any early startup/asset errors emitted before plugin init
+	if RunService:IsRunning() then
+		LogCapture.ingestLogHistory(math.max(0, math.floor(os.time()) - 4))
+	end
 end
 
 local function serializeEntry(entry: LogEntry): { [string]: any }
@@ -171,6 +292,9 @@ local function serializeEntry(entry: LogEntry): { [string]: any }
 	end
 	if entry.stack and entry.stack ~= "" then
 		item.stack = entry.stack
+	end
+	if entry.assetError then
+		item.assetError = true
 	end
 	return item
 end
@@ -249,8 +373,18 @@ function LogCapture.summary(limit: number?): { [string]: any }
 	}
 end
 
-function LogCapture.query(level: string?, limit: number?, contains: string?, clear: boolean?): { [string]: any }
+function LogCapture.query(
+	level: string?,
+	limit: number?,
+	contains: string?,
+	clear: boolean?,
+	sinceTs: number?,
+	includeHistory: boolean?
+): { [string]: any }
 	LogCapture.start()
+	if includeHistory == true then
+		LogCapture.ingestLogHistory(sinceTs)
+	end
 	if collectingStack then
 		flushPendingStack()
 	end
@@ -258,6 +392,7 @@ function LogCapture.query(level: string?, limit: number?, contains: string?, cle
 	local lvl = string.lower(level or "warn")
 	local maxItems = math.clamp(limit or 30, 1, MAX_BUFFER)
 	local needle = if type(contains) == "string" and contains ~= "" then string.lower(contains) else nil
+	local minTs = if type(sinceTs) == "number" and sinceTs > 0 then sinceTs else nil
 
 	local matched: { LogEntry } = {}
 	for _, entry in buffer do
@@ -266,7 +401,10 @@ function LogCapture.query(level: string?, limit: number?, contains: string?, cle
 			elseif lvl == "warn" then (entry.level == "warn" or entry.level == "error")
 			else true
 
-		if passLevel then
+		local entryTs = entry.lastTs or entry.ts
+		local passTime = if minTs then entryTs >= minTs else true
+
+		if passLevel and passTime then
 			local haystack = if entry.stack then (entry.msg .. "\n" .. entry.stack) else entry.msg
 			if not needle or string.find(string.lower(haystack), needle, 1, true) then
 				table.insert(matched, entry)

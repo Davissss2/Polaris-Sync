@@ -1,10 +1,12 @@
 --!strict
 local CollectionService = game:GetService("CollectionService")
 local Lighting = game:GetService("Lighting")
+local MarketplaceService = game:GetService("MarketplaceService")
 local PhysicsService = game:GetService("PhysicsService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local Selection = game:GetService("Selection")
+local StarterGui = game:GetService("StarterGui")
 local Stats = game:GetService("Stats")
 
 local Polaris = script:FindFirstAncestor("Polaris")
@@ -13,6 +15,10 @@ local LogCapture = require(Polaris.LogCapture)
 local recording = require(Polaris.Helpers.recording)
 
 local StudioQuery = {}
+
+-- In-memory caches for fast repeat `resolve-assets` calls
+local productInfoCache: { [number]: { ok: boolean, assetTypeId: number?, name: string?, err: string? } } = {}
+local decalResolveCache: { [number]: { imageId: number?, imageUrl: string?, checked: boolean } } = {}
 
 local function splitPathSegments(pathStr: string): { string }
 	-- Support escaped dots/slashes (`\.` or `\/`) for names like `v1.0` or `HP/MP`
@@ -2012,6 +2018,722 @@ function StudioQuery.diagnose(data: any): { [string]: any }
 	end
 
 	return result
+end
+
+local function isGuiEffectivelyVisible(gui: Instance): boolean
+	local cur: Instance? = gui
+	while cur do
+		if cur:IsA("LayerCollector") then
+			if not cur.Enabled then
+				return false
+			end
+			return true
+		elseif cur:IsA("GuiObject") then
+			if not cur.Visible then
+				return false
+			end
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function isGuiVisualLeaf(obj: Instance): boolean
+	if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+		return obj.Text ~= "" and obj.TextTransparency < 0.95
+	end
+	if obj:IsA("ImageButton") then
+		return obj.ImageTransparency < 0.95 or obj.BackgroundTransparency < 0.95
+	end
+	return false
+end
+
+local function isAncestorOrDescendant(a: Instance, b: Instance): boolean
+	return a:IsDescendantOf(b) or b:IsDescendantOf(a)
+end
+
+local function runNativeUiCheck(): { [string]: any }
+	local lp = Players.LocalPlayer
+	local playerGui = if lp then lp:FindFirstChildOfClass("PlayerGui") else nil
+
+	local issues: { { [string]: any } } = {}
+	local textOverflowCount = 0
+	local overlapCount = 0
+	local maxIssues = 60
+
+	local function pushIssue(entry: { [string]: any })
+		if #issues < maxIssues then
+			table.insert(issues, entry)
+		end
+	end
+
+	local starterOri = tostring(StarterGui.ScreenOrientation)
+	local playerOri = if playerGui then tostring(playerGui.ScreenOrientation) else starterOri
+	local sensorOrientation = (StarterGui.ScreenOrientation == Enum.ScreenOrientation.Sensor)
+		or (playerGui ~= nil and playerGui.ScreenOrientation == Enum.ScreenOrientation.Sensor)
+
+	if sensorOrientation then
+		pushIssue({
+			kind = "sensorOrientation",
+			severity = "error",
+			path = if playerGui then playerGui:GetFullName() else "StarterGui",
+			detail = "ScreenOrientation is Sensor (rotates unpredictably on mobile; lock LandscapeSensor or Portrait)",
+		})
+	end
+
+	if playerGui then
+		for _, gui in playerGui:GetChildren() do
+			if gui:IsA("ScreenGui") and gui.Enabled then
+				local boxes: { { inst: GuiObject, x1: number, y1: number, x2: number, y2: number, area: number } } = {}
+				for _, desc in gui:GetDescendants() do
+					if desc:IsA("GuiObject") and isGuiEffectivelyVisible(desc) then
+						local sz = desc.AbsoluteSize
+						local pos = desc.AbsolutePosition
+						if sz.X >= 2 and sz.Y >= 2 then
+							if
+								(desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox"))
+								and desc.Text ~= ""
+								and desc.TextTransparency < 0.95
+							then
+								local fits = (desc :: any).TextFits
+								if not fits then
+									textOverflowCount += 1
+									local tb = (desc :: any).TextBounds
+									pushIssue({
+										kind = "textOverflow",
+										severity = "error",
+										path = desc:GetFullName(),
+										text = string.sub((desc :: any).Text, 1, 60),
+										size = { x = math.floor(sz.X + 0.5), y = math.floor(sz.Y + 0.5) },
+										textBounds = { x = math.floor(tb.X + 0.5), y = math.floor(tb.Y + 0.5) },
+									})
+								end
+							end
+
+							if isGuiVisualLeaf(desc) then
+								table.insert(boxes, {
+									inst = desc,
+									x1 = pos.X,
+									y1 = pos.Y,
+									x2 = pos.X + sz.X,
+									y2 = pos.Y + sz.Y,
+									area = sz.X * sz.Y,
+								})
+							end
+						end
+					end
+				end
+
+				for i = 1, #boxes do
+					local a = boxes[i]
+					for j = i + 1, #boxes do
+						local b = boxes[j]
+						if not isAncestorOrDescendant(a.inst, b.inst) then
+							local ix = math.min(a.x2, b.x2) - math.max(a.x1, b.x1)
+							local iy = math.min(a.y2, b.y2) - math.max(a.y1, b.y1)
+							if ix > 4 and iy > 4 then
+								local interArea = ix * iy
+								local minArea = math.min(a.area, b.area)
+								if minArea > 0 and (interArea / minArea) >= 0.15 then
+									overlapCount += 1
+									pushIssue({
+										kind = "overlap",
+										severity = "error",
+										a = a.inst:GetFullName(),
+										b = b.inst:GetFullName(),
+										overlapPx = { w = math.floor(ix + 0.5), h = math.floor(iy + 0.5) },
+									})
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return {
+		ok = (not sensorOrientation) and textOverflowCount == 0 and overlapCount == 0,
+		screenOrientation = playerOri,
+		starterOrientation = starterOri,
+		sensorOrientation = sensorOrientation,
+		textOverflowCount = textOverflowCount,
+		overlapCount = overlapCount,
+		issueCount = textOverflowCount + overlapCount + (if sensorOrientation then 1 else 0),
+		issues = issues,
+	}
+end
+
+-- Native smoke-play probe (zero loadstring dependency): collects playerPos, void check,
+-- optional UI audit, and engine/asset/script logs directly inside compiled plugin code.
+function StudioQuery.smokeProbe(data: any): { [string]: any }
+	local voidY = tonumber(data.voidY) or -50
+	local waitCharSec = math.clamp(tonumber(data.waitCharacterSec) or 2.5, 0, 10)
+	local checkUi = data.checkUi == true
+	local collectLogs = data.collectLogs ~= false
+	local sinceTs = if type(data.sinceTs) == "number" and data.sinceTs > 0 then data.sinceTs else nil
+
+	local role = if not RunService:IsRunning()
+		then "edit"
+		elseif RunService:IsServer() then "server"
+		else "client"
+
+	local deadline = os.clock() + waitCharSec
+	local lp: Player? = Players.LocalPlayer or Players:GetPlayers()[1]
+	while not lp and os.clock() < deadline do
+		task.wait(0.1)
+		lp = Players.LocalPlayer or Players:GetPlayers()[1]
+	end
+
+	local char: Model? = if lp then lp.Character else nil
+	local hrp: BasePart? = nil
+	if lp then
+		while os.clock() < deadline do
+			char = lp.Character
+			if char then
+				local found = char:FindFirstChild("HumanoidRootPart")
+					or char.PrimaryPart
+					or char:FindFirstChildWhichIsA("BasePart")
+				if found and found:IsA("BasePart") then
+					hrp = found
+					break
+				end
+			end
+			task.wait(0.1)
+		end
+		if not hrp and char then
+			local found = char:FindFirstChild("HumanoidRootPart")
+				or char.PrimaryPart
+				or char:FindFirstChildWhichIsA("BasePart")
+			if found and found:IsA("BasePart") then
+				hrp = found
+			end
+		end
+	end
+
+	local res: { [string]: any } = {
+		ok = true,
+		native = true,
+		role = role,
+		hasPlayer = lp ~= nil,
+		playerName = if lp then lp.Name else nil,
+		spawned = false,
+		fellToVoid = false,
+	}
+
+	if hrp then
+		local p = hrp.Position
+		res.spawned = true
+		res.playerPos = { x = round2(p.X), y = round2(p.Y), z = round2(p.Z) }
+		res.fellToVoid = p.Y < voidY
+	end
+
+	if char then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			res.humanoidHealth = round2(hum.Health)
+			local okState, st = pcall(function()
+				return hum:GetState().Name
+			end)
+			if okState then
+				res.humanoidState = st
+			end
+		end
+	end
+
+	if checkUi then
+		local uiOk, uiRes = pcall(runNativeUiCheck)
+		if uiOk then
+			res.uiCheck = uiRes
+		else
+			res.uiCheck = {
+				ok = false,
+				error = tostring(uiRes),
+			}
+		end
+	end
+
+	if collectLogs then
+		local logRes = LogCapture.query("warn", 200, nil, false, sinceTs, true)
+		res.logs = logRes.logs
+	end
+
+	return res
+end
+
+local function parseAssetIdFromString(raw: any): (number?, string?)
+	if type(raw) ~= "string" or raw == "" then
+		return nil, nil
+	end
+	local digits = string.match(raw, "rbxassetid://(%d+)")
+		or string.match(raw, "asset/%?id=(%d+)")
+		or string.match(raw, "rbxthumb://type=Asset&id=(%d+)")
+		or string.match(raw, "^(%d+)$")
+	if not digits then
+		return nil, nil
+	end
+	local num = tonumber(digits)
+	if not num or num <= 0 then
+		return nil, nil
+	end
+	return num, "rbxassetid://" .. digits
+end
+
+local function readAssetPropString(inst: Instance, prop: string): string?
+	local ok, val = pcall(function()
+		return (inst :: any)[prop]
+	end)
+	if ok and type(val) == "string" and val ~= "" then
+		return val
+	end
+	-- Fallback to *Content (Content.Uri) for SurfaceAppearance / ImageLabel modern properties
+	local okC, cval = pcall(function()
+		return (inst :: any)[prop .. "Content"]
+	end)
+	if okC and cval ~= nil then
+		local okUri, uri = pcall(function()
+			return (cval :: any).Uri
+		end)
+		if okUri and type(uri) == "string" and uri ~= "" then
+			return uri
+		end
+	end
+	return nil
+end
+
+local function writeAssetPropString(inst: Instance, prop: string, newUrl: string): (boolean, string?)
+	local ok, err = pcall(function()
+		(inst :: any)[prop] = newUrl
+	end)
+	if ok then
+		return true, nil
+	end
+	local contentGlobal = (getfenv(0) :: any).Content
+	if contentGlobal and type(contentGlobal.fromUri) == "function" then
+		local okC, errC = pcall(function()
+			(inst :: any)[prop .. "Content"] = contentGlobal.fromUri(newUrl)
+		end)
+		if okC then
+			return true, nil
+		end
+		return false, tostring(errC or err)
+	end
+	return false, tostring(err)
+end
+
+local function getProductInfoCached(id: number): { ok: boolean, assetTypeId: number?, name: string?, err: string? }
+	local cached = productInfoCache[id]
+	if cached then
+		return cached
+	end
+	local ok, info = pcall(function()
+		return MarketplaceService:GetProductInfo(id)
+	end)
+	if ok and type(info) == "table" then
+		local entry = {
+			ok = true,
+			assetTypeId = tonumber(info.AssetTypeId),
+			name = if type(info.Name) == "string" then info.Name else nil,
+			err = nil,
+		}
+		productInfoCache[id] = entry
+		return entry
+	else
+		return {
+			ok = false,
+			assetTypeId = nil,
+			name = nil,
+			err = tostring(info),
+		}
+	end
+end
+
+local function resolveDecalToImageCached(decalId: number): (number?, string?)
+	local cached = decalResolveCache[decalId]
+	if cached and cached.checked then
+		return cached.imageId, cached.imageUrl
+	end
+
+	local resolvedId: number? = nil
+	local resolvedUrl: string? = nil
+
+	local okObj, objs = pcall(function()
+		return game:GetObjects("rbxassetid://" .. tostring(decalId))
+	end)
+	if okObj and type(objs) == "table" and objs[1] then
+		local first = objs[1]
+		local decal: Instance? = if first:IsA("Decal") then first else first:FindFirstChildWhichIsA("Decal", true)
+		if decal and decal:IsA("Decal") then
+			local tex = decal.Texture
+			local imgId, imgUrl = parseAssetIdFromString(tex)
+			if imgId and imgUrl and imgId ~= decalId then
+				resolvedId = imgId
+				resolvedUrl = imgUrl
+			end
+		end
+		for _, o in objs do
+			pcall(function()
+				o:Destroy()
+			end)
+		end
+	end
+
+	decalResolveCache[decalId] = {
+		imageId = resolvedId,
+		imageUrl = resolvedUrl,
+		checked = true,
+	}
+	return resolvedId, resolvedUrl
+end
+
+local ASSET_TYPE_NAMES: { [number]: string } = {
+	[1] = "Image",
+	[3] = "Audio",
+	[4] = "Mesh",
+	[10] = "Model",
+	[11] = "Shirt",
+	[12] = "Pants",
+	[13] = "Decal",
+	[24] = "Animation",
+	[40] = "MeshPart",
+}
+
+-- Native Studio asset validator & DecalId -> ImageId resolver (zero loadstring).
+-- Scans SurfaceAppearance, ImageLabel, ImageButton, MeshPart.TextureID, etc. directly in Studio.
+function StudioQuery.resolveAssets(data: any, withUndo: boolean?): { [string]: any }
+	local fix = data.fix == true
+	local checkAll = data.checkAll == true
+	local maxInstances = math.clamp(tonumber(data.maxInstances) or 20000, 100, 100000)
+
+	local roots: { Instance } = {}
+	if type(data.path) == "string" and data.path ~= "" and data.path ~= "game" then
+		local inst, lastValid, suggestions = StudioQuery.resolvePathDetailed(data.path)
+		if not inst then
+			return notFoundPayload(data.path, lastValid, suggestions)
+		end
+		table.insert(roots, inst)
+	else
+		local defaultServices = {
+			"Workspace",
+			"ReplicatedStorage",
+			"ServerStorage",
+			"StarterGui",
+			"StarterPack",
+			"StarterPlayer",
+			"Lighting",
+		}
+		for _, svcName in defaultServices do
+			local ok, svc = pcall(function()
+				return game:GetService(svcName)
+			end)
+			if ok and svc then
+				table.insert(roots, svc)
+			end
+		end
+	end
+
+	type FoundRef = {
+		inst: Instance,
+		path: string,
+		className: string,
+		property: string,
+		assetId: number,
+		assetUrl: string,
+	}
+
+	local refs: { FoundRef } = {}
+	local uniqueIdsMap: { [number]: boolean } = {}
+	local uniqueIds: { number } = {}
+	local scannedInstances = 0
+
+	local function addUniqueId(id: number)
+		if not uniqueIdsMap[id] then
+			uniqueIdsMap[id] = true
+			table.insert(uniqueIds, id)
+		end
+	end
+
+	-- Accept explicit IDs to resolve on demand
+	local explicitIds: { number } = {}
+	if type(data.ids) == "table" then
+		for _, rawId in data.ids do
+			local num = tonumber(rawId)
+			if not num and type(rawId) == "string" then
+				num = parseAssetIdFromString(rawId)
+			end
+			if num and num > 0 then
+				table.insert(explicitIds, num)
+				addUniqueId(num)
+			end
+		end
+	end
+
+	local skipScan = #explicitIds > 0 and (type(data.path) ~= "string" or data.path == "")
+
+	local function checkProps(inst: Instance, props: { string })
+		for _, prop in props do
+			local raw = readAssetPropString(inst, prop)
+			if raw then
+				local id, normUrl = parseAssetIdFromString(raw)
+				if id and normUrl then
+					table.insert(refs, {
+						inst = inst,
+						path = inst:GetFullName(),
+						className = inst.ClassName,
+						property = prop,
+						assetId = id,
+						assetUrl = normUrl,
+					})
+					addUniqueId(id)
+				end
+			end
+		end
+	end
+
+	if not skipScan then
+		local function walk(inst: Instance)
+			if scannedInstances >= maxInstances then
+				return
+			end
+			scannedInstances += 1
+			if scannedInstances % 1500 == 0 then
+				task.wait()
+			end
+
+			local cls = inst.ClassName
+			if cls == "SurfaceAppearance" then
+				checkProps(inst, { "ColorMap", "NormalMap", "MetalnessMap", "RoughnessMap" })
+			elseif cls == "ImageLabel" then
+				checkProps(inst, { "Image" })
+			elseif cls == "ImageButton" then
+				checkProps(inst, { "Image", "HoverImage", "PressedImage" })
+			elseif cls == "MeshPart" then
+				checkProps(inst, { "TextureID" })
+			elseif cls == "SpecialMesh" or cls == "FileMesh" then
+				checkProps(inst, { "TextureId" })
+			elseif cls == "ParticleEmitter" or cls == "Beam" or cls == "Trail" then
+				checkProps(inst, { "Texture" })
+			elseif checkAll then
+				if cls == "Texture" then
+					checkProps(inst, { "Texture" })
+				elseif cls == "Sky" then
+					checkProps(inst, {
+						"SkyboxBk",
+						"SkyboxDn",
+						"SkyboxFt",
+						"SkyboxLf",
+						"SkyboxRt",
+						"SkyboxUp",
+						"MoonTextureId",
+						"SunTextureId",
+					})
+				elseif cls == "Shirt" then
+					checkProps(inst, { "ShirtTemplate" })
+				elseif cls == "Pants" then
+					checkProps(inst, { "PantsTemplate" })
+				end
+			end
+
+			for _, child in inst:GetChildren() do
+				walk(child)
+			end
+		end
+
+		for _, root in roots do
+			walk(root)
+		end
+	end
+
+	-- Query MarketplaceService + GetObjects concurrently in waves of 8
+	local infoById: { [number]: { ok: boolean, assetTypeId: number?, name: string?, err: string? } } = {}
+	local resolvedById: { [number]: { imageId: number, imageUrl: string } } = {}
+
+	local BATCH_SIZE = 8
+	for startIdx = 1, #uniqueIds, BATCH_SIZE do
+		local endIdx = math.min(startIdx + BATCH_SIZE - 1, #uniqueIds)
+		local remaining = endIdx - startIdx + 1
+		for idx = startIdx, endIdx do
+			local id = uniqueIds[idx]
+			task.spawn(function()
+				local info = getProductInfoCached(id)
+				infoById[id] = info
+				local isDecal = info.assetTypeId == 13
+				local shouldTryResolve = isDecal or (not info.ok) or (#explicitIds > 0)
+				if shouldTryResolve then
+					local imgId, imgUrl = resolveDecalToImageCached(id)
+					if imgId and imgUrl then
+						resolvedById[id] = { imageId = imgId, imageUrl = imgUrl }
+					end
+				end
+				remaining -= 1
+			end)
+		end
+		local waveDeadline = os.clock() + 12
+		while remaining > 0 and os.clock() < waveDeadline do
+			task.wait(0.03)
+		end
+	end
+
+	local issues: { { [string]: any } } = {}
+	local resolvedImages: { { [string]: any } } = {}
+	local resolvedSeen: { [number]: boolean } = {}
+	local decalCount = 0
+	local mismatchCount = 0
+	local inaccessibleCount = 0
+
+	local toFix: { { ref: FoundRef, newUrl: string, issue: { [string]: any } } } = {}
+
+	for _, ref in refs do
+		local info = infoById[ref.assetId]
+		local resImg = resolvedById[ref.assetId]
+		local assetTypeId = if info then info.assetTypeId else nil
+		local isDecal = (assetTypeId == 13) or (resImg ~= nil)
+
+		if isDecal then
+			decalCount += 1
+			local issue: { [string]: any } = {
+				severity = "error",
+				kind = "decal_instead_of_image",
+				path = ref.path,
+				className = ref.className,
+				property = ref.property,
+				assetId = ref.assetId,
+				assetUrl = ref.assetUrl,
+				assetTypeId = assetTypeId or 13,
+				assetTypeName = "Decal",
+				assetName = if info then info.name else nil,
+				resolvedImageId = if resImg then resImg.imageId else nil,
+				resolvedImageUrl = if resImg then resImg.imageUrl else nil,
+				message = if resImg
+					then `{ref.className}.{ref.property} uses DecalId {ref.assetId} instead of ImageId; replace with {resImg.imageUrl}`
+					else `{ref.className}.{ref.property} uses DecalId {ref.assetId} instead of an ImageId (will fail in Play with 'Asset type does not match requested type')`,
+			}
+			table.insert(issues, issue)
+			if resImg then
+				if not resolvedSeen[ref.assetId] then
+					resolvedSeen[ref.assetId] = true
+					table.insert(resolvedImages, {
+						decalId = ref.assetId,
+						imageId = resImg.imageId,
+						decalUrl = ref.assetUrl,
+						imageUrl = resImg.imageUrl,
+						source = "studio",
+					})
+				end
+				if fix then
+					table.insert(toFix, { ref = ref, newUrl = resImg.imageUrl, issue = issue })
+				end
+			end
+		elseif assetTypeId ~= nil and assetTypeId ~= 1 then
+			mismatchCount += 1
+			local typeName = ASSET_TYPE_NAMES[assetTypeId] or ("Type#" .. tostring(assetTypeId))
+			table.insert(issues, {
+				severity = "error",
+				kind = "asset_type_mismatch",
+				path = ref.path,
+				className = ref.className,
+				property = ref.property,
+				assetId = ref.assetId,
+				assetUrl = ref.assetUrl,
+				assetTypeId = assetTypeId,
+				assetTypeName = typeName,
+				assetName = if info then info.name else nil,
+				message = `{ref.className}.{ref.property} expects Image (type 1) but got {typeName} (type {assetTypeId}) for {ref.assetUrl}`,
+			})
+		elseif checkAll and info and not info.ok then
+			inaccessibleCount += 1
+			table.insert(issues, {
+				severity = "warning",
+				kind = "studio_inaccessible",
+				path = ref.path,
+				className = ref.className,
+				property = ref.property,
+				assetId = ref.assetId,
+				assetUrl = ref.assetUrl,
+				message = info.err or `GetProductInfo failed for {ref.assetUrl}`,
+			})
+		end
+	end
+
+	-- Explicit ID resolution summary
+	local resolvedIds: { { [string]: any } } = {}
+	for _, id in explicitIds do
+		local info = infoById[id]
+		local resImg = resolvedById[id]
+		local assetTypeId = if info then info.assetTypeId else nil
+		if resImg and not resolvedSeen[id] then
+			resolvedSeen[id] = true
+			table.insert(resolvedImages, {
+				decalId = id,
+				imageId = resImg.imageId,
+				decalUrl = "rbxassetid://" .. tostring(id),
+				imageUrl = resImg.imageUrl,
+				source = "studio",
+			})
+		end
+		table.insert(resolvedIds, {
+			assetId = id,
+			assetUrl = "rbxassetid://" .. tostring(id),
+			assetTypeId = assetTypeId,
+			assetTypeName = if assetTypeId then (ASSET_TYPE_NAMES[assetTypeId] or ("Type#" .. tostring(assetTypeId))) else nil,
+			name = if info then info.name else nil,
+			isDecal = (assetTypeId == 13) or (resImg ~= nil),
+			isImage = assetTypeId == 1,
+			resolvedImageId = if resImg then resImg.imageId else nil,
+			resolvedImageUrl = if resImg then resImg.imageUrl else nil,
+			error = if info and not info.ok then info.err else nil,
+		})
+	end
+
+	-- Optional auto-fix in Edit mode with ChangeHistoryService undo recording
+	local fixedCount = 0
+	local fixFailedCount = 0
+	if fix and #toFix > 0 then
+		if RunService:IsRunning() then
+			for _, item in toFix do
+				item.issue.fixed = false
+				item.issue.fixError = "Cannot auto-fix while Studio is in Playtest"
+				fixFailedCount += 1
+			end
+		else
+			local function applyFixes()
+				for _, item in toFix do
+					local okWrite, errWrite = writeAssetPropString(item.ref.inst, item.ref.property, item.newUrl)
+					if okWrite then
+						item.issue.fixed = true
+						fixedCount += 1
+					else
+						item.issue.fixed = false
+						item.issue.fixError = errWrite
+						fixFailedCount += 1
+					end
+				end
+			end
+			if withUndo ~= false then
+				recording.run("Polaris: Resolve Assets", applyFixes, false)
+			else
+				applyFixes()
+			end
+		end
+	end
+
+	local remainingErrors = (decalCount - fixedCount) + mismatchCount
+
+	return {
+		ok = remainingErrors == 0,
+		scannedInstances = scannedInstances,
+		scannedReferences = #refs,
+		uniqueAssetCount = #uniqueIds,
+		decalCount = decalCount,
+		mismatchCount = mismatchCount,
+		inaccessibleCount = inaccessibleCount,
+		fixedCount = fixedCount,
+		fixFailedCount = fixFailedCount,
+		remainingErrors = remainingErrors,
+		issues = issues,
+		resolvedImages = resolvedImages,
+		resolvedIds = if #resolvedIds > 0 then resolvedIds else nil,
+	}
 end
 
 return StudioQuery

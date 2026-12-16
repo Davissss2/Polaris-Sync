@@ -31,6 +31,7 @@ mod pull;
 mod pull_instance;
 mod push;
 mod push_instance;
+mod resolve_assets;
 mod save;
 mod serve;
 mod ship;
@@ -188,6 +189,7 @@ impl Cli {
 			Commands::Tree(command) => command.main(),
 			Commands::Check(command) => command.main(),
 			Commands::AuditAssets(command) => command.main(),
+			Commands::ResolveAssets(command) => command.main(),
 			Commands::Mcp(command) => command.main(),
 			Commands::Info(command) => command.main(),
 			Commands::Plugin(command) => command.main(),
@@ -233,6 +235,7 @@ pub enum Commands {
 	Tree(tree::Tree),
 	Check(check::Check),
 	AuditAssets(audit_assets::AuditAssets),
+	ResolveAssets(resolve_assets::ResolveAssets),
 	Mcp(mcp::Mcp),
 	Info(info::Info),
 	Plugin(plugin::Plugin),

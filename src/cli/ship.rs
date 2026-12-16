@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Instant};
 
 use crate::{
 	argon_error, argon_info,
-	cli::{check, client_util, push, smoke_play, Cli},
+	cli::{check, client_util, push, resolve_assets, smoke_play, Cli},
 };
 
 /// 1-shot verified ship pipeline: offline Luau check -> SHA-256 push (--scripts-only) -> smoke-playtest
@@ -35,9 +35,17 @@ pub struct Ship {
 	#[arg(short = 'd', long = "smoke-duration", default_value_t = 3.0)]
 	smoke_duration: f64,
 
+	/// Maximum seconds to wait for Studio Playtest server/client bridges to connect
+	#[arg(long = "boot-timeout", default_value_t = 30)]
+	boot_timeout: u64,
+
 	/// Run client UI audit during smoke playtest (TextFits, overlaps, ScreenOrientation=Sensor)
 	#[arg(long = "check-ui")]
 	check_ui: bool,
+
+	/// Validate SurfaceAppearance/ImageLabel DecalId -> ImageId in Studio before Play
+	#[arg(long = "check-assets")]
+	check_assets: bool,
 
 	/// Optional Luau file or inline script to run on Client during smoke playtest
 	#[arg(long = "client-probe")]
@@ -102,7 +110,9 @@ pub struct ShipOptions {
 	pub verify_scope: String,
 	pub push_timeout_ms: u64,
 	pub smoke_duration: f64,
+	pub boot_timeout_sec: u64,
 	pub check_ui: bool,
+	pub check_assets: bool,
 	pub client_probe: Option<String>,
 	pub server_probe: Option<String>,
 	pub trigger: Option<String>,
@@ -124,7 +134,9 @@ impl Default for ShipOptions {
 			verify_scope: String::from("auto"),
 			push_timeout_ms: 15_000,
 			smoke_duration: 3.0,
+			boot_timeout_sec: 30,
 			check_ui: false,
+			check_assets: false,
 			client_probe: None,
 			server_probe: None,
 			trigger: None,
@@ -150,7 +162,9 @@ impl Ship {
 			verify_scope: self.verify_scope,
 			push_timeout_ms: self.timeout.saturating_mul(1000).clamp(1000, 120_000),
 			smoke_duration: self.smoke_duration,
+			boot_timeout_sec: self.boot_timeout,
 			check_ui: self.check_ui,
+			check_assets: self.check_assets,
 			client_probe: self.client_probe,
 			server_probe: self.server_probe,
 			trigger: self.trigger,
@@ -302,23 +316,58 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 		}));
 	}
 
+	// Optional pre-Play Studio SurfaceAppearance/ImageLabel DecalId -> ImageId validation
+	let mut assets_summary: Option<Value> = None;
+	if opts.check_assets {
+		let assets_val = resolve_assets::run_resolve_assets(target, None, &[], false, false, 30_000)?;
+		let assets_ok = assets_val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+		assets_summary = Some(assets_val.clone());
+		if !assets_ok {
+			let decals = assets_val.get("decalCount").and_then(Value::as_u64).unwrap_or(0);
+			let mismatches = assets_val.get("mismatchCount").and_then(Value::as_u64).unwrap_or(0);
+			let reason = if let Some(err) = assets_val.get("error").and_then(Value::as_str) {
+				format!("Studio asset check failed: {err}")
+			} else {
+				format!(
+					"Studio asset check found {decals} DecalId and {mismatches} asset-type mismatch(es) on SurfaceAppearance/ImageLabel (run `polaris resolve-assets --fix` before Play)"
+				)
+			};
+			return Ok(json!({
+				"ok": false,
+				"verdict": "FAIL",
+				"stage": "assets",
+				"totalDurationMs": total_started.elapsed().as_millis() as u64,
+				"check": Value::Object(check_summary),
+				"push": Value::Object(push_summary),
+				"assets": assets_val,
+				"failureReasons": [reason],
+			}));
+		}
+	}
+
 	// Stage 3: Smoke Playtest (optional skip)
 	if opts.skip_smoke {
-		return Ok(json!({
-			"ok": true,
-			"verdict": "PASS",
-			"stage": "push",
-			"totalDurationMs": total_started.elapsed().as_millis() as u64,
-			"check": Value::Object(check_summary),
-			"push": Value::Object(push_summary),
-			"smoke": { "skipped": true },
-		}));
+		let mut out = serde_json::Map::new();
+		out.insert("ok".into(), json!(true));
+		out.insert("verdict".into(), json!("PASS"));
+		out.insert("stage".into(), json!("push"));
+		out.insert(
+			"totalDurationMs".into(),
+			json!(total_started.elapsed().as_millis() as u64),
+		);
+		out.insert("check".into(), Value::Object(check_summary));
+		out.insert("push".into(), Value::Object(push_summary));
+		if let Some(a) = assets_summary {
+			out.insert("assets".into(), a);
+		}
+		out.insert("smoke".into(), json!({ "skipped": true }));
+		return Ok(Value::Object(out));
 	}
 
 	let smoke_opts = smoke_play::SmokePlayOptions {
 		duration_sec: opts.smoke_duration,
 		void_y: opts.void_y,
-		boot_timeout_sec: 15,
+		boot_timeout_sec: opts.boot_timeout_sec,
 		stop_timeout_sec: 8,
 		require_player: opts.require_player,
 		client_probe: opts.client_probe.clone(),
@@ -341,6 +390,9 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 	);
 	out.insert("check".into(), Value::Object(check_summary));
 	out.insert("push".into(), Value::Object(push_summary));
+	if let Some(a) = assets_summary {
+		out.insert("assets".into(), a);
+	}
 	out.insert("smoke".into(), smoke_val.clone());
 	if !smoke_ok {
 		if let Some(reasons) = smoke_val.get("failureReasons") {

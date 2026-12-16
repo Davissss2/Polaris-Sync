@@ -7,11 +7,12 @@ use std::{
 	process,
 	sync::Arc,
 	thread,
+	time::{Duration, Instant},
 };
 
 use crate::{
 	argon_error, argon_info, argon_warn,
-	cli::{stop, Cli},
+	cli::{client_util, stop, Cli},
 	config::Config,
 	core::Core,
 	ext::PathExt,
@@ -21,6 +22,19 @@ use crate::{
 	server::{self, Server},
 	sessions, util,
 };
+
+fn clean_abs_path(path: &Path) -> String {
+	let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+	let s = abs.to_string_lossy();
+	#[cfg(target_os = "windows")]
+	{
+		s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+	}
+	#[cfg(not(target_os = "windows"))]
+	{
+		s.into_owned()
+	}
+}
 
 #[derive(Subcommand)]
 pub enum ServeSubcommand {
@@ -193,6 +207,10 @@ pub struct Serve {
 	#[arg(short = 'A', long = "async")]
 	run_async: bool,
 
+	/// Run Polaris as a real detached background daemon that survives subshell/terminal exit
+	#[arg(short = 'D', long = "daemon")]
+	daemon: bool,
+
 	/// Require a session token from clients that can modify the project
 	#[arg(long)]
 	secure: bool,
@@ -235,7 +253,7 @@ impl Serve {
 		Config::load_workspace(project_path.get_parent());
 		let config = Config::new();
 
-		if !self.polaris_spawn && (self.run_async || config.run_async) {
+		if !self.polaris_spawn && (self.daemon || self.run_async || config.run_async) {
 			return self.spawn();
 		}
 
@@ -370,7 +388,7 @@ impl Serve {
 	fn serve_multi(self) -> Result<()> {
 		let config = Config::new();
 
-		if !self.polaris_spawn && (self.run_async || config.run_async) {
+		if !self.polaris_spawn && (self.daemon || self.run_async || config.run_async) {
 			return self.spawn();
 		}
 
@@ -460,7 +478,7 @@ impl Serve {
 	fn serve_workspace(self) -> Result<()> {
 		let config = Config::new();
 
-		if !self.polaris_spawn && (self.run_async || config.run_async) {
+		if !self.polaris_spawn && (self.daemon || self.run_async || config.run_async) {
 			return self.spawn();
 		}
 
@@ -586,10 +604,18 @@ impl Serve {
 	}
 
 	fn spawn(self) -> Result<()> {
+		let config = Config::new();
+		let is_daemon = self.daemon;
+		let host_for_probe = self.host.clone().unwrap_or_else(|| config.host.clone());
+		let port_for_probe = self.port.unwrap_or(config.port);
+		let ws_label = self.workspace.as_ref().map(|w| clean_abs_path(w));
+		let scripts_only = self.scripts_only || config.scripts_only;
+		let live = self.live;
+
 		let mut args = vec![String::from("serve")];
 
 		if let Some(project) = self.project {
-			args.push(project.to_string());
+			args.push(clean_abs_path(&project));
 		}
 
 		if let Some(session) = self.session {
@@ -599,13 +625,13 @@ impl Serve {
 		if !self.multi.is_empty() {
 			args.push("--multi".into());
 			for m in self.multi {
-				args.push(m.to_string());
+				args.push(clean_abs_path(&m));
 			}
 		}
 
-		if let Some(workspace) = self.workspace {
+		if let Some(ref ws) = ws_label {
 			args.push("--workspace".into());
-			args.push(workspace.to_string());
+			args.push(ws.clone());
 		}
 
 		if let Some(host) = self.host {
@@ -646,15 +672,98 @@ impl Serve {
 			args.push("--live".into());
 		}
 
-		// Program::spawn automatically appends `--polaris-spawn`
+		if is_daemon {
+			args.push("-y".into());
+		}
+
+		// Program::spawn automatically appends `--polaris-spawn` and detaches from Windows Job Objects
 		Program::new(ProgramName::Polaris).args(args).spawn()?;
+
+		if is_daemon {
+			let address = if port_for_probe > 0 {
+				Some(server::format_address(&host_for_probe, port_for_probe))
+			} else {
+				None
+			};
+
+			let mut healthy = false;
+			let mut pid: Option<u32> = None;
+			let mut detected_address = address.clone();
+
+			let deadline = Instant::now() + Duration::from_secs(5);
+			while Instant::now() < deadline {
+				if let Some(ref addr) = address {
+					let probe = client_util::TargetSession {
+						address: addr.clone(),
+						project_header: None,
+						session_id: None,
+						pid: None,
+					};
+					if client_util::fetch_daemon_status(&probe).is_some() {
+						healthy = true;
+						if let Ok(Some((_, s))) = sessions::find_by_port(port_for_probe) {
+							pid = Some(s.pid);
+						}
+						break;
+					}
+				} else if let Ok(all) = sessions::get_all() {
+					if let Some((_, s)) = all.into_iter().find(|(_, s)| {
+						util::process_exists(s.pid) && s.get_address().is_some_and(|a| {
+							client_util::fetch_daemon_status(&client_util::TargetSession {
+								address: a,
+								project_header: None,
+								session_id: None,
+								pid: Some(s.pid),
+							})
+							.is_some()
+						})
+					}) {
+						healthy = true;
+						pid = Some(s.pid);
+						detected_address = s.get_address();
+						break;
+					}
+				}
+				thread::sleep(Duration::from_millis(120));
+			}
+
+			if Cli::json() {
+				println!(
+					"{}",
+					serde_json::to_string(&serde_json::json!({
+						"ok": healthy,
+						"detached": true,
+						"healthy": healthy,
+						"pid": pid,
+						"address": detected_address,
+						"host": host_for_probe,
+						"port": port_for_probe,
+						"workspace": ws_label,
+						"scriptsOnly": scripts_only,
+						"liveOnly": live,
+					}))?
+				);
+			} else if healthy {
+				argon_info!(
+					"Polaris daemon started detached on {} (PID {}{})",
+					detected_address.as_deref().unwrap_or("-").bold(),
+					pid.map_or_else(|| String::from("?"), |p| p.to_string()),
+					if scripts_only { ", scripts-only" } else { "" }
+				);
+			} else {
+				argon_warn!(
+					"Polaris detached daemon spawned for {} but did not answer /status within 5s",
+					detected_address.as_deref().unwrap_or("-")
+				);
+			}
+		}
 
 		Ok(())
 	}
 
 	fn serve_live(self) -> Result<()> {
 		let config = Config::new();
-		if !self.polaris_spawn && (self.run_async || config.run_async) {
+		if !self.polaris_spawn && (self.daemon || self.run_async || config.run_async) {
 			return self.spawn();
 		}
 
@@ -790,6 +899,48 @@ pub fn spawn_detached_serve(
 
 	let mut prog = Program::new(ProgramName::Polaris);
 	prog.current_dir(project_path.get_parent()).args(args).spawn()?;
+	Ok(())
+}
+
+/// Spawns a detached `polaris serve --workspace <dir>` daemon (used by MCP autoStart).
+pub fn spawn_detached_workspace(
+	workspace_dir: &Path,
+	host: Option<&str>,
+	port: Option<u16>,
+	scripts_only: bool,
+	no_validate: bool,
+	no_switch_plugin: bool,
+) -> Result<()> {
+	let abs_ws = clean_abs_path(workspace_dir);
+	let mut args = vec![String::from("serve"), String::from("--workspace"), abs_ws];
+
+	if let Some(host) = host {
+		args.push("--host".into());
+		args.push(host.to_owned());
+	}
+
+	if let Some(port) = port {
+		args.push("--port".into());
+		args.push(port.to_string());
+	}
+
+	if scripts_only {
+		args.push("--scripts-only".into());
+	}
+
+	if no_validate {
+		args.push("--no-validate".into());
+	}
+
+	if no_switch_plugin {
+		args.push("--no-switch-plugin".into());
+	}
+
+	args.push("-y".into());
+
+	let mut prog = Program::new(ProgramName::Polaris);
+	let work_dir = workspace_dir.parent().unwrap_or(workspace_dir);
+	prog.current_dir(work_dir).args(args).spawn()?;
 	Ok(())
 }
 

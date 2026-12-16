@@ -155,18 +155,33 @@ if RunService:IsRunning() then
 	end
 
 	task.spawn(function()
-		local client = resolvePlaytestClient()
-		if not client or not running then
+		local client: any = nil
+		local subscribed = false
+
+		-- Retry up to 4 times on heavy maps where Client DataModel stalls briefly during MeshPart load
+		for attempt = 1, 4 do
+			if not running then
+				return
+			end
+			client = resolvePlaytestClient()
+			if client and running then
+				local ok = pcall(function()
+					client:subscribe(role, false):expect()
+				end)
+				if ok then
+					subscribed = true
+					break
+				end
+			end
+			if attempt < 4 then
+				task.wait(0.5 * attempt)
+			end
+		end
+
+		if not subscribed or not client or not running then
 			return
 		end
 		activeClient = client
-
-		local ok = pcall(function()
-			client:subscribe(role, false):expect()
-		end)
-		if not ok then
-			return
-		end
 
 		-- Reset previous playtest log buffer when Server DataModel starts a new run,
 		-- then periodically flush warn/error logs to the daemon so they survive Playtest stop.
@@ -175,7 +190,7 @@ if RunService:IsRunning() then
 		end
 		task.spawn(function()
 			while running and client.isSubscribed do
-				task.wait(1.5)
+				task.wait(0.8)
 				if not running then
 					break
 				end
@@ -192,7 +207,7 @@ if RunService:IsRunning() then
 			end)
 
 			if not readOk then
-				task.wait(2)
+				task.wait(1)
 				continue
 			end
 
@@ -219,7 +234,15 @@ if RunService:IsRunning() then
 					end)
 				elseif kind == "GetLogsRequest" and data then
 					task.spawn(function()
-						local qOk, payload = pcall(LogCapture.query, data.level, data.limit, data.contains, data.clear)
+						local qOk, payload = pcall(
+							LogCapture.query,
+							data.level,
+							data.limit,
+							data.contains,
+							data.clear,
+							data.sinceTs,
+							data.includeHistory
+						)
 						client:sendRpcResult(
 							data.requestId,
 							if qOk then payload else { ok = false, error = tostring(payload) }
@@ -244,6 +267,22 @@ if RunService:IsRunning() then
 				elseif kind == "DiagnoseRequest" and data then
 					task.spawn(function()
 						local qOk, payload = pcall(StudioQuery.diagnose, data)
+						client:sendRpcResult(
+							data.requestId,
+							if qOk then payload else { ok = false, error = tostring(payload) }
+						):catch(function() end)
+					end)
+				elseif kind == "SmokeProbeRequest" and data then
+					task.spawn(function()
+						local qOk, payload = pcall(StudioQuery.smokeProbe, data)
+						client:sendRpcResult(
+							data.requestId,
+							if qOk then payload else { ok = false, error = tostring(payload) }
+						):catch(function() end)
+					end)
+				elseif kind == "ResolveAssetsRequest" and data then
+					task.spawn(function()
+						local qOk, payload = pcall(StudioQuery.resolveAssets, data, false)
 						client:sendRpcResult(
 							data.requestId,
 							if qOk then payload else { ok = false, error = tostring(payload) }

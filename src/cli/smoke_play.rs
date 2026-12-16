@@ -5,7 +5,7 @@ use std::{
 	collections::HashSet,
 	path::PathBuf,
 	thread,
-	time::{Duration, Instant},
+	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(target_os = "windows")]
@@ -32,7 +32,7 @@ pub struct SmokePlay {
 	void_y: f64,
 
 	/// Maximum seconds to wait for Studio Playtest server/client bridges to connect
-	#[arg(long, default_value_t = 15)]
+	#[arg(long, default_value_t = 30)]
 	boot_timeout: u64,
 
 	/// Maximum seconds to wait for Studio to return to Edit mode after stopping Play
@@ -104,7 +104,7 @@ impl Default for SmokePlayOptions {
 		Self {
 			duration_sec: 3.0,
 			void_y: -50.0,
-			boot_timeout_sec: 15,
+			boot_timeout_sec: 30,
 			stop_timeout_sec: 8,
 			require_player: true,
 			client_probe: None,
@@ -148,23 +148,26 @@ impl SmokePlay {
 
 		let server_errs = value["serverErrors"].as_array().map_or(0, Vec::len);
 		let client_errs = value["clientErrors"].as_array().map_or(0, Vec::len);
+		let asset_errs = value["assetErrors"].as_array().map_or(0, Vec::len);
 		let warns = value["warnings"].as_array().map_or(0, Vec::len);
 		let spawned = value["playerSpawned"].as_bool().unwrap_or(false);
 
 		if ok {
 			argon_info!(
-				"Smoke playtest PASSED (serverErrors={}, clientErrors={}, warnings={}, playerSpawned={}, playerPos={})",
+				"Smoke playtest PASSED (serverErrors={}, clientErrors={}, assetErrors={}, warnings={}, playerSpawned={}, playerPos={})",
 				server_errs,
 				client_errs,
+				asset_errs,
 				warns,
 				spawned,
 				value["playerPos"]
 			);
 		} else {
 			argon_error!(
-				"Smoke playtest FAILED (serverErrors={}, clientErrors={}, warnings={}, playerSpawned={}, reasons={})",
+				"Smoke playtest FAILED (serverErrors={}, clientErrors={}, assetErrors={}, warnings={}, playerSpawned={}, reasons={})",
 				server_errs,
 				client_errs,
+				asset_errs,
 				warns,
 				spawned,
 				value["failureReasons"]
@@ -281,16 +284,27 @@ fn clear_daemon_playtest_logs(target: &client_util::TargetSession) {
 	.send();
 }
 
-fn fetch_logs_for_mode(target: &client_util::TargetSession, mode: &str, timeout_ms: u64) -> Vec<Value> {
+fn fetch_logs_for_mode(
+	target: &client_util::TargetSession,
+	mode: &str,
+	timeout_ms: u64,
+	since_ts: Option<u64>,
+	include_history: bool,
+) -> Vec<Value> {
 	let client = client_util::shared_client();
+	let mut payload = json!({
+		"level": "warn",
+		"limit": 200,
+		"clear": false,
+		"mode": mode,
+		"includeHistory": include_history,
+		"timeoutMs": timeout_ms,
+	});
+	if let Some(ts) = since_ts {
+		payload["sinceTs"] = json!(ts);
+	}
 	let resp = match client_util::with_headers_timeout(
-		client.post(format!("{}/logs", target.address)).json(&json!({
-			"level": "warn",
-			"limit": 200,
-			"clear": false,
-			"mode": mode,
-			"timeoutMs": timeout_ms,
-		})),
+		client.post(format!("{}/logs", target.address)).json(&payload),
 		target,
 		timeout_ms + 2000,
 	)
@@ -306,6 +320,90 @@ fn fetch_logs_for_mode(target: &client_util::TargetSession, mode: &str, timeout_
 	val.get("logs").and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
+fn run_native_smoke_probe(
+	target: &client_util::TargetSession,
+	mode: &str,
+	void_y: f64,
+	check_ui: bool,
+	wait_character_sec: f64,
+	collect_logs: bool,
+	since_ts: Option<u64>,
+	timeout_ms: u64,
+) -> Result<Value> {
+	let client = client_util::shared_client();
+	let mut payload = json!({
+		"mode": mode,
+		"voidY": void_y,
+		"checkUi": check_ui,
+		"waitCharacterSec": wait_character_sec,
+		"collectLogs": collect_logs,
+		"timeoutMs": timeout_ms,
+	});
+	if let Some(ts) = since_ts {
+		payload["sinceTs"] = json!(ts);
+	}
+	let resp = client_util::with_headers_timeout(
+		client.post(format!("{}/smoke-probe", target.address)).json(&payload),
+		target,
+		timeout_ms + 3000,
+	)
+	.send()?;
+	let status = resp.status();
+	let val: Value = resp.json()?;
+	if !status.is_success() && val.get("ok").and_then(Value::as_bool) != Some(false) {
+		anyhow::bail!("Native smoke probe HTTP {status}");
+	}
+	Ok(val)
+}
+
+pub(crate) fn is_engine_asset_error_msg(msg: &str) -> bool {
+	let low = msg.to_ascii_lowercase();
+	if low.contains("unable to generate surfaceappearance")
+		|| low.contains("asset type does not match requested type")
+		|| low.contains("invalid contentid")
+		|| low.contains("invalid content")
+	{
+		return true;
+	}
+	if low.contains("surfaceappearance")
+		&& (low.contains("unable")
+			|| low.contains("failed")
+			|| low.contains("error")
+			|| low.contains("invalid")
+			|| low.contains("not match"))
+	{
+		return true;
+	}
+	if low.contains("contentid")
+		&& (low.contains("invalid")
+			|| low.contains("failed")
+			|| low.contains("unable")
+			|| low.contains("error")
+			|| low.contains("not match")
+			|| low.contains("mismatch")
+			|| low.contains("denied")
+			|| low.contains("403")
+			|| low.contains("404"))
+	{
+		return true;
+	}
+	if (low.contains("failed to load") || low.contains("unable to download") || low.contains("could not fetch"))
+		&& (low.contains("rbxassetid")
+			|| low.contains("content")
+			|| low.contains("surfaceappearance")
+			|| low.contains("texture")
+			|| low.contains("image")
+			|| low.contains("decal")
+			|| low.contains("mesh")
+			|| low.contains("sound")
+			|| low.contains("animation"))
+	{
+		return true;
+	}
+	false
+}
+
+#[cfg(test)]
 fn build_player_probe_luau(void_y: f64) -> String {
 	format!(
 		r#"
@@ -368,6 +466,7 @@ fn resolve_luau_input(raw: &str) -> Result<String> {
 	Ok(raw.to_owned())
 }
 
+#[cfg(test)]
 fn build_ui_check_luau() -> &'static str {
 	r#"
 local Players = game:GetService("Players")
@@ -519,12 +618,14 @@ fn push_dedup_logs(
 	entries: Vec<Value>,
 	default_role: &str,
 	seen: &mut HashSet<(String, String, String)>,
+	seen_asset_msgs: &mut HashSet<String>,
 	server_errors: &mut Vec<Value>,
 	client_errors: &mut Vec<Value>,
+	asset_errors: &mut Vec<Value>,
 	warnings: &mut Vec<Value>,
 ) {
 	for mut entry in entries {
-		let level = entry
+		let mut level = entry
 			.get("level")
 			.and_then(Value::as_str)
 			.unwrap_or("warn")
@@ -533,6 +634,16 @@ fn push_dedup_logs(
 		if msg.is_empty() {
 			continue;
 		}
+		let is_asset_err = entry.get("assetError").and_then(Value::as_bool).unwrap_or(false)
+			|| is_engine_asset_error_msg(&msg);
+		if is_asset_err && level != "error" {
+			level = String::from("error");
+			if let Some(obj) = entry.as_object_mut() {
+				obj.insert("level".into(), Value::String(String::from("error")));
+				obj.insert("assetError".into(), Value::Bool(true));
+			}
+		}
+
 		let role = entry
 			.get("role")
 			.and_then(Value::as_str)
@@ -540,20 +651,26 @@ fn push_dedup_logs(
 			.unwrap_or(default_role)
 			.to_ascii_lowercase();
 
-		let key = (role.clone(), level.clone(), msg);
-		if !seen.insert(key) {
-			continue;
-		}
-
 		if let Some(obj) = entry.as_object_mut() {
 			obj.entry("role".to_owned())
 				.or_insert_with(|| Value::String(role.clone()));
 		}
 
+		if is_asset_err && seen_asset_msgs.insert(msg.clone()) {
+			asset_errors.push(entry.clone());
+		}
+
+		let key = (role.clone(), level.clone(), msg);
+		if !seen.insert(key) {
+			continue;
+		}
+
 		if level == "error" {
 			if role == "client" {
 				client_errors.push(entry);
-			} else {
+			} else if role == "server" {
+				server_errors.push(entry);
+			} else if !is_asset_err {
 				server_errors.push(entry);
 			}
 		} else if level == "warn" {
@@ -587,7 +704,7 @@ fn stop_play_and_wait(target: &client_util::TargetSession, target_title: Option<
 
 pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptions) -> Result<Value> {
 	let duration_sec = opts.duration_sec.clamp(0.5, 30.0);
-	let boot_timeout_sec = opts.boot_timeout_sec.clamp(3, 60);
+	let boot_timeout_sec = opts.boot_timeout_sec.clamp(3, 120);
 	let stop_timeout_sec = opts.stop_timeout_sec.clamp(2, 30);
 
 	let initial_status = match client_util::fetch_daemon_status(target) {
@@ -599,6 +716,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 				"error": format!("Polaris daemon at {} did not respond to /status", target.address),
 				"serverErrors": [],
 				"clientErrors": [],
+				"assetErrors": [],
 				"warnings": [],
 				"playerPos": null,
 			}));
@@ -612,6 +730,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			"error": "No Studio editor connected to run smoke playtest",
 			"serverErrors": [],
 			"clientErrors": [],
+			"assetErrors": [],
 			"warnings": [],
 			"playerPos": null,
 		}));
@@ -627,6 +746,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			"error": "Roblox Studio is already in Play mode. Stop Playtest before running polaris_smoke_play.",
 			"serverErrors": [],
 			"clientErrors": [],
+			"assetErrors": [],
 			"warnings": [],
 			"playerPos": null,
 		}));
@@ -641,6 +761,11 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		.filter(|s| !s.trim().is_empty());
 
 	clear_daemon_playtest_logs(target);
+	let playtest_start_ts = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_secs()
+		.saturating_sub(1);
 
 	let started_at = Instant::now();
 	if let Err(err) = send_play_shortcut(target_title.as_deref()) {
@@ -650,43 +775,68 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			"error": err.to_string(),
 			"serverErrors": [],
 			"clientErrors": [],
+			"assetErrors": [],
 			"warnings": [],
 			"playerPos": null,
 		}));
 	}
 
-	// Wait for Playtest server + client bridges to attach
+	// Adaptive wait for Playtest Server + Client bridges to attach.
+	// Heavy maps (300+ MeshParts) often attach Server in ~1-2s while Client takes 6-25s to replicate.
+	// Never cut Client off after a tiny 2.5s window; wait adaptively up to boot_timeout (or adaptive grace)
+	// and break IMMEDIATELY once both Server and Client are connected.
 	let boot_deadline = Instant::now() + Duration::from_secs(boot_timeout_sec);
+	let max_total_boot_deadline = started_at + Duration::from_secs(boot_timeout_sec.saturating_add(30).min(120));
+	let adaptive_client_grace = Duration::from_secs(boot_timeout_sec.clamp(12, 45));
+
 	let mut server_connected = false;
 	let mut client_connected = false;
 	let mut first_role_at: Option<Instant> = None;
+	let mut client_connected_at: Option<Instant> = None;
 
-	while Instant::now() < boot_deadline {
+	loop {
+		let now = Instant::now();
+		let effective_deadline = if let Some(first_t) = first_role_at {
+			boot_deadline
+				.max(first_t + adaptive_client_grace)
+				.min(max_total_boot_deadline)
+		} else {
+			boot_deadline
+		};
+		if now >= effective_deadline {
+			break;
+		}
+
 		thread::sleep(Duration::from_millis(150));
 		if let Some(st) = client_util::fetch_daemon_status(target) {
-			server_connected = has_role(&st, "server");
-			client_connected = has_role(&st, "client");
+			let srv = has_role(&st, "server");
+			let cli = has_role(&st, "client");
+			server_connected = server_connected || srv;
+			if cli && !client_connected {
+				client_connected = true;
+				client_connected_at = Some(Instant::now());
+			}
 			if server_connected && client_connected {
 				break;
 			}
 			if (server_connected || client_connected) && first_role_at.is_none() {
 				first_role_at = Some(Instant::now());
 			}
-			// If one role connected, give the second role up to 2.5s before proceeding
-			if let Some(t) = first_role_at {
-				if t.elapsed() >= Duration::from_millis(2500) {
-					break;
-				}
-			}
 		}
 	}
 	let boot_time_ms = started_at.elapsed().as_millis() as u64;
+	let client_wait_ms = match (first_role_at, client_connected_at) {
+		(Some(f), Some(c)) if c >= f => Some(c.duration_since(f).as_millis() as u64),
+		_ => None,
+	};
 
 	let mut failure_reasons: Vec<String> = Vec::new();
 	let mut server_errors: Vec<Value> = Vec::new();
 	let mut client_errors: Vec<Value> = Vec::new();
+	let mut asset_errors: Vec<Value> = Vec::new();
 	let mut warnings: Vec<Value> = Vec::new();
 	let mut seen_logs: HashSet<(String, String, String)> = HashSet::new();
+	let mut seen_asset_msgs: HashSet<String> = HashSet::new();
 
 	let mut player_spawned = false;
 	let mut fell_to_void = false;
@@ -695,6 +845,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 	let mut humanoid_health: Option<f64> = None;
 	let mut humanoid_state: Option<String> = None;
 	let mut probe_error: Option<String> = None;
+	let mut probe_native = false;
 	let mut trigger_result: Option<Value> = None;
 	let mut ui_check_result: Option<Value> = None;
 	let mut client_probe_result: Option<Value> = None;
@@ -708,43 +859,91 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 		// Let the game run for `duration_sec`
 		thread::sleep(Duration::from_secs_f64(duration_sec));
 
-		// Re-check connected roles right before probing
+		// Re-check connected roles right before probing (Client may have finished connecting during duration)
 		if let Some(st) = client_util::fetch_daemon_status(target) {
 			server_connected = server_connected || has_role(&st, "server");
 			client_connected = client_connected || has_role(&st, "client");
 		}
 
-		// Probe LocalPlayer spawn + position + void check
+		// Native plugin probe (zero loadstring dependency!) for playerPos + void check + optional UI check
 		let probe_mode = if client_connected { "client" } else { "server" };
-		let probe_code = build_player_probe_luau(opts.void_y);
-		match exec::run_exec(target, &probe_code, probe_mode, 5000, true, false, false) {
-			Ok(res) if res.ok => {
-				player_spawned = res.result.get("spawned").and_then(Value::as_bool).unwrap_or(false);
-				fell_to_void = res.result.get("fellToVoid").and_then(Value::as_bool).unwrap_or(false);
-				if let Some(pos) = res.result.get("playerPos") {
+		let combined_ui_in_first_probe = opts.check_ui && opts.trigger.is_none() && client_connected;
+
+		match run_native_smoke_probe(
+			target,
+			probe_mode,
+			opts.void_y,
+			combined_ui_in_first_probe,
+			3.0,
+			true,
+			Some(playtest_start_ts),
+			15_000,
+		) {
+			Ok(res) if res.get("ok").and_then(Value::as_bool) == Some(true) => {
+				probe_native = res.get("native").and_then(Value::as_bool).unwrap_or(true);
+				player_spawned = res.get("spawned").and_then(Value::as_bool).unwrap_or(false);
+				fell_to_void = res.get("fellToVoid").and_then(Value::as_bool).unwrap_or(false);
+				if let Some(pos) = res.get("playerPos") {
 					if !pos.is_null() {
 						player_pos = pos.clone();
 					}
 				}
-				player_name = res.result.get("playerName").and_then(Value::as_str).map(str::to_owned);
-				humanoid_health = res.result.get("humanoidHealth").and_then(Value::as_f64);
-				humanoid_state = res
-					.result
-					.get("humanoidState")
-					.and_then(Value::as_str)
-					.map(str::to_owned);
+				player_name = res.get("playerName").and_then(Value::as_str).map(str::to_owned);
+				humanoid_health = res.get("humanoidHealth").and_then(Value::as_f64);
+				humanoid_state = res.get("humanoidState").and_then(Value::as_str).map(str::to_owned);
+
+				if let Some(logs) = res.get("logs").and_then(Value::as_array) {
+					push_dedup_logs(
+						logs.clone(),
+						probe_mode,
+						&mut seen_logs,
+						&mut seen_asset_msgs,
+						&mut server_errors,
+						&mut client_errors,
+						&mut asset_errors,
+						&mut warnings,
+					);
+				}
+
+				if combined_ui_in_first_probe {
+					if let Some(ui) = res.get("uiCheck") {
+						let ui_ok = ui.get("ok").and_then(Value::as_bool).unwrap_or(true);
+						if !ui_ok {
+							let to = ui.get("textOverflowCount").and_then(Value::as_u64).unwrap_or(0);
+							let ov = ui.get("overlapCount").and_then(Value::as_u64).unwrap_or(0);
+							let sen = ui.get("sensorOrientation").and_then(Value::as_bool).unwrap_or(false);
+							if let Some(ui_err) = ui.get("error").and_then(Value::as_str) {
+								failure_reasons.push(format!("UI check failed: {ui_err}"));
+							} else {
+								failure_reasons.push(format!(
+									"UI check failed (textOverflow={to}, overlaps={ov}, sensorOrientation={sen})"
+								));
+							}
+						}
+						ui_check_result = Some(ui.clone());
+					}
+				}
 			}
 			Ok(res) => {
-				probe_error = res
-					.error
-					.or_else(|| Some(String::from("Player probe returned ok=false")));
+				let err_code = res.get("errorCode").and_then(Value::as_str).unwrap_or("");
+				let err_msg = res
+					.get("error")
+					.and_then(Value::as_str)
+					.unwrap_or("Native smoke probe returned ok=false");
+				if err_code == "SMOKE_PROBE_TIMEOUT" {
+					probe_error = Some(format!(
+						"{err_msg} (reinstall updated Polaris.rbxm if Studio plugin predates native SmokeProbeRequest)"
+					));
+				} else {
+					probe_error = Some(err_msg.to_owned());
+				}
 			}
 			Err(err) => {
 				probe_error = Some(err.to_string());
 			}
 		}
 
-		// Optional Core Loop trigger action (e.g. click/attack/remote) before UI & custom probes
+		// Optional Core Loop trigger action (e.g. click/attack/remote) before post-trigger UI & custom probes
 		if let Some(ref raw_trigger) = opts.trigger {
 			let trig_mode = match opts.trigger_mode.to_ascii_lowercase().as_str() {
 				"server" if server_connected => "server",
@@ -783,28 +982,38 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			}
 		}
 
-		// Optional UI audit on Client (TextFits, AbsolutePosition/Size overlap, ScreenOrientation=Sensor)
-		if opts.check_ui {
+		// Native UI audit on Client (when not already collected in first probe, e.g. after trigger)
+		if opts.check_ui && ui_check_result.is_none() {
 			if client_connected {
-				match exec::run_exec(target, build_ui_check_luau(), "client", 8000, true, false, false) {
-					Ok(res) if res.ok => {
-						let ui_ok = res.result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+				match run_native_smoke_probe(
+					target,
+					"client",
+					opts.void_y,
+					true,
+					0.5,
+					false,
+					Some(playtest_start_ts),
+					12_000,
+				) {
+					Ok(res) if res.get("ok").and_then(Value::as_bool) == Some(true) => {
+						let ui = res.get("uiCheck").cloned().unwrap_or_else(|| json!({ "ok": true }));
+						let ui_ok = ui.get("ok").and_then(Value::as_bool).unwrap_or(true);
 						if !ui_ok {
-							let to = res.result.get("textOverflowCount").and_then(Value::as_u64).unwrap_or(0);
-							let ov = res.result.get("overlapCount").and_then(Value::as_u64).unwrap_or(0);
-							let sen = res
-								.result
-								.get("sensorOrientation")
-								.and_then(Value::as_bool)
-								.unwrap_or(false);
+							let to = ui.get("textOverflowCount").and_then(Value::as_u64).unwrap_or(0);
+							let ov = ui.get("overlapCount").and_then(Value::as_u64).unwrap_or(0);
+							let sen = ui.get("sensorOrientation").and_then(Value::as_bool).unwrap_or(false);
 							failure_reasons.push(format!(
 								"UI check failed (textOverflow={to}, overlaps={ov}, sensorOrientation={sen})"
 							));
 						}
-						ui_check_result = Some(res.result);
+						ui_check_result = Some(ui);
 					}
 					Ok(res) => {
-						let err = res.error.unwrap_or_else(|| String::from("UI check failed"));
+						let err = res
+							.get("error")
+							.and_then(Value::as_str)
+							.unwrap_or("Native UI check failed")
+							.to_owned();
 						failure_reasons.push(format!("UI check execution failed: {err}"));
 						ui_check_result = Some(json!({ "ok": false, "error": err }));
 					}
@@ -890,26 +1099,30 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 			}
 		}
 
-		// Pull live logs from both server and client BEFORE stopping Playtest
+		// Pull live logs (including LogService:GetLogHistory engine/asset errors) BEFORE stopping Playtest
 		if server_connected {
-			let srv_logs = fetch_logs_for_mode(target, "server", 3000);
+			let srv_logs = fetch_logs_for_mode(target, "server", 3000, Some(playtest_start_ts), true);
 			push_dedup_logs(
 				srv_logs,
 				"server",
 				&mut seen_logs,
+				&mut seen_asset_msgs,
 				&mut server_errors,
 				&mut client_errors,
+				&mut asset_errors,
 				&mut warnings,
 			);
 		}
 		if client_connected {
-			let cli_logs = fetch_logs_for_mode(target, "client", 3000);
+			let cli_logs = fetch_logs_for_mode(target, "client", 3000, Some(playtest_start_ts), true);
 			push_dedup_logs(
 				cli_logs,
 				"client",
 				&mut seen_logs,
+				&mut seen_asset_msgs,
 				&mut server_errors,
 				&mut client_errors,
+				&mut asset_errors,
 				&mut warnings,
 			);
 		}
@@ -925,13 +1138,37 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 
 	// Wait briefly for Unloading final log flush and merge persisted lastPlaytest logs
 	thread::sleep(Duration::from_millis(250));
-	let persisted_logs = fetch_logs_for_mode(target, "lastPlaytest", 2000);
+	let persisted_logs = fetch_logs_for_mode(target, "lastPlaytest", 2000, None, false);
 	push_dedup_logs(
 		persisted_logs,
 		"server",
 		&mut seen_logs,
+		&mut seen_asset_msgs,
 		&mut server_errors,
 		&mut client_errors,
+		&mut asset_errors,
+		&mut warnings,
+	);
+
+	// Also inspect main Studio Edit LogService history since Playtest start to catch C++ rendering/asset
+	// errors (e.g. `Unable to generate SurfaceAppearance`, `Asset type does not match requested type`,
+	// `Invalid ContentId`) that Roblox sometimes emits only to the host Studio Output.
+	let edit_engine_logs = fetch_logs_for_mode(target, "edit", 2500, Some(playtest_start_ts), true);
+	let engine_only: Vec<Value> = edit_engine_logs
+		.into_iter()
+		.filter(|entry| {
+			let msg = entry.get("msg").and_then(Value::as_str).unwrap_or("");
+			entry.get("assetError").and_then(Value::as_bool).unwrap_or(false) || is_engine_asset_error_msg(msg)
+		})
+		.collect();
+	push_dedup_logs(
+		engine_only,
+		"engine",
+		&mut seen_logs,
+		&mut seen_asset_msgs,
+		&mut server_errors,
+		&mut client_errors,
+		&mut asset_errors,
 		&mut warnings,
 	);
 
@@ -940,6 +1177,12 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 	}
 	if !client_errors.is_empty() {
 		failure_reasons.push(format!("{} client runtime error(s)", client_errors.len()));
+	}
+	if !asset_errors.is_empty() {
+		failure_reasons.push(format!(
+			"{} engine/asset error(s) (SurfaceAppearance/ContentId/AssetType)",
+			asset_errors.len()
+		));
 	}
 	if server_connected || client_connected {
 		if let Some(ref pe) = probe_error {
@@ -961,8 +1204,12 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 
 	let mut out = serde_json::Map::new();
 	out.insert("ok".into(), json!(ok));
+	out.insert("nativeProbe".into(), json!(probe_native));
 	out.insert("durationSec".into(), json!(duration_sec));
 	out.insert("bootTimeMs".into(), json!(boot_time_ms));
+	if let Some(cw) = client_wait_ms {
+		out.insert("clientWaitMs".into(), json!(cw));
+	}
 	out.insert("stoppedCleanly".into(), json!(stopped_cleanly));
 	out.insert("serverConnected".into(), json!(server_connected));
 	out.insert("clientConnected".into(), json!(client_connected));
@@ -996,6 +1243,7 @@ pub fn run_smoke_play(target: &client_util::TargetSession, opts: &SmokePlayOptio
 	}
 	out.insert("serverErrors".into(), Value::Array(server_errors));
 	out.insert("clientErrors".into(), Value::Array(client_errors));
+	out.insert("assetErrors".into(), Value::Array(asset_errors));
 	out.insert("warnings".into(), Value::Array(warnings));
 	if !failure_reasons.is_empty() {
 		out.insert("failureReasons".into(), json!(failure_reasons));
@@ -1009,10 +1257,12 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn deduplicates_and_separates_server_client_logs() {
+	fn deduplicates_and_separates_server_client_and_asset_logs() {
 		let mut seen = HashSet::new();
+		let mut seen_assets = HashSet::new();
 		let mut srv_err = Vec::new();
 		let mut cli_err = Vec::new();
+		let mut asset_err = Vec::new();
 		let mut warns = Vec::new();
 
 		let batch = vec![
@@ -1020,17 +1270,45 @@ mod tests {
 			json!({ "role": "server", "level": "error", "msg": "nil index", "stack": "Main:12" }),
 			json!({ "role": "client", "level": "error", "msg": "UI missing", "stack": "HUD:44" }),
 			json!({ "role": "client", "level": "warn", "msg": "slow load" }),
+			json!({ "role": "engine", "level": "output", "msg": "Unable to generate SurfaceAppearance for ChairTemplate: Asset type does not match requested type" }),
+			json!({ "role": "client", "level": "error", "msg": "Unable to generate SurfaceAppearance for ChairTemplate: Asset type does not match requested type" }),
 		];
 
-		push_dedup_logs(batch, "server", &mut seen, &mut srv_err, &mut cli_err, &mut warns);
+		push_dedup_logs(
+			batch,
+			"server",
+			&mut seen,
+			&mut seen_assets,
+			&mut srv_err,
+			&mut cli_err,
+			&mut asset_err,
+			&mut warns,
+		);
 		assert_eq!(srv_err.len(), 1);
-		assert_eq!(cli_err.len(), 1);
+		assert_eq!(cli_err.len(), 2);
+		assert_eq!(asset_err.len(), 1);
 		assert_eq!(warns.len(), 1);
+	}
+
+	#[test]
+	fn detects_surface_appearance_and_content_id_engine_errors() {
+		assert!(is_engine_asset_error_msg(
+			"Unable to generate SurfaceAppearance for Workspace.ChairTemplate.SurfaceAppearance"
+		));
+		assert!(is_engine_asset_error_msg(
+			"Asset type does not match requested type"
+		));
+		assert!(is_engine_asset_error_msg(
+			"Invalid ContentId rbxassetid://999999 on SurfaceAppearance.ColorMap"
+		));
+		assert!(!is_engine_asset_error_msg("Player spawned cleanly at (0, 5, 0)"));
 	}
 
 	#[test]
 	fn ui_check_luau_has_valid_syntax() {
 		let issues = crate::luau_check::validate_luau(build_ui_check_luau(), Some("ui_check.luau"));
 		assert!(issues.is_empty(), "UI check Luau syntax issues: {issues:?}");
+		let p_issues = crate::luau_check::validate_luau(&build_player_probe_luau(-50.0), Some("player_probe.luau"));
+		assert!(p_issues.is_empty(), "Player probe Luau syntax issues: {p_issues:?}");
 	}
 }
