@@ -47,7 +47,7 @@ pub struct Exec {
 	#[arg(short = 'm', long, value_enum, default_value_t = ExecMode::Edit)]
 	mode: ExecMode,
 
-	/// Timeout in seconds waiting for Studio execution result
+	/// Timeout in seconds waiting for Studio execution result (default: 15, max: 300; use 60-90+ for asset installers)
 	#[arg(short = 't', long, default_value_t = 15)]
 	timeout: u64,
 
@@ -104,7 +104,7 @@ impl Exec {
 
 		let project_path = client_util::resolve_optional_project(self.project);
 		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
-		let timeout_ms = self.timeout.saturating_mul(1000).clamp(1000, 120_000);
+		let timeout_ms = normalize_exec_timeout_ms(self.timeout);
 
 		let exec_res = run_exec(
 			&target,
@@ -216,7 +216,7 @@ pub fn run_exec_with_rollback(
 	let response = client_util::with_headers_timeout(
 		client.post(url).header(CONTENT_TYPE, "application/msgpack").body(body),
 		target,
-		timeout_ms + 5000,
+		timeout_ms.saturating_add(7_500),
 	)
 	.send()?;
 
@@ -253,5 +253,31 @@ pub fn run_exec_with_rollback(
 			mode: mode.to_owned(),
 			duration_ms: 0,
 		})
+	}
+}
+
+pub use crate::constants::MAX_EXEC_TIMEOUT_MS;
+
+pub fn normalize_exec_timeout_ms(timeout_secs: u64) -> u64 {
+	timeout_secs.saturating_mul(1000).clamp(1000, MAX_EXEC_TIMEOUT_MS)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parses_timeout_flag_and_clamps_up_to_300s() {
+		let parsed = Exec::try_parse_from(["exec", "return 1", "--timeout", "90"]).unwrap();
+		assert_eq!(parsed.timeout, 90);
+		assert_eq!(normalize_exec_timeout_ms(parsed.timeout), 90_000);
+
+		let default_exec = Exec::try_parse_from(["exec", "return 1"]).unwrap();
+		assert_eq!(default_exec.timeout, 15);
+		assert_eq!(normalize_exec_timeout_ms(default_exec.timeout), 15_000);
+
+		let short_flag = Exec::try_parse_from(["exec", "--file", "install.luau", "-t", "600"]).unwrap();
+		assert_eq!(normalize_exec_timeout_ms(short_flag.timeout), 300_000);
+		assert_eq!(normalize_exec_timeout_ms(0), 1_000);
 	}
 }

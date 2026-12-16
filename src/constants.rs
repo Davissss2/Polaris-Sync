@@ -17,6 +17,9 @@ pub const TEMPLATES_VERSION: u8 = 5;
 // currently it is 512 MiB but it is a huge overkill
 pub const MAX_PAYLOAD_SIZE: usize = 536_870_912;
 
+/// Maximum timeout allowed for `polaris exec` / `polaris_exec` (5 minutes)
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
+
 /// How long the server should wait for the changes to
 /// appear in the queue before manually "timing out"
 /// the client request and sending back an empty `Changes`.

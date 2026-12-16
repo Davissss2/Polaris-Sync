@@ -18,6 +18,14 @@ pub struct List {
 struct SessionEntry {
 	id: String,
 	project: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	active_project: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	active_project_path: Option<String>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	multi_project: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	route_count: Option<usize>,
 	address: Option<String>,
 	pid: u32,
 	running: bool,
@@ -46,13 +54,44 @@ impl List {
 					None
 				};
 
+				let multi_project = status
+					.as_ref()
+					.map(|s| s.multi_project)
+					.unwrap_or(session.projects.len() > 1);
+				let route_count = status
+					.as_ref()
+					.filter(|s| s.route_count > 1)
+					.map(|s| s.route_count)
+					.or_else(|| (session.projects.len() > 1).then_some(session.projects.len()));
+				let active_project = status.as_ref().and_then(|s| {
+					s.active_project.clone().or_else(|| {
+						(!s.clients.is_empty() && !s.project_name.is_empty()).then(|| s.project_name.clone())
+					})
+				});
+				let active_project_path = status.as_ref().and_then(|s| {
+					s.active_project_path.clone().or_else(|| {
+						(!s.clients.is_empty() && !s.project_path.is_empty()).then(|| s.project_path.clone())
+					})
+				});
+				let display_project_path = active_project_path.clone().or_else(|| {
+					if multi_project {
+						None
+					} else {
+						session.project.as_ref().map(|path| path.to_string_lossy().to_string())
+					}
+				});
+
 				SessionEntry {
 					healthy,
 					clients: status.as_ref().map(|status| status.clients.clone()),
 					pending: status.as_ref().and_then(|status| status.pending.clone()),
 					place_id: status.and_then(|status| status.place_id),
 					id,
-					project: session.project.as_ref().map(|path| path.to_string_lossy().to_string()),
+					project: display_project_path,
+					active_project,
+					active_project_path,
+					multi_project,
+					route_count,
 					address,
 					pid: session.pid,
 					running,
@@ -79,9 +118,10 @@ impl List {
 		table.set_header(vec!["ID", "Project", "Address", "PID", "Status", "Clients", "Pending"]);
 
 		for entry in entries {
+			let project_label = format_entry_project(&entry);
 			table.add_row(vec![
 				entry.id,
-				project_name(entry.project.as_deref()),
+				project_label,
 				entry.address.unwrap_or_else(|| String::from("-")),
 				entry.pid.to_string(),
 				if entry.healthy {
@@ -107,6 +147,23 @@ impl List {
 
 		Ok(())
 	}
+}
+
+fn format_entry_project(entry: &SessionEntry) -> String {
+	if let Some(ref active) = entry.active_project {
+		if entry.multi_project {
+			return format!("{active} (workspace)");
+		}
+		return active.clone();
+	}
+	if entry.multi_project {
+		let count = entry.route_count.unwrap_or(0);
+		if count > 0 {
+			return format!("workspace ({count} projects)");
+		}
+		return String::from("workspace");
+	}
+	project_name(entry.project.as_deref())
 }
 
 fn project_name(path: Option<&str>) -> String {
@@ -147,6 +204,18 @@ struct StatusResponse {
 	/// Older servers do not send this field at all
 	#[serde(default)]
 	place_id: Option<u64>,
+	#[serde(default)]
+	project_name: String,
+	#[serde(default)]
+	project_path: String,
+	#[serde(default)]
+	active_project: Option<String>,
+	#[serde(default)]
+	active_project_path: Option<String>,
+	#[serde(default)]
+	multi_project: bool,
+	#[serde(default)]
+	route_count: usize,
 }
 
 /// Asks the session which editors are attached to it and what it is waiting on.

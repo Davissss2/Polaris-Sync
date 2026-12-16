@@ -32,6 +32,11 @@ struct Status {
 	/// Bound project metadata
 	project_name: String,
 	project_path: String,
+	/// Active project actually resolved by connected Studio placeId/gameId (in workspace mode)
+	#[serde(skip_serializing_if = "Option::is_none")]
+	active_project: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	active_project_path: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	bound_game_id: Option<u64>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -95,6 +100,17 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 	};
 
 	let route_count = router.list_routes().len();
+	let multi_project = route_count > 1;
+	let (active_project, active_project_path) = if !clients.is_empty() {
+		(Some(project_name.clone()), Some(project_path.clone()))
+	} else if let Some(connected) = router.connected_core() {
+		let p = connected.project();
+		(Some(p.name.clone()), Some(p.path.to_string_lossy().to_string()))
+	} else if !multi_project {
+		(Some(project_name.clone()), Some(project_path.clone()))
+	} else {
+		(None, None)
+	};
 	let client_relay_ready = !clients.is_empty() && queue.has_client_with_role("server") && core.client_relay_ready();
 
 	HttpResponse::Ok().json(Status {
@@ -107,6 +123,8 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 		team_create,
 		project_name,
 		project_path,
+		active_project,
+		active_project_path,
 		bound_game_id,
 		bound_place_ids,
 		scripts_only,
@@ -116,7 +134,7 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 		pending_playtest_changes,
 		validation_errors,
 		client_relay_ready,
-		multi_project: route_count > 1,
+		multi_project,
 		route_count,
 	})
 }

@@ -59,6 +59,14 @@ pub struct StatusReport {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub project_path: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub active_project: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub active_project_path: Option<String>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub multi_project: bool,
+	#[serde(default, skip_serializing_if = "is_zero_usize")]
+	pub route_count: usize,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub bound_game_id: Option<u64>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub bound_place_ids: Vec<u64>,
@@ -82,6 +90,10 @@ pub struct StatusReport {
 	pub warnings: Vec<String>,
 }
 
+fn is_zero_usize(n: &usize) -> bool {
+	*n == 0
+}
+
 impl Status {
 	pub fn main(self) -> Result<()> {
 		let report = collect_status(self.project, self.session, self.host, self.port)?;
@@ -94,9 +106,21 @@ impl Status {
 			return Ok(());
 		}
 
+		let project_label = report
+			.active_project
+			.as_deref()
+			.or(report.project_name.as_deref())
+			.unwrap_or("-");
+		let ws_suffix = if report.multi_project {
+			format!(" (workspace: {} projects)", report.route_count)
+		} else {
+			String::new()
+		};
+
 		argon_info!(
-			"Project: {}\nDaemon: {} ({})\nStudio: {} (mode: {}, team create: {})\nPlace check: {} (project placeIds: {:?}, Studio placeId: {:?})",
-			report.project_name.as_deref().unwrap_or("-").bold(),
+			"Project: {}{}\nDaemon: {} ({})\nStudio: {} (mode: {}, team create: {})\nPlace check: {} (project placeIds: {:?}, Studio placeId: {:?})",
+			project_label.bold(),
+			ws_suffix,
 			if report.daemon_healthy { "healthy" } else if report.daemon_running { "unresponsive" } else { "stopped" },
 			report.address.as_deref().unwrap_or("-"),
 			if report.studio_connected {
@@ -246,6 +270,52 @@ pub fn collect_status(
 	let pending_playtest_changes = daemon_status.as_ref().map_or(0, |s| s.pending_playtest_changes);
 	let place_id_mismatch = place_match == "mismatch";
 
+	let multi_project = daemon_status.as_ref().is_some_and(|s| s.multi_project);
+	let route_count = daemon_status.as_ref().map_or(0, |s| s.route_count);
+	let active_project = daemon_status
+		.as_ref()
+		.and_then(|s| {
+			s.active_project
+				.clone()
+				.or_else(|| (!s.clients.is_empty() && !s.project_name.is_empty()).then(|| s.project_name.clone()))
+		})
+		.or_else(|| local_project.as_ref().map(|p| p.name.clone()));
+	let active_project_path = daemon_status
+		.as_ref()
+		.and_then(|s| {
+			s.active_project_path
+				.clone()
+				.or_else(|| (!s.clients.is_empty() && !s.project_path.is_empty()).then(|| s.project_path.clone()))
+		})
+		.or_else(|| project_path.as_ref().map(|p| p.to_string_lossy().to_string()));
+	let resolved_project_name = local_project
+		.as_ref()
+		.map(|p| p.name.clone())
+		.or_else(|| active_project.clone())
+		.or_else(|| {
+			(!multi_project)
+				.then(|| {
+					daemon_status
+						.as_ref()
+						.filter(|s| !s.project_name.is_empty())
+						.map(|s| s.project_name.clone())
+				})
+				.flatten()
+		});
+	let resolved_project_path = project_path
+		.map(|p| p.to_string_lossy().to_string())
+		.or_else(|| active_project_path.clone())
+		.or_else(|| {
+			(!multi_project)
+				.then(|| {
+					daemon_status
+						.as_ref()
+						.filter(|s| !s.project_path.is_empty())
+						.map(|s| s.project_path.clone())
+				})
+				.flatten()
+		});
+
 	Ok(StatusReport {
 		ok,
 		server_up: daemon_healthy,
@@ -259,13 +329,12 @@ pub fn collect_status(
 		place_id_mismatch,
 		out_of_sync_count: unsynced_changes,
 		address: target.map(|t| t.address),
-		project_name: local_project
-			.as_ref()
-			.map(|p| p.name.clone())
-			.or_else(|| daemon_status.as_ref().map(|s| s.project_name.clone())),
-		project_path: project_path
-			.map(|p| p.to_string_lossy().to_string())
-			.or_else(|| daemon_status.as_ref().map(|s| s.project_path.clone())),
+		project_name: resolved_project_name,
+		project_path: resolved_project_path,
+		active_project,
+		active_project_path,
+		multi_project,
+		route_count,
 		bound_game_id,
 		bound_place_ids,
 		studio_place_id,

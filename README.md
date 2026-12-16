@@ -184,10 +184,10 @@ polaris workspace expand
 | `polaris tree [path] [--bounds]` | Inspect live Studio DataModel hierarchy; `--bounds` returns native JSON with `pos`, `size`, `SpawnLocations`, `ProximityPrompts`, and `Lighting` |
 | `polaris diff [path]` | Show live differences between disk and connected Studio place (`--studio`, `--scripts-only`) |
 | `polaris sync-file <file>` | Atomically sync a single file with SHA-256 checksum and drift conflict detection (`--direction push\|pull\|auto`, `--expected-hash`) |
-| `polaris check [target] [--typecheck]` | Offline Luau syntax + lint pre-validator for a script or project; `--typecheck` runs optional `luau-analyze` / `luau-lsp` |
+| `polaris check [target] [--typecheck]` | Offline Luau syntax + lint pre-validator for a script or project; `--typecheck` runs optional `luau-analyze` / `luau-lsp`; `--lint-traps` supports `-- polaris-ignore <rule>` |
 | `polaris audit-assets [path]` | Audit `SoundId`, `MeshId`, `ColorMap`, `TextureId`, `Image` and script asset URIs (`--studio` runs live native `SurfaceAppearance`/`ImageLabel` `DecalId` validation + preload + `Sound.TimeLength > 0.05`; `--resolve-images` batch-resolves `DecalId -> ImageId`) |
 | `polaris resolve-assets [ids...]` | Fast native Studio validator/resolver (no `loadstring`): scans live `SurfaceAppearance` (`ColorMap`/`NormalMap`/`MetalnessMap`/`RoughnessMap`), `ImageLabel`/`ImageButton`, and `MeshPart.TextureID` to detect `DecalId`/AssetType mismatches before Play and resolve `DecalId -> ImageId` (`--fix` auto-repairs with undo) |
-| `polaris exec <code>` | Execute Luau in Studio (`--mode edit\|server\|client`) returning structured `{ ok, result, logs, error, traceback }` |
+| `polaris exec <code>` | Execute Luau in Studio (`--mode edit\|server\|client`, `--timeout <sec>` up to 300s) returning structured `{ ok, result, logs, error, traceback }` |
 | `polaris mcp` | Built-in Model Context Protocol (MCP) server over stdio JSON-RPC 2.0 for AI agents (auto-detecting `games/` workspaces with `--scripts-only` by default) |
 | `polaris build [path]` | Build a `.rbxl` / `.rbxlx` (or `.rbxm` / `.rbxmx`) |
 | `polaris sourcemap` | Emit a JSON sourcemap of the instance tree |

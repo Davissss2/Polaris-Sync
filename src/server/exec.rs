@@ -180,13 +180,14 @@ async fn main(
 		(None, None)
 	};
 
+	let exec_timeout_ms = request.timeout_ms.clamp(1000, crate::constants::MAX_EXEC_TIMEOUT_MS);
 	let pushed = queue.push_to_role(
 		server::ExecuteCode {
 			code: request.code.clone(),
 			request_id: request_id.clone(),
 			mode: Some(mode.clone()),
 			rollback: request.rollback,
-			timeout_ms: Some(request.timeout_ms.clamp(1000, 120_000)),
+			timeout_ms: Some(exec_timeout_ms),
 		},
 		&mode,
 	);
@@ -239,11 +240,13 @@ async fn main(
 	}
 
 	if let (Some(req_id), Some(rx)) = (request_id, rx) {
-		let timeout = Duration::from_millis(request.timeout_ms.clamp(500, 120_000));
+		// Give Studio's in-process watchdog a short grace buffer to cancel the coroutine
+		// and POST partial logs back before the server falls back to its own timeout.
+		let server_wait = Duration::from_millis(exec_timeout_ms.saturating_add(2_500));
 		let rpc = core.rpc();
 		let id_clone = req_id.clone();
 
-		let waited = web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await;
+		let waited = web::block(move || rpc.wait_json(&id_clone, rx, server_wait)).await;
 
 		match waited {
 			Ok(Ok(value)) => match serde_json::from_value::<ExecResult>(value.clone()) {
@@ -259,11 +262,13 @@ async fn main(
 				error_code: Some(String::from("EXEC_TIMEOUT")),
 				result: serde_json::Value::Null,
 				logs: Vec::new(),
-				error: Some(err.to_string()),
+				error: Some(format!(
+					"{err} (pass `--timeout <sec>` in CLI or `timeout=<sec>` in MCP, up to 300s)"
+				)),
 				traceback: None,
 				mapped_stack: Vec::new(),
 				mode,
-				duration_ms: timeout.as_millis() as u64,
+				duration_ms: exec_timeout_ms,
 			}),
 			Err(err) => HttpResponse::InternalServerError().json(ExecResult {
 				request_id: req_id,

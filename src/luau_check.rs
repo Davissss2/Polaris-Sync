@@ -1551,7 +1551,232 @@ pub fn lint_luau_source_with_role(
 		}
 	}
 
+	let ignores = PolarisIgnoreSet::parse(source);
+	warnings.retain(|w| !ignores.is_ignored(w.line, &w.rule));
+
 	warnings
+}
+
+#[derive(Default)]
+struct PolarisIgnoreSet {
+	file_all: bool,
+	file_rules: std::collections::HashSet<String>,
+	line_all: std::collections::HashSet<usize>,
+	line_rules: std::collections::HashMap<usize, std::collections::HashSet<String>>,
+}
+
+impl PolarisIgnoreSet {
+	fn parse(source: &str) -> Self {
+		let mut set = Self::default();
+		for (idx, raw_line) in source.lines().enumerate() {
+			let line_no = idx + 1;
+			let Some(comment_pos) = find_line_comment_start(raw_line) else {
+				continue;
+			};
+			let code_before = raw_line[..comment_pos].trim();
+			let comment_body = raw_line[comment_pos + 2..].trim();
+			let low = comment_body.to_ascii_lowercase();
+
+			let (mode, rest) = if let Some(after) = low.strip_prefix("polaris-ignore-file") {
+				("file", &comment_body[comment_body.len() - after.len()..])
+			} else if let Some(after) = low.strip_prefix("polaris-ignore-next-line") {
+				("next", &comment_body[comment_body.len() - after.len()..])
+			} else if let Some(after) = low.strip_prefix("polaris-ignore") {
+				if code_before.is_empty() {
+					("next", &comment_body[comment_body.len() - after.len()..])
+				} else {
+					("current", &comment_body[comment_body.len() - after.len()..])
+				}
+			} else {
+				continue;
+			};
+
+			// Ensure the directive ends at whitespace, `:`, `=`, or end-of-comment
+			if let Some(first_ch) = rest.chars().next() {
+				if first_ch.is_ascii_alphanumeric() || first_ch == '-' || first_ch == '_' {
+					continue;
+				}
+			}
+
+			// Strip optional trailing explanation after `--` or `(`
+			let rules_part = rest
+				.split("--")
+				.next()
+				.unwrap_or(rest)
+				.split('(')
+				.next()
+				.unwrap_or(rest);
+			let rules: Vec<String> = rules_part
+				.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';' || c == ':' || c == '=')
+				.map(str::trim)
+				.filter(|s| !s.is_empty())
+				.map(|s| s.to_ascii_lowercase())
+				.collect();
+			let is_all = rules.is_empty() || rules.iter().any(|r| r == "all" || r == "*");
+
+			match mode {
+				"file" => {
+					if is_all {
+						set.file_all = true;
+					} else {
+						set.file_rules.extend(rules);
+					}
+				}
+				"next" => {
+					let target = line_no + 1;
+					if is_all {
+						set.line_all.insert(target);
+					} else {
+						set.line_rules.entry(target).or_default().extend(rules);
+					}
+				}
+				_ => {
+					if is_all {
+						set.line_all.insert(line_no);
+					} else {
+						set.line_rules.entry(line_no).or_default().extend(rules);
+					}
+				}
+			}
+		}
+		set
+	}
+
+	fn is_ignored(&self, line: usize, rule: &str) -> bool {
+		let rule_low = rule.to_ascii_lowercase();
+		self.file_all
+			|| self.file_rules.contains(&rule_low)
+			|| self.line_all.contains(&line)
+			|| self.line_rules.get(&line).is_some_and(|s| s.contains(&rule_low))
+	}
+
+	fn is_ignored_any(&self, lines: &[usize], rule: &str) -> bool {
+		lines.iter().any(|&ln| self.is_ignored(ln, rule))
+	}
+}
+
+fn find_line_comment_start(line: &str) -> Option<usize> {
+	let bytes = line.as_bytes();
+	let mut i = 0;
+	let mut quote: Option<u8> = None;
+	while i < bytes.len() {
+		let b = bytes[i];
+		if let Some(q) = quote {
+			if b == b'\\' {
+				i += 2;
+				continue;
+			}
+			if b == q {
+				quote = None;
+			}
+			i += 1;
+			continue;
+		}
+		if b == b'"' || b == b'\'' || b == b'`' {
+			quote = Some(b);
+			i += 1;
+			continue;
+		}
+		if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+			return Some(i);
+		}
+		i += 1;
+	}
+	None
+}
+
+fn contains_ident_word(low: &str, word: &str) -> bool {
+	low.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+		.any(|w| w == word)
+}
+
+fn is_npc_entity_expr(expr: &str) -> bool {
+	let low = expr.to_ascii_lowercase();
+	if low.contains("npc")
+		|| low.contains("enemy")
+		|| low.contains("mob")
+		|| low.contains("boss")
+		|| low.contains("shopkeeper")
+		|| low.contains("questgiver")
+		|| low.contains("humanoid")
+	{
+		return true;
+	}
+	// Anatomical rig attachment expressions like `rig.Head`, `character:FindFirstChild("Head")`
+	let has_rig_owner =
+		contains_ident_word(&low, "rig") || contains_ident_word(&low, "character") || contains_ident_word(&low, "char");
+	let has_body_part = low.contains(".head")
+		|| low.contains("\"head\"")
+		|| low.contains("'head'")
+		|| low.contains("uppertorso")
+		|| low.contains("torso");
+	has_rig_owner && has_body_part
+}
+
+fn is_npc_billboard_target(target_expr: &str, npc_vars: &std::collections::HashSet<String>, is_npc_file: bool) -> bool {
+	let trimmed = target_expr.trim().trim_end_matches(';').trim();
+	if trimmed.is_empty() || trimmed == "nil" {
+		return false;
+	}
+	if is_npc_entity_expr(trimmed) {
+		return true;
+	}
+	let root_ident = trimmed
+		.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+		.find(|s| !s.is_empty())
+		.unwrap_or("");
+	if npc_vars.contains(root_ident) {
+		return true;
+	}
+	if is_npc_file {
+		let low = trimmed.to_ascii_lowercase();
+		let anatomical = contains_ident_word(&low, "head")
+			|| contains_ident_word(&low, "torso")
+			|| contains_ident_word(&low, "uppertorso")
+			|| contains_ident_word(&low, "hrp")
+			|| contains_ident_word(&low, "rootpart")
+			|| contains_ident_word(&low, "primarypart")
+			|| contains_ident_word(&low, "model")
+			|| contains_ident_word(&low, "rig");
+		if anatomical {
+			return true;
+		}
+	}
+	false
+}
+
+fn is_rig_motor6d_query(code_part: &str) -> bool {
+	let has_class_query = code_part.contains("FindFirstChildOfClass(\"Motor6D\"")
+		|| code_part.contains("FindFirstChildOfClass('Motor6D'")
+		|| code_part.contains("FindFirstChildWhichIsA(\"Motor6D\"")
+		|| code_part.contains("FindFirstChildWhichIsA('Motor6D'")
+		|| code_part.contains("IsA(\"Motor6D\"")
+		|| code_part.contains("IsA('Motor6D'")
+		|| (code_part.contains("ClassName") && code_part.contains("Motor6D"));
+	if has_class_query {
+		return true;
+	}
+	// Flag creating a Motor6D only when explicitly naming an anatomical Humanoid rig joint
+	// (external prop/tool/rod joints like `RodGripJoint` are valid and not affected by rig migration).
+	const ANATOMICAL_JOINTS: &[&str] = &[
+		"neck",
+		"waist",
+		"rootjoint",
+		"leftshoulder",
+		"rightshoulder",
+		"lefthip",
+		"righthip",
+		"leftelbow",
+		"rightelbow",
+		"leftknee",
+		"rightknee",
+		"leftankle",
+		"rightankle",
+		"leftwrist",
+		"rightwrist",
+	];
+	let low = code_part.to_ascii_lowercase();
+	low.contains("motor6d") && ANATOMICAL_JOINTS.iter().any(|j| low.contains(j))
 }
 
 /// Detects high-impact Roblox runtime traps (`--lint-traps`):
@@ -1561,16 +1786,19 @@ pub fn lint_luau_source_with_role(
 /// - Legacy `wait(`, `spawn(`, `delay(` (prefer `task.wait`, `task.spawn`, `task.delay`)
 /// - 2026 rules:
 ///   - `UIGradient` parented directly onto a `TextButton` (darkens/multiplies button text)
-///   - `Motor6D`-only rig code without `AnimationConstraint` support
+///   - `Motor6D`-only rig joint queries without `AnimationConstraint` support
 ///   - `Instance.new("SurfaceAppearance")` inside loops (HTTP 429 / asset gen storm; `:Clone()` a template)
-///   - `BillboardGui` created over NPCs (clutter/z-fighting/draw-calls; use `ProximityPrompt` or HUD)
+///   - `BillboardGui` attached to NPC/Humanoid hierarchies (clutter/z-fighting/draw-calls; use `ProximityPrompt` or HUD)
+///
+/// Supports per-line (`-- polaris-ignore <rule>`), next-line (`-- polaris-ignore-next-line <rule>`),
+/// and file-level (`-- polaris-ignore-file <rule>`) suppression comments.
 pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
+	let ignores = PolarisIgnoreSet::parse(source);
 	let mut traps = Vec::new();
 	let mut clean_lines: Vec<(usize, String)> = Vec::new();
 	let mut in_block_comment = false;
 	let mut has_is_studio_guard = false;
 	let mut has_animation_constraint = false;
-	let mut has_npc_context = false;
 
 	for (idx, raw_line) in source.lines().enumerate() {
 		let line_no = idx + 1;
@@ -1593,7 +1821,10 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 			continue;
 		}
 
-		let code_part = line.split("--").next().unwrap_or(line);
+		let code_part = match find_line_comment_start(line) {
+			Some(pos) => &line[..pos],
+			None => line,
+		};
 		if code_part.trim().is_empty() {
 			continue;
 		}
@@ -1603,27 +1834,18 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		if code_part.contains("AnimationConstraint") {
 			has_animation_constraint = true;
 		}
-		let low = code_part.to_ascii_lowercase();
-		if low.contains("npc")
-			|| low.contains("enemy")
-			|| low.contains("mob")
-			|| low.contains("boss")
-			|| low.contains("shopkeeper")
-			|| low.contains("questgiver")
-			|| low.contains("humanoidrootpart")
-			|| (low.contains("humanoid") && (low.contains("head") || low.contains("rig") || low.contains("model")))
-		{
-			has_npc_context = true;
-		}
 		clean_lines.push((line_no, code_part.to_owned()));
 	}
 
-	if let Some(f) = file {
+	let is_npc_file = file.is_some_and(|f| {
 		let fl = f.to_ascii_lowercase();
-		if fl.contains("npc") || fl.contains("enemy") || fl.contains("mob") || fl.contains("boss") {
-			has_npc_context = true;
-		}
-	}
+		fl.contains("npc")
+			|| fl.contains("enemy")
+			|| fl.contains("mob")
+			|| fl.contains("boss")
+			|| fl.contains("shopkeeper")
+			|| fl.contains("questgiver")
+	});
 
 	let extract_assigned_ident = |code: &str, needle: &str| -> Option<String> {
 		let eq_pos = code.find('=')?;
@@ -1642,8 +1864,31 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		}
 	};
 
+	fn extract_any_assigned_ident(code: &str) -> Option<(String, &str)> {
+		let eq_pos = code.find('=')?;
+		let after_eq = &code[eq_pos + 1..];
+		if after_eq.starts_with('=') {
+			return None;
+		}
+		let before_eq = &code[..eq_pos];
+		if before_eq.ends_with('~') || before_eq.ends_with('<') || before_eq.ends_with('>') {
+			return None;
+		}
+		let lhs = before_eq.trim();
+		let lhs = lhs.strip_prefix("local ").unwrap_or(lhs).trim();
+		let ident = lhs.split(':').next().unwrap_or(lhs).trim();
+		if !ident.is_empty() && ident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+			Some((ident.to_owned(), after_eq.trim()))
+		} else {
+			None
+		}
+	}
+
 	let mut text_button_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
-	let mut ui_gradient_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+	let mut ui_gradient_vars: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+	let mut billboard_vars: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+	let mut flagged_billboards: std::collections::HashSet<String> = std::collections::HashSet::new();
+	let mut npc_part_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
 	// Track block stack to know accurately if we are inside a `for`/`while`/`repeat` loop
 	let mut block_stack: Vec<bool> = Vec::new(); // true = loop block, false = non-loop block
 	let mut motor6d_flagged = false;
@@ -1651,8 +1896,21 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 	for (line_no, code_part) in &clean_lines {
 		let trimmed = code_part.trim();
 
+		// Track variables explicitly derived from NPC/Humanoid expressions
+		if let Some((ident, rhs)) = extract_any_assigned_ident(code_part) {
+			if !rhs.contains("Instance.new(\"BillboardGui\"")
+				&& !rhs.contains("Instance.new('BillboardGui'")
+				&& is_npc_entity_expr(rhs)
+			{
+				npc_part_vars.insert(ident);
+			}
+		}
+
 		// 1. GetDataStore / GetOrderedDataStore without RunService:IsStudio() guard
-		if !has_is_studio_guard && (code_part.contains("GetDataStore(") || code_part.contains("GetOrderedDataStore(")) {
+		if !has_is_studio_guard
+			&& (code_part.contains("GetDataStore(") || code_part.contains("GetOrderedDataStore("))
+			&& !ignores.is_ignored(*line_no, "trap-datastore-no-studio-guard")
+		{
 			traps.push(LintWarning {
 				file: file.map(str::to_owned),
 				line: *line_no,
@@ -1664,7 +1922,7 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		}
 
 		// 2. RemoteFunction:InvokeClient(...)
-		if code_part.contains(":InvokeClient(") {
+		if code_part.contains(":InvokeClient(") && !ignores.is_ignored(*line_no, "trap-invoke-client") {
 			traps.push(LintWarning {
 				file: file.map(str::to_owned),
 				line: *line_no,
@@ -1680,7 +1938,9 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 			let after = code_part[pos + ".Technology".len()..].trim_start();
 			if after.starts_with('=') && !after.starts_with("==") {
 				let before = &code_part[..pos];
-				if before.contains("Lighting") || before.contains("lighting") {
+				if (before.contains("Lighting") || before.contains("lighting"))
+					&& !ignores.is_ignored(*line_no, "trap-lighting-technology-assign")
+				{
 					traps.push(LintWarning {
 						file: file.map(str::to_owned),
 						line: *line_no,
@@ -1694,14 +1954,16 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		}
 
 		// 4. Legacy global wait(), spawn(), delay()
-		for (legacy, modern) in [("wait", "task.wait"), ("spawn", "task.spawn"), ("delay", "task.delay")] {
-			if has_bare_call(code_part, legacy) {
-				traps.push(LintWarning {
-					file: file.map(str::to_owned),
-					line: *line_no,
-					rule: String::from("trap-legacy-scheduler"),
-					message: format!("Legacy '{legacy}()' is deprecated and throttled; replace with '{modern}()'"),
-				});
+		if !ignores.is_ignored(*line_no, "trap-legacy-scheduler") {
+			for (legacy, modern) in [("wait", "task.wait"), ("spawn", "task.spawn"), ("delay", "task.delay")] {
+				if has_bare_call(code_part, legacy) {
+					traps.push(LintWarning {
+						file: file.map(str::to_owned),
+						line: *line_no,
+						rule: String::from("trap-legacy-scheduler"),
+						message: format!("Legacy '{legacy}()' is deprecated and throttled; replace with '{modern}()'"),
+					});
+				}
 			}
 		}
 
@@ -1713,14 +1975,15 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		}
 		if code_part.contains("Instance.new(\"UIGradient\"") || code_part.contains("Instance.new('UIGradient'") {
 			if let Some(ident) = extract_assigned_ident(code_part, "Instance.new(") {
-				ui_gradient_vars.insert(ident);
+				ui_gradient_vars.insert(ident, *line_no);
 			}
 			// Check 2-arg form: Instance.new("UIGradient", textBtn)
 			if let Some(pos) = code_part.find("UIGradient") {
 				let after = &code_part[pos + "UIGradient".len()..];
 				if let Some(comma) = after.find(',') {
 					let arg2 = after[comma + 1..].split(')').next().unwrap_or("").trim();
-					if text_button_vars.contains(arg2) {
+					if text_button_vars.contains(arg2) && !ignores.is_ignored(*line_no, "trap-uigradient-on-textbutton")
+					{
 						traps.push(LintWarning {
 							file: file.map(str::to_owned),
 							line: *line_no,
@@ -1739,29 +2002,54 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 				if !rest.starts_with('=') {
 					let lhs = code_part[..pos].trim();
 					let rhs = rest.trim().trim_end_matches(';').trim();
-					if ui_gradient_vars.contains(lhs) && text_button_vars.contains(rhs) {
-						traps.push(LintWarning {
-							file: file.map(str::to_owned),
-							line: *line_no,
-							rule: String::from("trap-uigradient-on-textbutton"),
-							message: format!(
-								"UIGradient '{lhs}' parented directly to TextButton '{rhs}' multiplies and darkens button TextColor3; apply UIGradient to a child background Frame instead"
-							),
-						});
+					if let Some(&created_line) = ui_gradient_vars.get(lhs) {
+						if text_button_vars.contains(rhs)
+							&& !ignores.is_ignored_any(&[created_line, *line_no], "trap-uigradient-on-textbutton")
+						{
+							traps.push(LintWarning {
+								file: file.map(str::to_owned),
+								line: *line_no,
+								rule: String::from("trap-uigradient-on-textbutton"),
+								message: format!(
+									"UIGradient '{lhs}' parented directly to TextButton '{rhs}' multiplies and darkens button TextColor3; apply UIGradient to a child background Frame instead"
+								),
+							});
+						}
+					}
+					if let Some(&created_line) = billboard_vars.get(lhs) {
+						if !flagged_billboards.contains(lhs)
+							&& is_npc_billboard_target(rhs, &npc_part_vars, is_npc_file)
+						{
+							flagged_billboards.insert(lhs.to_owned());
+							if !ignores.is_ignored_any(&[created_line, *line_no], "trap-billboardgui-on-npc") {
+								traps.push(LintWarning {
+									file: file.map(str::to_owned),
+									line: *line_no,
+									rule: String::from("trap-billboardgui-on-npc"),
+									message: String::from(
+										"BillboardGui on NPCs adds draw-call overhead and visual clutter/z-fighting; prefer ProximityPrompt or a pooled screen-space indicator",
+									),
+								});
+							}
+						}
 					}
 				}
 			}
 		}
 
-		// 6. (2026) Motor6D-only rig code without AnimationConstraint support
-		if !motor6d_flagged && !has_animation_constraint && code_part.contains("Motor6D") {
+		// 6. (2026) Motor6D-only rig joint queries without AnimationConstraint support
+		if !motor6d_flagged
+			&& !has_animation_constraint
+			&& is_rig_motor6d_query(code_part)
+			&& !ignores.is_ignored(*line_no, "trap-motor6d-no-animconstraint")
+		{
 			motor6d_flagged = true;
 			traps.push(LintWarning {
 				file: file.map(str::to_owned),
 				line: *line_no,
 				rule: String::from("trap-motor6d-no-animconstraint"),
 				message: String::from(
-					"Motor6D referenced without AnimationConstraint fallback; modern Roblox rigs migrate joints to AnimationConstraint",
+					"Motor6D rig query without AnimationConstraint fallback; modern Roblox rigs migrate joints to AnimationConstraint",
 				),
 			});
 		}
@@ -1771,6 +2059,7 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 		if in_loop
 			&& (code_part.contains("Instance.new(\"SurfaceAppearance\"")
 				|| code_part.contains("Instance.new('SurfaceAppearance'"))
+			&& !ignores.is_ignored(*line_no, "trap-surfaceappearance-in-loop")
 		{
 			traps.push(LintWarning {
 				file: file.map(str::to_owned),
@@ -1782,18 +2071,74 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 			});
 		}
 
-		// 8. (2026) BillboardGui over NPCs
-		if (code_part.contains("Instance.new(\"BillboardGui\"") || code_part.contains("Instance.new('BillboardGui'"))
-			&& (has_npc_context || code_part.contains(".Head") || code_part.contains("HumanoidRootPart"))
-		{
-			traps.push(LintWarning {
-				file: file.map(str::to_owned),
-				line: *line_no,
-				rule: String::from("trap-billboardgui-on-npc"),
-				message: String::from(
-					"BillboardGui on NPCs adds draw-call overhead and visual clutter/z-fighting; prefer ProximityPrompt or a pooled screen-space indicator",
-				),
-			});
+		// 8. (2026) BillboardGui attached to NPC/Humanoid hierarchies
+		if code_part.contains("Instance.new(\"BillboardGui\"") || code_part.contains("Instance.new('BillboardGui'") {
+			if let Some(ident) = extract_assigned_ident(code_part, "Instance.new(") {
+				billboard_vars.insert(ident.clone(), *line_no);
+				// Check 2-arg form: Instance.new("BillboardGui", npcHead)
+				if let Some(pos) = code_part.find("BillboardGui") {
+					let after = &code_part[pos + "BillboardGui".len()..];
+					if let Some(comma) = after.find(',') {
+						let arg2 = after[comma + 1..].split(')').next().unwrap_or("").trim();
+						if is_npc_billboard_target(arg2, &npc_part_vars, is_npc_file) {
+							flagged_billboards.insert(ident);
+							if !ignores.is_ignored(*line_no, "trap-billboardgui-on-npc") {
+								traps.push(LintWarning {
+									file: file.map(str::to_owned),
+									line: *line_no,
+									rule: String::from("trap-billboardgui-on-npc"),
+									message: String::from(
+										"BillboardGui on NPCs adds draw-call overhead and visual clutter/z-fighting; prefer ProximityPrompt or a pooled screen-space indicator",
+									),
+								});
+							}
+						}
+					}
+				}
+			} else if let Some(pos) = code_part.find("BillboardGui") {
+				let after = &code_part[pos + "BillboardGui".len()..];
+				if let Some(comma) = after.find(',') {
+					let arg2 = after[comma + 1..].split(')').next().unwrap_or("").trim();
+					if is_npc_billboard_target(arg2, &npc_part_vars, is_npc_file)
+						&& !ignores.is_ignored(*line_no, "trap-billboardgui-on-npc")
+					{
+						traps.push(LintWarning {
+							file: file.map(str::to_owned),
+							line: *line_no,
+							rule: String::from("trap-billboardgui-on-npc"),
+							message: String::from(
+								"BillboardGui on NPCs adds draw-call overhead and visual clutter/z-fighting; prefer ProximityPrompt or a pooled screen-space indicator",
+							),
+						});
+					}
+				}
+			}
+		}
+		if let Some(pos) = code_part.find(".Adornee") {
+			let after = code_part[pos + ".Adornee".len()..].trim_start();
+			if let Some(rest) = after.strip_prefix('=') {
+				if !rest.starts_with('=') {
+					let lhs = code_part[..pos].trim();
+					let rhs = rest.trim().trim_end_matches(';').trim();
+					if let Some(&created_line) = billboard_vars.get(lhs) {
+						if !flagged_billboards.contains(lhs)
+							&& is_npc_billboard_target(rhs, &npc_part_vars, is_npc_file)
+						{
+							flagged_billboards.insert(lhs.to_owned());
+							if !ignores.is_ignored_any(&[created_line, *line_no], "trap-billboardgui-on-npc") {
+								traps.push(LintWarning {
+									file: file.map(str::to_owned),
+									line: *line_no,
+									rule: String::from("trap-billboardgui-on-npc"),
+									message: String::from(
+										"BillboardGui on NPCs adds draw-call overhead and visual clutter/z-fighting; prefer ProximityPrompt or a pooled screen-space indicator",
+									),
+								});
+							}
+						}
+					}
+				}
+			}
 		}
 
 		// Update simple line-based Luau block/loop stack after scanning line statements
@@ -2173,5 +2518,63 @@ end
 "#;
 		let good_traps = lint_roblox_traps(good, Some("src/Client/Clean.client.luau"));
 		assert!(good_traps.is_empty(), "expected 0 traps, got: {good_traps:?}");
+	}
+
+	#[test]
+	fn lint_roblox_traps_no_false_positives_for_world_billboards_and_prop_motor6d() {
+		let fishing_script = r#"
+local player = game.Players.LocalPlayer
+local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+
+-- World BillboardGui on water bobber / ground popup (not an NPC)
+local aimTag = Instance.new("BillboardGui")
+aimTag.Name = "AimDistanceTag"
+aimTag.Adornee = waterMarker
+aimTag.Parent = waterMarker
+
+local popup = Instance.new("BillboardGui")
+popup.Name = "BaitPopup"
+popup.Parent = groundNode
+
+-- External prop Motor6D attaching a fishing rod to hand
+local grip = Instance.new("Motor6D")
+grip.Name = "RodGripJoint"
+grip.Part0 = rightHand
+grip.Part1 = rodHandle
+grip.Parent = rightHand
+"#;
+		let traps = lint_roblox_traps(fishing_script, Some("src/Client/FishingController.client.luau"));
+		assert!(
+			traps.is_empty(),
+			"expected 0 traps for world billboards & prop Motor6D, got: {traps:?}"
+		);
+	}
+
+	#[test]
+	fn lint_roblox_traps_supports_polaris_ignore_comments() {
+		let ignored = r#"
+-- polaris-ignore trap-motor6d-no-animconstraint
+local motor = rig:FindFirstChildOfClass("Motor6D")
+local npcHead = npcModel:FindFirstChild("Head")
+local tag = Instance.new("BillboardGui") -- polaris-ignore trap-billboardgui-on-npc (intentional debug tag)
+tag.Adornee = npcHead
+wait(0.1) -- polaris-ignore trap-legacy-scheduler
+"#;
+		let traps = lint_roblox_traps(ignored, Some("src/Client/Debug.client.luau"));
+		assert!(
+			traps.is_empty(),
+			"expected all ignored traps suppressed, got: {traps:?}"
+		);
+
+		let file_ignored = r#"
+-- polaris-ignore-file trap-legacy-scheduler
+wait(0.1)
+spawn(function() end)
+"#;
+		let traps_file = lint_roblox_traps(file_ignored, Some("src/Client/Legacy.client.luau"));
+		assert!(
+			traps_file.is_empty(),
+			"expected file-ignored traps suppressed, got: {traps_file:?}"
+		);
 	}
 }

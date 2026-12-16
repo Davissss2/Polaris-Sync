@@ -192,12 +192,14 @@ polaris audit-assets --studio --json
 
 ```bash
 polaris exec 'return #game.Workspace:GetChildren()' --mode edit --json
+polaris exec --file install_assets.luau --timeout 90 --json
 polaris exec 'return game.Players:GetPlayers()' --mode server --json
 ```
 
 Returns structured `{ ok, result, logs, error, traceback, mode, durationMs }`
-and exits non-zero on runtime or syntax error. `--mode server` and
-`--mode client` target active Playtest bridges.
+and exits non-zero on runtime or syntax error. Default timeout is 15s; pass
+`--timeout <sec>` (up to 300s) for long-running asset installers. `--mode server`
+and `--mode client` target active Playtest bridges.
 
 ### Built-in MCP server
 

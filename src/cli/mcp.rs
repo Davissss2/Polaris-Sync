@@ -377,11 +377,15 @@ fn opt_bool(args: &Value, key: &str) -> Option<bool> {
 }
 
 fn opt_timeout_ms(args: &Value, default_secs: u64) -> u64 {
+	if let Some(ms) = args.get("timeoutMs").and_then(Value::as_u64) {
+		return ms.clamp(1000, exec::MAX_EXEC_TIMEOUT_MS);
+	}
 	args.get("timeout")
+		.or_else(|| args.get("timeoutSec"))
 		.and_then(Value::as_u64)
 		.unwrap_or(default_secs)
 		.saturating_mul(1000)
-		.clamp(1000, 120_000)
+		.clamp(1000, exec::MAX_EXEC_TIMEOUT_MS)
 }
 
 fn opt_str_list(args: &Value, key: &str) -> Option<Vec<String>> {
@@ -404,15 +408,27 @@ fn find_connected_fallback_target() -> Option<(client_util::TargetSession, Optio
 		let Some(addr) = s.get_address() else {
 			continue;
 		};
+		let is_multi = s.projects.len() > 1;
 		let target = client_util::TargetSession {
 			address: addr,
-			project_header: s.project.as_ref().map(|p| p.to_string_lossy().to_string()),
+			project_header: if is_multi {
+				None
+			} else {
+				s.project.as_ref().map(|p| p.to_string_lossy().to_string())
+			},
 			session_id: Some(id),
 			pid: Some(s.pid),
 		};
 		if let Some(st) = client_util::fetch_daemon_status(&target) {
 			if !st.clients.is_empty() {
-				connected.push((target, s.project.clone()));
+				let resolved_path = st
+					.active_project_path
+					.as_deref()
+					.filter(|p| !p.is_empty())
+					.or_else(|| (!st.project_path.is_empty()).then_some(st.project_path.as_str()))
+					.map(PathBuf::from)
+					.or_else(|| s.project.clone());
+				connected.push((target, resolved_path));
 			}
 		}
 	}
@@ -857,8 +873,14 @@ fn compact_status_text(report: &status::StatusReport) -> Value {
 		format!("daemon={daemon}"),
 		format!("studio={studio}({})", report.mode),
 	];
-	if let Some(ref name) = report.project_name {
-		head.push(format!("proj={name}"));
+	if let Some(name) = report.active_project.as_deref().or(report.project_name.as_deref()) {
+		if report.multi_project {
+			head.push(format!("activeProject={name} (ws:{})", report.route_count));
+		} else {
+			head.push(format!("proj={name}"));
+		}
+	} else if report.multi_project {
+		head.push(format!("workspace({} projects)", report.route_count));
 	}
 	if let Some(ref addr) = report.address {
 		head.push(addr.clone());
@@ -1665,10 +1687,26 @@ fn compact_list_response(sessions: &[Value]) -> Value {
 		let id = s.get("id").and_then(Value::as_str).unwrap_or("?");
 		let addr = s.get("address").and_then(Value::as_str).unwrap_or("-");
 		let proj = s
-			.get("projectName")
+			.get("activeProject")
 			.and_then(Value::as_str)
-			.or_else(|| s.get("project").and_then(Value::as_str))
-			.unwrap_or("-");
+			.or_else(|| {
+				if s.get("multiProject").and_then(Value::as_bool).unwrap_or(false) {
+					None
+				} else {
+					s.get("projectName")
+						.and_then(Value::as_str)
+						.or_else(|| s.get("project").and_then(Value::as_str))
+				}
+			})
+			.map(str::to_owned)
+			.unwrap_or_else(|| {
+				if s.get("multiProject").and_then(Value::as_bool).unwrap_or(false) {
+					let n = s.get("routeCount").and_then(Value::as_u64).unwrap_or(0);
+					format!("workspace({n})")
+				} else {
+					String::from("-")
+				}
+			});
 		let conn = if s.get("studioConnected").and_then(Value::as_bool).unwrap_or(false) {
 			let mode = s.get("studioMode").and_then(Value::as_str).unwrap_or("edit");
 			format!("connected({mode})")
@@ -2142,7 +2180,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				) {
 					if let Some(proj_hdr) = target.project_header {
 						eff_project = Some(PathBuf::from(proj_hdr));
-					} else if eff_project.is_none() {
+					} else if eff_project.is_none() && project.is_some() {
 						eff_project = default_project.clone();
 					}
 					if let Some(rest) = target
@@ -2205,14 +2243,45 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 							if let Some(ref addr) = address {
 								obj.insert("address".into(), json!(addr));
 							}
-							if let Some(ref proj) = s.project {
-								obj.insert("project".into(), json!(proj));
+							let multi_project = status
+								.as_ref()
+								.map(|st| st.multi_project)
+								.unwrap_or(s.projects.len() > 1);
+							if multi_project {
+								obj.insert("multiProject".into(), json!(true));
+								let count = status
+									.as_ref()
+									.filter(|st| st.route_count > 1)
+									.map(|st| st.route_count)
+									.unwrap_or(s.projects.len());
+								obj.insert("routeCount".into(), json!(count));
 							}
 							if !s.projects.is_empty() {
 								obj.insert("projects".into(), json!(s.projects));
 							}
 							if let Some(ref st) = status {
-								obj.insert("projectName".into(), json!(st.project_name));
+								let active_name = st.active_project.clone().or_else(|| {
+									(!st.clients.is_empty() && !st.project_name.is_empty())
+										.then(|| st.project_name.clone())
+								});
+								let active_path = st.active_project_path.clone().or_else(|| {
+									(!st.clients.is_empty() && !st.project_path.is_empty())
+										.then(|| st.project_path.clone())
+								});
+								if let Some(ref active) = active_name {
+									obj.insert("activeProject".into(), json!(active));
+									obj.insert("projectName".into(), json!(active));
+								} else if !multi_project && !st.project_name.is_empty() {
+									obj.insert("projectName".into(), json!(st.project_name));
+								}
+								if let Some(ref apath) = active_path {
+									obj.insert("activeProjectPath".into(), json!(apath));
+									obj.insert("project".into(), json!(apath));
+								} else if !multi_project {
+									if let Some(ref proj) = s.project {
+										obj.insert("project".into(), json!(proj));
+									}
+								}
 								obj.insert("healthy".into(), json!(true));
 								obj.insert("studioConnected".into(), json!(!st.clients.is_empty()));
 								if st.live_only {
@@ -2229,6 +2298,11 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 								}
 								obj.insert("studioMode".into(), json!(st.studio_mode));
 							} else {
+								if !multi_project {
+									if let Some(ref proj) = s.project {
+										obj.insert("project".into(), json!(proj));
+									}
+								}
 								obj.insert("running".into(), json!(running));
 								obj.insert("healthy".into(), json!(false));
 								obj.insert("studioConnected".into(), json!(false));
@@ -3531,7 +3605,11 @@ pub fn tool_definitions() -> Value {
 					"compact": { "type": "boolean", "default": true },
 					"project": { "type": "string" },
 					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 15 }
+					"timeout": {
+						"type": "integer",
+						"default": 15,
+						"description": "Timeout in seconds (default 15, max 300; use 60-120 for heavy asset installers)"
+					}
 				}
 			}
 		},
@@ -4079,5 +4157,46 @@ mod tests {
 		});
 		let err_txt = compact_resolve_assets_response(err_val);
 		assert!(err_txt.as_str().unwrap().contains("ERR"));
+	}
+
+	#[test]
+	fn timeout_and_workspace_active_project_formatting() {
+		assert_eq!(opt_timeout_ms(&json!({}), 15), 15_000);
+		assert_eq!(opt_timeout_ms(&json!({ "timeout": 90 }), 15), 90_000);
+		assert_eq!(opt_timeout_ms(&json!({ "timeout": 999 }), 15), 300_000);
+		assert_eq!(opt_timeout_ms(&json!({ "timeoutMs": 65000 }), 15), 65_000);
+
+		let sessions = vec![
+			json!({
+				"id": "workspace",
+				"address": "http://localhost:8000",
+				"project": "games/DeepCast/default.project.json",
+				"activeProject": "DeepCast",
+				"multiProject": true,
+				"routeCount": 4,
+				"healthy": true,
+				"studioConnected": true,
+				"studioMode": "edit",
+				"placeId": 77185698423615u64
+			}),
+			json!({
+				"id": "idle-ws",
+				"address": "http://localhost:8001",
+				"multiProject": true,
+				"routeCount": 4,
+				"healthy": true,
+				"studioConnected": false
+			}),
+		];
+		let out = compact_list_response(&sessions);
+		let s = out.as_str().unwrap();
+		assert!(
+			s.contains("workspace | http://localhost:8000 | DeepCast | connected(edit) place=77185698423615"),
+			"{s}"
+		);
+		assert!(
+			s.contains("idle-ws | http://localhost:8001 | workspace(4) | waiting"),
+			"{s}"
+		);
 	}
 }

@@ -15,6 +15,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Automatic `games/` workspace detection in MCP `polaris_status(autoStart=true)` (respecting `POLARIS_WORKSPACE`, MCP `rootUri`/`workspaceFolders`, and `cwd` ancestors) starting `--workspace games --scripts-only` by default instead of falling back to `liveOnly`
 - Native `polaris resolve-assets` CLI command, `polaris_resolve_assets` MCP tool, `POST /resolve-assets` endpoint, and `StudioQuery.resolveAssets` plugin handler (zero `loadstring`): validates live Studio `SurfaceAppearance` (`ColorMap`/`NormalMap`/`MetalnessMap`/`RoughnessMap`), `ImageLabel`/`ImageButton`, and `MeshPart.TextureID` to detect `DecalId`/AssetType mismatches before Play, resolve `DecalId -> ImageId`, and optionally `--fix` with `Ctrl+Z` undo; also integrated into `polaris audit-assets --studio` and `polaris ship --check-assets`
 
+### Fixed
+
+- `polaris exec --timeout <sec>` (and MCP `polaris_exec(timeout=...)`): raised max timeout from 120s to 300s end-to-end (CLI, daemon, MCP, Studio plugin `Executor.luau`), added a 2.5s server RPC grace buffer so Studio's watchdog cleanly returns partial logs on `EXEC_TIMEOUT`, and added `--timeout <sec>` hints in timeout error messages
+- `polaris snapshot create`: now returns explicit `skipReasons` and `skippedDetails` (and persists `skipReasons` in `manifest.json` + CLI warnings) explaining why any optional path was skipped (missing segment + sibling list, or `Archivable = false`), adds chunked 700 KB blob upload (`X-Polaris-Chunk-Index`/`X-Polaris-Chunk-Total`) in `/snapshot-blob/{id}` to avoid Roblox `HttpService` body limits on large `MeshPart`+`SurfaceAppearance` trees, and diagnoses failing children on `SerializeInstancesAsync` errors
+- `polaris status` and `polaris list` (CLI + daemon `/status` + MCP `polaris_status`/`polaris_list`) in `--workspace` mode: now report `activeProject` / `activeProjectPath` resolved from the connected Studio `placeId`/`gameId` (e.g. `DeepCast`) instead of labeling the session with the first alphabetical project in `sessions.toml`, and show `workspace (N projects)` when idle
+- `--lint-traps` false positives + suppression comments: restricted `trap-billboardgui-on-npc` to `BillboardGui` instances actually attached (`Adornee`/`Parent`) to NPC/Humanoid hierarchies instead of file-wide `HumanoidRootPart` taint, restricted `trap-motor6d-no-animconstraint` to rig `Motor6D` queries/anatomical joints (allowing external prop/tool `Motor6D` joints such as `RodGripJoint`), and added `-- polaris-ignore <rule>`, `-- polaris-ignore-next-line <rule>`, and `-- polaris-ignore-file <rule>` suppression directives
+
 ## [0.1.8] - 2026-12-14
 
 ### Added

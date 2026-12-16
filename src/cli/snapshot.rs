@@ -5,13 +5,14 @@ use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+	collections::BTreeMap,
 	fs,
 	path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
 use crate::{
-	argon_error, argon_info,
+	argon_error, argon_info, argon_warn,
 	cli::{client_util, exec, Cli},
 	core::hash::sha256_hex,
 	ext::PathExt,
@@ -147,6 +148,8 @@ pub struct SnapshotManifest {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub game_id: Option<u64>,
 	pub entries: Vec<SnapshotEntryMeta>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub skip_reasons: BTreeMap<String, String>,
 }
 
 impl Snapshot {
@@ -182,6 +185,11 @@ impl Snapshot {
 						res["entries"].as_array().map_or(0, Vec::len),
 						res["totalBytes"].as_u64().unwrap_or(0),
 					);
+					if let Some(reasons) = res["skipReasons"].as_object() {
+						for (path, reason) in reasons {
+							argon_warn!("Skipped {}: {}", path, reason.as_str().unwrap_or("unknown reason"));
+						}
+					}
 				} else {
 					argon_error!("Snapshot create failed: {}", res["error"].as_str().unwrap_or("unknown"));
 					std::process::exit(1);
@@ -413,6 +421,20 @@ local DAEMON = {daemon}
 local AUTH_TOKEN = {auth}
 {plan_luau}
 
+local CHUNK_BYTES = 700 * 1024
+
+local function listChildNames(parentInst, maxCount)
+	local names = {{}}
+	local children = parentInst:GetChildren()
+	for i = 1, math.min(#children, maxCount or 10) do
+		table.insert(names, children[i].Name)
+	end
+	if #children > (maxCount or 10) then
+		table.insert(names, "... +" .. tostring(#children - (maxCount or 10)) .. " more")
+	end
+	return table.concat(names, ", ")
+end
+
 local function resolvePath(pathStr)
 	local cleaned = string.gsub(pathStr, "^game%.", "")
 	local segs = string.split(cleaned, ".")
@@ -427,12 +449,90 @@ local function resolvePath(pathStr)
 		return nil, "Root not found: " .. segs[1]
 	end
 	for i = 2, #segs do
-		cur = cur:FindFirstChild(segs[i])
-		if not cur then
-			return nil, "Missing segment '" .. segs[i] .. "' in " .. pathStr
+		local nextInst = cur:FindFirstChild(segs[i])
+		if not nextInst then
+			local siblings = listChildNames(cur, 10)
+			local hint = siblings ~= "" and (" (children of " .. cur:GetFullName() .. ": " .. siblings .. ")") or (" (" .. cur:GetFullName() .. " has no children)")
+			return nil, "Missing segment '" .. segs[i] .. "' in " .. pathStr .. hint
 		end
+		cur = nextInst
 	end
 	return cur, nil
+end
+
+local function uploadBlob(token, rawStr)
+	local totalLen = #rawStr
+	if totalLen <= CHUNK_BYTES then
+		local headers = {{ ["Content-Type"] = "application/octet-stream" }}
+		if AUTH_TOKEN ~= "" then
+			headers["Authorization"] = "Bearer " .. AUTH_TOKEN
+		end
+		local okHttp, resp = pcall(function()
+			return HttpService:RequestAsync({{
+				Url = DAEMON .. "/snapshot-blob/" .. token,
+				Method = "POST",
+				Headers = headers,
+				Body = rawStr,
+			}})
+		end)
+		if not okHttp then
+			return false, "HTTP upload failed (" .. tostring(totalLen) .. " bytes): " .. tostring(resp)
+		elseif not resp.Success then
+			return false, "HTTP upload status " .. tostring(resp.StatusCode) .. ": " .. tostring(resp.Body)
+		end
+		return true, nil
+	end
+
+	local totalChunks = math.ceil(totalLen / CHUNK_BYTES)
+	for chunkIdx = 0, totalChunks - 1 do
+		local startPos = chunkIdx * CHUNK_BYTES + 1
+		local endPos = math.min(totalLen, (chunkIdx + 1) * CHUNK_BYTES)
+		local slice = string.sub(rawStr, startPos, endPos)
+		local headers = {{
+			["Content-Type"] = "application/octet-stream",
+			["X-Polaris-Chunk-Index"] = tostring(chunkIdx),
+			["X-Polaris-Chunk-Total"] = tostring(totalChunks),
+		}}
+		if AUTH_TOKEN ~= "" then
+			headers["Authorization"] = "Bearer " .. AUTH_TOKEN
+		end
+		local okHttp, resp = pcall(function()
+			return HttpService:RequestAsync({{
+				Url = DAEMON .. "/snapshot-blob/" .. token,
+				Method = "POST",
+				Headers = headers,
+				Body = slice,
+			}})
+		end)
+		if not okHttp then
+			return false, "HTTP chunk " .. tostring(chunkIdx + 1) .. "/" .. tostring(totalChunks) .. " upload failed: " .. tostring(resp)
+		elseif not resp.Success then
+			return false, "HTTP chunk " .. tostring(chunkIdx + 1) .. "/" .. tostring(totalChunks) .. " status " .. tostring(resp.StatusCode) .. ": " .. tostring(resp.Body)
+		end
+	end
+	return true, nil
+end
+
+local function diagnoseSerializeFailure(inst, toSerialize, baseErr)
+	local probes = (inst.Parent == game) and toSerialize or inst:GetChildren()
+	local bad = {{}}
+	for _, child in ipairs(probes) do
+		if child.Archivable then
+			local okChild, childErr = pcall(function()
+				return SerializationService:SerializeInstancesAsync({{ child }})
+			end)
+			if not okChild then
+				table.insert(bad, child.Name .. " [" .. child.ClassName .. "]: " .. tostring(childErr))
+				if #bad >= 3 then
+					break
+				end
+			end
+		end
+	end
+	if #bad > 0 then
+		return baseErr .. " (failing children: " .. table.concat(bad, "; ") .. ")"
+	end
+	return baseErr
 end
 
 local function colorToTbl(c)
@@ -483,71 +583,86 @@ for _, item in ipairs(PLAN) do
 	else
 		local isService = (inst.Parent == game)
 		local toSerialize = {{}}
+		local nonArchivableCount = 0
 		if isService then
 			for _, child in ipairs(inst:GetChildren()) do
 				if child.Archivable then
 					table.insert(toSerialize, child)
+				else
+					nonArchivableCount += 1
 				end
 			end
 		else
 			if inst.Archivable then
 				table.insert(toSerialize, inst)
-			end
-		end
-
-		local lightingProps = nil
-		if inst:IsA("Lighting") then
-			lightingProps = captureLightingProps(inst)
-		end
-
-		local uploaded = false
-		local bytesLen = 0
-		local serErr = nil
-
-		if #toSerialize > 0 then
-			local okSer, bufOrErr = pcall(function()
-				return SerializationService:SerializeInstancesAsync(toSerialize)
-			end)
-			if not okSer then
-				serErr = "SerializeInstancesAsync failed: " .. tostring(bufOrErr)
 			else
-				local rawStr = buffer.tostring(bufOrErr)
-				bytesLen = #rawStr
-				local headers = {{ ["Content-Type"] = "application/octet-stream" }}
-				if AUTH_TOKEN ~= "" then
-					headers["Authorization"] = "Bearer " .. AUTH_TOKEN
-				end
-				local okHttp, resp = pcall(function()
-					return HttpService:RequestAsync({{
-						Url = DAEMON .. "/snapshot-blob/" .. item.token,
-						Method = "POST",
-						Headers = headers,
-						Body = rawStr,
-					}})
-				end)
-				if not okHttp then
-					serErr = "HTTP upload failed: " .. tostring(resp)
-				elseif not resp.Success then
-					serErr = "HTTP upload status " .. tostring(resp.StatusCode) .. ": " .. tostring(resp.Body)
-				else
-					uploaded = true
-				end
+				nonArchivableCount += 1
 			end
 		end
 
-		table.insert(results, {{
-			path = item.path,
-			token = item.token,
-			ok = serErr == nil,
-			error = serErr,
-			kind = isService and "children" or "instance",
-			parentPath = (not isService and inst.Parent) and inst.Parent:GetFullName() or nil,
-			instanceName = inst.Name,
-			instanceCount = #toSerialize,
-			bytes = bytesLen,
-			uploaded = uploaded,
-			lightingProps = lightingProps,
-		}})
+		if not isService and not inst.Archivable then
+			local reason = "Instance '" .. item.path .. "' has Archivable = false"
+			if item.optional then
+				table.insert(results, {{
+					path = item.path,
+					ok = true,
+					skipped = true,
+					reason = reason,
+				}})
+			else
+				table.insert(results, {{
+					path = item.path,
+					ok = false,
+					error = reason,
+				}})
+			end
+		else
+			local lightingProps = nil
+			if inst:IsA("Lighting") then
+				lightingProps = captureLightingProps(inst)
+			end
+
+			local uploaded = false
+			local bytesLen = 0
+			local serErr = nil
+
+			if #toSerialize > 0 then
+				local okSer, bufOrErr = pcall(function()
+					return SerializationService:SerializeInstancesAsync(toSerialize)
+				end)
+				if not okSer then
+					serErr = diagnoseSerializeFailure(
+						inst,
+						toSerialize,
+						"SerializeInstancesAsync failed: " .. tostring(bufOrErr)
+					)
+				else
+					local rawStr = buffer.tostring(bufOrErr)
+					bytesLen = #rawStr
+					local okUp, upErr = uploadBlob(item.token, rawStr)
+					if not okUp then
+						serErr = upErr
+					else
+						uploaded = true
+					end
+				end
+			end
+
+			table.insert(results, {{
+				path = item.path,
+				token = item.token,
+				ok = serErr == nil,
+				error = serErr,
+				kind = isService and "children" or "instance",
+				parentPath = (not isService and inst.Parent) and inst.Parent:GetFullName() or nil,
+				instanceName = inst.Name,
+				instanceCount = #toSerialize,
+				nonArchivableSkipped = nonArchivableCount,
+				bytes = bytesLen,
+				uploaded = uploaded,
+				lightingProps = lightingProps,
+			}})
+		end
 	end
 end
 
@@ -584,13 +699,26 @@ return {{
 
 	let mut manifest_entries: Vec<SnapshotEntryMeta> = Vec::new();
 	let mut skipped: Vec<String> = Vec::new();
+	let mut skip_reasons: BTreeMap<String, String> = BTreeMap::new();
+	let mut skipped_details: Vec<Value> = Vec::new();
 	let mut errors: Vec<String> = Vec::new();
 	let mut total_bytes: usize = 0;
 
 	for (idx, entry) in studio_entries.iter().enumerate() {
 		let path_str = entry.get("path").and_then(Value::as_str).unwrap_or("").to_owned();
 		if entry.get("skipped").and_then(Value::as_bool) == Some(true) {
-			skipped.push(path_str);
+			let reason = entry
+				.get("reason")
+				.and_then(Value::as_str)
+				.filter(|s| !s.trim().is_empty())
+				.unwrap_or("Optional path was not found in Studio")
+				.to_owned();
+			skipped.push(path_str.clone());
+			skip_reasons.insert(path_str.clone(), reason.clone());
+			skipped_details.push(json!({
+				"path": path_str,
+				"skipReason": reason,
+			}));
 			continue;
 		}
 		if !entry.get("ok").and_then(Value::as_bool).unwrap_or(false) {
@@ -668,6 +796,7 @@ return {{
 			.and_then(Value::as_u64)
 			.filter(|&id| id != 0),
 		entries: manifest_entries.clone(),
+		skip_reasons: skip_reasons.clone(),
 	};
 	fs::write(
 		snap_dir.join("manifest.json"),
@@ -683,6 +812,8 @@ return {{
 		"totalBytes": total_bytes,
 		"entries": manifest_entries,
 		"skipped": skipped,
+		"skipReasons": skip_reasons,
+		"skippedDetails": skipped_details,
 		"errors": errors,
 	}))
 }
@@ -974,13 +1105,20 @@ mod tests {
 			place_id: Some(123),
 			game_id: None,
 			entries: vec![],
+			skip_reasons: BTreeMap::new(),
 		};
+		let mut skip_reasons = BTreeMap::new();
+		skip_reasons.insert(
+			"ReplicatedStorage.Assets".into(),
+			"Missing segment 'Assets' in ReplicatedStorage.Assets".into(),
+		);
 		let new_m = SnapshotManifest {
 			name: "snap_new".into(),
 			created_at: "2026-12-15T10:00:00+00:00".into(),
 			place_id: Some(123),
 			game_id: None,
 			entries: vec![],
+			skip_reasons,
 		};
 		fs::write(
 			root.join("snap_old/manifest.json"),
@@ -998,6 +1136,16 @@ mod tests {
 		assert_eq!(arr.len(), 2);
 		assert_eq!(arr[0]["name"], "snap_new");
 		assert_eq!(resolve_snapshot_dir("latest", &root).unwrap(), root.join("snap_new"));
+
+		let parsed_new: SnapshotManifest =
+			serde_json::from_str(&fs::read_to_string(root.join("snap_new/manifest.json")).unwrap()).unwrap();
+		assert_eq!(
+			parsed_new
+				.skip_reasons
+				.get("ReplicatedStorage.Assets")
+				.map(String::as_str),
+			Some("Missing segment 'Assets' in ReplicatedStorage.Assets")
+		);
 
 		let _ = fs::remove_dir_all(&root);
 	}

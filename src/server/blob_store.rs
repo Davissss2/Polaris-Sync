@@ -39,6 +39,13 @@ fn prune_locked(map: &mut HashMap<String, BlobEntry>) {
 	}
 }
 
+fn header_usize(req: &HttpRequest, name: &str) -> Option<usize> {
+	req.headers()
+		.get(name)
+		.and_then(|v| v.to_str().ok())
+		.and_then(|s| s.trim().parse::<usize>().ok())
+}
+
 #[post("/snapshot-blob/{id}")]
 pub async fn upload_blob(
 	http_request: HttpRequest,
@@ -53,19 +60,42 @@ pub async fn upload_blob(
 		return HttpResponse::PayloadTooLarge().body("Snapshot blob exceeds maximum payload size");
 	}
 	let id = path.into_inner();
-	let len = body.len();
+	let chunk_index = header_usize(&http_request, "x-polaris-chunk-index");
+	let chunk_total = header_usize(&http_request, "x-polaris-chunk-total");
+
 	let mut map = store().lock().unwrap();
 	prune_locked(&mut map);
-	map.insert(
-		id,
-		BlobEntry {
-			data: body.to_vec(),
-			created_at: Instant::now(),
-		},
-	);
+
+	let total_len = match chunk_index {
+		Some(idx) if idx > 0 => {
+			let Some(entry) = map.get_mut(&id) else {
+				return HttpResponse::NotFound().body("Snapshot blob chunk 0 missing or expired");
+			};
+			if entry.data.len().saturating_add(body.len()) > MAX_PAYLOAD_SIZE {
+				return HttpResponse::PayloadTooLarge().body("Snapshot blob exceeds maximum payload size");
+			}
+			entry.data.extend_from_slice(&body);
+			entry.created_at = Instant::now();
+			entry.data.len()
+		}
+		_ => {
+			let len = body.len();
+			map.insert(
+				id,
+				BlobEntry {
+					data: body.to_vec(),
+					created_at: Instant::now(),
+				},
+			);
+			len
+		}
+	};
+
 	HttpResponse::Ok().json(serde_json::json!({
 		"ok": true,
-		"bytes": len,
+		"bytes": total_len,
+		"chunk": chunk_index,
+		"totalChunks": chunk_total,
 	}))
 }
 

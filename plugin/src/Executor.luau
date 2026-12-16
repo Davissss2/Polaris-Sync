@@ -147,7 +147,7 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 	local finished = false
 	local started = os.clock()
 	local logs: { { level: string, message: string } } = {}
-	local timeoutSec = math.clamp((tonumber(timeoutMs) or 15000) / 1000, 1, 120)
+	local timeoutSec = math.clamp((tonumber(timeoutMs) or 15000) / 1000, 1, 300)
 	local execThread: thread? = nil
 	local watchdogThread: thread? = nil
 
@@ -185,7 +185,7 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 			errorCode = "EXEC_TIMEOUT",
 			result = nil,
 			logs = logs,
-			error = `Execution timed out after {timeoutSec}s (cancelled coroutine in Studio)`,
+			error = `Execution timed out after {timeoutSec}s (cancelled coroutine in Studio; pass --timeout <sec> up to 300s for long-running scripts)`,
 			traceback = nil,
 			mode = execMode,
 			durationMs = durationMs,

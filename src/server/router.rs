@@ -340,6 +340,18 @@ impl Router {
 		Ok(routes[0].core.clone())
 	}
 
+	/// Returns the route that currently has an attached Studio client, if any.
+	pub fn connected_core(&self) -> Option<Arc<Core>> {
+		let routes = self.routes.read().unwrap();
+		if let Some(entry) = routes.iter().find(|r| !r.core.queue().active_edit_clients().is_empty()) {
+			return Some(entry.core.clone());
+		}
+		if let Some(entry) = routes.iter().find(|r| !r.core.queue().clients().is_empty()) {
+			return Some(entry.core.clone());
+		}
+		None
+	}
+
 	/// Fallback for Playtest `server` / `client` bridges whose DataModel may report
 	/// `placeId=0` or a generic name during Team Create startup: attach to the route
 	/// that already owns an active Studio `server` or `edit` session.

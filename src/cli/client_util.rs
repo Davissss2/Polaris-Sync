@@ -152,6 +152,10 @@ pub struct DaemonStatus {
 	#[serde(default)]
 	pub project_path: String,
 	#[serde(default)]
+	pub active_project: Option<String>,
+	#[serde(default)]
+	pub active_project_path: Option<String>,
+	#[serde(default)]
 	pub bound_game_id: Option<u64>,
 	#[serde(default)]
 	pub bound_place_ids: Vec<u64>,
