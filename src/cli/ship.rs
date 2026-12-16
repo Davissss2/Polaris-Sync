@@ -15,6 +15,10 @@ pub struct Ship {
 	#[arg()]
 	project: Option<PathBuf>,
 
+	/// Project path (alias for positional `<PROJECT>`)
+	#[arg(long = "project", value_name = "PATH", conflicts_with = "project")]
+	project_flag: Option<PathBuf>,
+
 	/// Also run external luau-lsp / luau-analyze typechecker
 	#[arg(long)]
 	typecheck: bool,
@@ -169,10 +173,11 @@ impl Default for ShipOptions {
 
 impl Ship {
 	pub fn main(self) -> Result<()> {
-		let project_path = client_util::resolve_optional_project(self.project.clone());
+		let raw_project = self.project.or(self.project_flag);
+		let project_path = client_util::resolve_optional_project(raw_project.clone());
 		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
 		let opts = ShipOptions {
-			project: project_path.or(self.project),
+			project: project_path.or(raw_project),
 			typecheck: self.typecheck,
 			changed_only: self.changed_only,
 			base_ref: self.base_ref,

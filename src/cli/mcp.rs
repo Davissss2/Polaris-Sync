@@ -17,8 +17,8 @@ use std::{
 
 use crate::{
 	cli::{
-		audit_assets, bind, bootstrap, check, client_util, consent, diff, exec, pull, pull_instance, push,
-		push_instance, resolve_assets, save, serve, ship, smoke_play, snapshot, status, stop, sync_file,
+		audit_assets, bind, bootstrap, check, client_util, consent, diff, exec, import_rbxmx, pull, pull_instance,
+		push, push_instance, resolve_assets, save, serve, ship, smoke_play, snapshot, status, stop, sync_file,
 	},
 	config::Config,
 	ext::PathExt,
@@ -922,6 +922,17 @@ fn compact_status_text(report: &status::StatusReport) -> Value {
 	for w in &report.warnings {
 		lines.push(format!("warn: {w}"));
 	}
+	if report.workspace_clients.len() > 1 {
+		let items: Vec<String> = report
+			.workspace_clients
+			.iter()
+			.map(|wc| {
+				let pid = wc.place_id.map(|id| format!(" place={id}")).unwrap_or_default();
+				format!("{}({}{pid})", wc.project, wc.studio_mode)
+			})
+			.collect();
+		lines.push(format!("workspaceClients: {}", items.join(", ")));
+	}
 	Value::String(lines.join("\n"))
 }
 
@@ -1793,7 +1804,23 @@ fn compact_list_response(sessions: &[Value]) -> Value {
 			.and_then(Value::as_u64)
 			.map(|p| format!(" place={p}"))
 			.unwrap_or_default();
-		lines.push(format!("{id} | {addr} | {proj} | {conn}{place}"));
+		let ws_extra = s
+			.get("workspaceClients")
+			.and_then(Value::as_array)
+			.filter(|arr| arr.len() > 1)
+			.map(|arr| {
+				let names: Vec<String> = arr
+					.iter()
+					.map(|wc| {
+						let p = wc.get("project").and_then(Value::as_str).unwrap_or("?");
+						let m = wc.get("studioMode").and_then(Value::as_str).unwrap_or("edit");
+						format!("{p}({m})")
+					})
+					.collect();
+				format!(" | studios=[{}]", names.join(", "))
+			})
+			.unwrap_or_default();
+		lines.push(format!("{id} | {addr} | {proj} | {conn}{place}{ws_extra}"));
 	}
 	Value::String(lines.join("\n"))
 }
@@ -2355,8 +2382,14 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 										obj.insert("project".into(), json!(proj));
 									}
 								}
+								if !st.workspace_clients.is_empty() {
+									obj.insert("workspaceClients".into(), json!(st.workspace_clients));
+								}
 								obj.insert("healthy".into(), json!(true));
-								obj.insert("studioConnected".into(), json!(!st.clients.is_empty()));
+								obj.insert(
+									"studioConnected".into(),
+									json!(!st.clients.is_empty() || !st.workspace_clients.is_empty()),
+								);
 								if st.live_only {
 									obj.insert("liveOnly".into(), json!(true));
 								}
@@ -3112,6 +3145,27 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				opt_bool(args, "force").unwrap_or(false),
 				opt_bool(args, "pullScripts").unwrap_or(true),
 				opt_timeout_ms(args, 90),
+			)?;
+			let ok = val["ok"].as_bool().unwrap_or(false);
+			Ok((val, !ok))
+		}
+		"polaris_import_rbxmx" => {
+			let raw_source = opt_str(args, "source")
+				.or_else(|| opt_str(args, "path"))
+				.ok_or_else(|| anyhow::anyhow!("Missing required argument 'source'"))?;
+			let parent =
+				opt_str(args, "parent").ok_or_else(|| anyhow::anyhow!("Missing required argument 'parent'"))?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let source = resolve_mcp_path(Path::new(&raw_source));
+			let val = import_rbxmx::run_import_rbxmx(
+				&target,
+				&source,
+				&parent,
+				opt_bool(args, "replace").unwrap_or(true),
+				opt_bool(args, "recursive").unwrap_or(false),
+				opt_bool(args, "createParent").unwrap_or(true),
+				opt_str(args, "name"),
+				opt_timeout_ms(args, 30),
 			)?;
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
@@ -3934,6 +3988,25 @@ pub fn tool_definitions() -> Value {
 			}
 		},
 		{
+			"name": "polaris_import_rbxmx",
+			"description": "Import one `.rbxmx`/`.rbxm` file or an entire directory of `.rbxmx`/`.rbxm` files (e.g. KeyframeSequence animations or models) natively into a Studio parent path, auto-creating missing Folder segments.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["source", "parent"],
+				"properties": {
+					"source": { "type": "string", "description": "Path to a `.rbxmx`/`.rbxm` file or directory" },
+					"parent": { "type": "string", "description": "Studio parent path (e.g. ReplicatedStorage.AnimationSources)" },
+					"replace": { "type": "boolean", "default": true },
+					"recursive": { "type": "boolean", "default": false },
+					"createParent": { "type": "boolean", "default": true },
+					"name": { "type": "string" },
+					"project": { "type": "string" },
+					"timeout": { "type": "integer", "default": 30 },
+					"autoStart": { "type": "boolean", "default": true }
+				}
+			}
+		},
+		{
 			"name": "polaris_switch_project",
 			"description": "Start, switch, or multiplex polaris serve safely alongside other Studio windows.",
 			"inputSchema": {
@@ -4077,6 +4150,7 @@ mod tests {
 			"polaris_snapshot",
 			"polaris_bind",
 			"polaris_bootstrap",
+			"polaris_import_rbxmx",
 			"polaris_install_mesh",
 			"polaris_raycast_audit",
 			"polaris_aabb_overlap",

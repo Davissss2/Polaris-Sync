@@ -143,11 +143,59 @@ fn parse_mismatched(val: &Value) -> Vec<MismatchedScript> {
 		.unwrap_or_default()
 }
 
-fn parse_recent_errors(val: &Value) -> Vec<Value> {
-	val.get("recentErrors")
+fn is_studio_assistant_or_plugin_error(entry: &Value) -> bool {
+	let msg = entry.get("msg").and_then(Value::as_str).unwrap_or("");
+	let stack = entry.get("stack").and_then(Value::as_str).unwrap_or("");
+	for text in [msg, stack] {
+		if text.contains("AssistantCommand")
+			|| text.contains("user_Polaris")
+			|| text.contains("[Polaris]")
+			|| text.contains("Polaris.Log")
+			|| text.contains("Polaris.Executor")
+			|| text.contains("cloud_")
+		{
+			return true;
+		}
+	}
+	false
+}
+
+fn filter_push_recent_errors(entries: Vec<Value>, since_ts: Option<u64>) -> Vec<Value> {
+	entries
+		.into_iter()
+		.filter(|entry| {
+			if is_studio_assistant_or_plugin_error(entry) {
+				return false;
+			}
+			if let Some(min_ts) = since_ts {
+				let entry_ts = entry
+					.get("lastTs")
+					.or_else(|| entry.get("ts"))
+					.and_then(Value::as_u64)
+					.unwrap_or(0);
+				if entry_ts > 0 && entry_ts < min_ts {
+					return false;
+				}
+			}
+			true
+		})
+		.collect()
+}
+
+fn parse_recent_errors(val: &Value, since_ts: Option<u64>) -> Vec<Value> {
+	let raw = val
+		.get("recentErrors")
 		.and_then(Value::as_array)
 		.cloned()
+		.unwrap_or_default();
+	filter_push_recent_errors(raw, since_ts)
+}
+
+fn now_unix_secs() -> u64 {
+	std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
 		.unwrap_or_default()
+		.as_secs()
 }
 
 #[post("/push")]
@@ -565,6 +613,7 @@ pub async fn push(
 		}
 	};
 
+	let push_since_ts = Some(now_unix_secs().saturating_sub(2));
 	let verify_reply = if script_entries.is_empty() {
 		None
 	} else {
@@ -575,7 +624,7 @@ pub async fn push(
 		if let Some(ref val) = verify_reply {
 			let mismatched = parse_mismatched(val);
 			let compile_errors = parse_compile_errors(val);
-			let recent = parse_recent_errors(val);
+			let recent = parse_recent_errors(val, push_since_ts);
 			let checked = val
 				.get("checkedScripts")
 				.and_then(Value::as_u64)
@@ -601,7 +650,10 @@ pub async fn push(
 				.await
 				.ok()
 				.and_then(Result::ok);
-			let recent = ack_reply.as_ref().map(parse_recent_errors).unwrap_or_default();
+			let recent = ack_reply
+				.as_ref()
+				.map(|v| parse_recent_errors(v, push_since_ts))
+				.unwrap_or_default();
 			let fallback_ack = ack_reply.is_some();
 			(fallback_ack, fallback_ack, 0, Vec::new(), Vec::new(), recent)
 		};
@@ -654,7 +706,7 @@ pub async fn push(
 					if let Some(ref val) = run_verify(script_entries, body.validate).await {
 						mismatched = parse_mismatched(val);
 						compile_errors = parse_compile_errors(val);
-						let latest_errs = parse_recent_errors(val);
+						let latest_errs = parse_recent_errors(val, push_since_ts);
 						if !latest_errs.is_empty() {
 							recent_errors = latest_errs;
 						}
@@ -2863,10 +2915,11 @@ pub async fn studio_sync_files(
 		);
 		let rpc = core.rpc();
 		let ack_clone = ack_id.clone();
+		let sync_since_ts = Some(now_unix_secs().saturating_sub(2));
 		match web::block(move || rpc.wait_json(&ack_clone, ack_rx, timeout)).await {
 			Ok(Ok(val)) => {
 				acknowledged = val.get("acknowledged").and_then(Value::as_bool).unwrap_or(true);
-				recent_errors = parse_recent_errors(&val);
+				recent_errors = parse_recent_errors(&val, sync_since_ts);
 			}
 			_ => {
 				return HttpResponse::GatewayTimeout().json(serde_json::json!({
@@ -4132,5 +4185,23 @@ pub async fn studio_aabb_overlap(
 			"ok": false,
 			"error": err.to_string(),
 		})),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn filters_assistant_command_and_stale_recent_errors() {
+		let entries = vec![
+			json!({ "ts": 1000, "msg": "Script 'AssistantCommand', Line 3: attempt to index nil", "stack": "Script 'AssistantCommand'" }),
+			json!({ "ts": 900, "msg": "Old game error before push", "stack": "ServerScriptService.Combat:12" }),
+			json!({ "ts": 1005, "msg": "Fresh game error after push", "stack": "ServerScriptService.Combat:45" }),
+		];
+		let filtered = filter_push_recent_errors(entries, Some(998));
+		assert_eq!(filtered.len(), 1);
+		assert_eq!(filtered[0]["msg"], "Fresh game error after push");
 	}
 }

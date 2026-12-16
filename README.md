@@ -178,6 +178,7 @@ polaris workspace expand
 | `polaris pull [path]` | One-shot pull of changes from Roblox Studio back to disk (`--studio`, `--scripts-only`, `--dry-run`) |
 | `polaris pull-instance <path> -o <file>` | Extract a specific Studio subtree (e.g. `game.StarterGui.HUD`) directly to `.rbxmx` or `.rbxm` |
 | `polaris push-instance <file> --parent <path>` | Inject a single `.rbxmx` or `.rbxm` model/UI into a Studio parent (`--replace` by default) with atomic undo, even in `--scripts-only` mode |
+| `polaris import-rbxmx <file\|dir> --parent <path>` | Batch-import one `.rbxmx`/`.rbxm` file or an entire directory (e.g. `KeyframeSequence` animations) into Studio natively, auto-creating missing parent folders |
 | `polaris save [--notes "..."]` | Commit Team Create script drafts and trigger native Roblox Studio save |
 | `polaris smoke-play [--duration 3]` | Atomic Smoke Playtest (native plugin probe, zero `loadstring`): starts Play for N seconds with adaptive heavy-map Client wait, captures Server/Client + `SurfaceAppearance`/`ContentId` engine errors, verifies `LocalPlayer` spawned and `Y >= -50`, optional `--check-ui`, then stops Play automatically |
 | `polaris bootstrap <dir> --from-studio` | Recover a live Studio place in one atomic command: creates `default.project.json` (bound to `placeId`/`gameId`), `polaris.toml`, pulls all scripts via chunked blob relay, and registers in workspace daemon |

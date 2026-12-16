@@ -248,6 +248,10 @@ pub fn install_toolchain(dir_override: Option<PathBuf>, force: bool) -> Result<V
 		}
 	}
 
+	if types_dest.is_file() {
+		let _ = ensure_modern_roblox_types(&types_dest);
+	}
+
 	Ok(json!({
 		"ok": lsp_dest.is_file() && types_dest.is_file(),
 		"binDir": bin_dir.to_string_lossy(),
@@ -356,4 +360,90 @@ fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
 		}
 	}
 	None
+}
+
+/// Ensures recent Roblox `Enum.Font` members (such as `MontserratBold` and `BuilderSans*`)
+/// exist inside `globalTypes.d.luau`'s `EnumFont_INTERNAL` declaration so `luau-lsp analyze`
+/// does not emit false positives when upstream type definitions lag behind Roblox Studio.
+pub fn ensure_modern_roblox_types(types_path: &Path) -> bool {
+	const MODERN_FONTS: &[&str] = &[
+		"Arimo",
+		"ArimoBold",
+		"BuilderSans",
+		"BuilderSansMedium",
+		"BuilderSansBold",
+		"BuilderSansExtraBold",
+		"FredokaOne",
+		"Jura",
+		"Kalam",
+		"Merriweather",
+		"Michroma",
+		"Montserrat",
+		"MontserratBold",
+		"Nunito",
+		"Oswald",
+		"PatrickHand",
+		"Roboto",
+		"RobotoCondensed",
+		"RobotoMono",
+		"Sarpanch",
+		"Silkscreen",
+		"SpecialElite",
+		"TitilliumWeb",
+		"Ubuntu",
+	];
+	let Ok(content) = fs::read_to_string(types_path) else {
+		return false;
+	};
+	let marker = "declare extern type EnumFont_INTERNAL extends Enum with";
+	let Some(start) = content.find(marker) else {
+		return false;
+	};
+	let body_start = start + marker.len();
+	let Some(end_rel) = content[body_start..].find("\nend") else {
+		return false;
+	};
+	let block = &content[body_start..body_start + end_rel];
+
+	let mut additions = String::new();
+	for font in MODERN_FONTS {
+		let needle = format!("\t{font}: EnumFont");
+		let needle_spaces = format!("  {font}: EnumFont");
+		if !block.contains(&needle) && !block.contains(&needle_spaces) {
+			additions.push_str(&format!("\n\t{font}: EnumFont"));
+		}
+	}
+	if additions.is_empty() {
+		return false;
+	}
+
+	let mut updated = String::with_capacity(content.len() + additions.len());
+	updated.push_str(&content[..body_start + end_rel]);
+	updated.push_str(&additions);
+	updated.push_str(&content[body_start + end_rel..]);
+	fs::write(types_path, updated).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn patches_missing_modern_enum_fonts_idempotently() {
+		let tmp = std::env::temp_dir().join(format!("polaris_types_test_{}.d.luau", std::process::id()));
+		fs::write(
+			&tmp,
+			"declare extern type EnumFont extends EnumItem with end\ndeclare extern type EnumFont_INTERNAL extends Enum with\n\tAmaticSC: EnumFont\nend\n",
+		)
+		.unwrap();
+
+		assert!(ensure_modern_roblox_types(&tmp));
+		let patched = fs::read_to_string(&tmp).unwrap();
+		assert!(patched.contains("\tMontserratBold: EnumFont"));
+		assert!(patched.contains("\tBuilderSansBold: EnumFont"));
+
+		// Second call is a no-op
+		assert!(!ensure_modern_roblox_types(&tmp));
+		let _ = fs::remove_file(&tmp);
+	}
 }

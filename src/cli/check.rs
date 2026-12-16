@@ -56,6 +56,10 @@ pub struct Check {
 	/// Write/refresh the typecheck baseline JSON file (defaults to `.polaris/typecheck-baseline.json`)
 	#[arg(long = "update-baseline")]
 	update_baseline: bool,
+
+	/// Compact one-line-per-diagnostic output (`file:line: [code] message`)
+	#[arg(long)]
+	compact: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -103,6 +107,10 @@ pub struct TypecheckReport {
 pub struct CheckReport {
 	pub ok: bool,
 	pub issue_count: usize,
+	#[serde(default)]
+	pub syntax_issue_count: usize,
+	#[serde(default)]
+	pub typecheck_error_count: usize,
 	pub issues: Vec<SyntaxIssue>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub warnings: Vec<LintWarning>,
@@ -147,6 +155,42 @@ impl Check {
 			self.fail_on_traps,
 			&filter,
 		)?;
+
+		if self.compact && !Cli::json() {
+			for issue in &report.issues {
+				println!(
+					"{}:{}: [syntax] {}",
+					issue.file.as_deref().unwrap_or("<script>"),
+					issue.line,
+					issue.message
+				);
+			}
+			if let Some(ref tc) = report.typecheck {
+				for diag in &tc.diagnostics {
+					println!("{}:{}: [{}] {}", diag.file, diag.line, diag.code, diag.message);
+				}
+			}
+			for trap in &report.traps {
+				println!(
+					"{}:{}: [{}] {}",
+					trap.file.as_deref().unwrap_or("<script>"),
+					trap.line,
+					trap.rule,
+					trap.message
+				);
+			}
+			println!(
+				"{} check syntax={} typecheck={} traps={}",
+				if report.ok { "OK" } else { "ERR" },
+				report.syntax_issue_count,
+				report.typecheck_error_count,
+				report.trap_count
+			);
+			if !report.ok {
+				std::process::exit(1);
+			}
+			return Ok(());
+		}
 
 		if Cli::json() {
 			println!("{}", serde_json::to_string_pretty(&report)?);
@@ -286,6 +330,8 @@ pub fn run_check_filtered(
 			CheckReport {
 				ok: true,
 				issue_count: 0,
+				syntax_issue_count: 0,
+				typecheck_error_count: 0,
 				issues: Vec::new(),
 				warnings: Vec::new(),
 				traps: Vec::new(),
@@ -298,6 +344,7 @@ pub fn run_check_filtered(
 	} else {
 		run_check_fast(target.clone(), use_daemon)?
 	};
+	report.syntax_issue_count = report.issues.len();
 
 	if lint_traps {
 		let traps = if filter.changed_only && changed_paths.as_ref().is_some_and(Vec::is_empty) {
@@ -309,7 +356,7 @@ pub fn run_check_filtered(
 		report.traps = traps;
 		if fail_on_traps && report.trap_count > 0 {
 			report.ok = false;
-			report.issue_count = report.issues.len() + report.trap_count;
+			report.issue_count = report.syntax_issue_count + report.typecheck_error_count + report.trap_count;
 		}
 	}
 
@@ -325,9 +372,12 @@ pub fn run_check_filtered(
 			filter,
 			changed_paths.as_deref(),
 		);
+		report.typecheck_error_count = tc.error_count;
 		if tc.ran && tc.error_count > 0 {
 			report.ok = false;
-			report.issue_count = report.issues.len() + tc.error_count;
+			report.issue_count = report.syntax_issue_count
+				+ report.typecheck_error_count
+				+ if fail_on_traps { report.trap_count } else { 0 };
 		}
 		report.typecheck = Some(tc);
 	}
@@ -380,6 +430,9 @@ fn collect_roblox_traps(target: Option<&Path>, files: Option<&[PathBuf]>) -> Vec
 		}
 	}
 
+	let lint_root = base_dir.clone().unwrap_or_else(|| resolve_check_root(target));
+	let lint_cfg = crate::config::load_lint_config(&lint_root);
+
 	let mut out = Vec::new();
 	for path in scan_files {
 		if let Ok(source) = std::fs::read_to_string(&path) {
@@ -389,7 +442,12 @@ fn collect_roblox_traps(target: Option<&Path>, files: Option<&[PathBuf]>) -> Vec
 				.unwrap_or(&path)
 				.to_string_lossy()
 				.replace('\\', "/");
-			out.extend(luau_check::lint_roblox_traps(&source, Some(&label)));
+			out.extend(luau_check::lint_roblox_traps_with_config(
+				&source,
+				Some(&label),
+				&lint_cfg.ignore,
+				lint_cfg.rig.as_deref(),
+			));
 		}
 	}
 	out
@@ -425,6 +483,8 @@ pub fn run_check_files(files: &[PathBuf]) -> Result<CheckReport> {
 	Ok(CheckReport {
 		ok: issues.is_empty(),
 		issue_count: issues.len(),
+		syntax_issue_count: issues.len(),
+		typecheck_error_count: 0,
 		issues,
 		warnings,
 		typecheck: None,
@@ -453,6 +513,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 			return Ok(CheckReport {
 				ok: issues.is_empty(),
 				issue_count: issues.len(),
+				syntax_issue_count: issues.len(),
+				typecheck_error_count: 0,
 				issues,
 				warnings,
 				typecheck: None,
@@ -483,7 +545,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 			.send()
 			{
 				if resp.status().is_success() {
-					if let Ok(report) = resp.json::<CheckReport>() {
+					if let Ok(mut report) = resp.json::<CheckReport>() {
+						report.syntax_issue_count = report.issues.len();
 						return Ok(report);
 					}
 				}
@@ -495,6 +558,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 					return Ok(CheckReport {
 						ok: issues.is_empty(),
 						issue_count: issues.len(),
+						syntax_issue_count: issues.len(),
+						typecheck_error_count: 0,
 						issues,
 						warnings: Vec::new(),
 						typecheck: None,
@@ -514,6 +579,8 @@ pub fn run_check_fast(target: Option<PathBuf>, use_daemon: bool) -> Result<Check
 	Ok(CheckReport {
 		ok: issues.is_empty(),
 		issue_count: issues.len(),
+		syntax_issue_count: issues.len(),
+		typecheck_error_count: 0,
 		issues,
 		warnings,
 		typecheck: None,
@@ -1137,6 +1204,10 @@ fn run_luau_typecheck_filtered(
 				.filter(|p| p.is_file())
 		});
 
+	if let Some(ref defs) = defs_path {
+		let _ = crate::cli::toolchain::ensure_modern_roblox_types(defs);
+	}
+
 	let mut cmd = Command::new(&bin_path);
 	if let Some(ref wd) = work_dir {
 		cmd.current_dir(wd);
@@ -1183,6 +1254,11 @@ fn run_luau_typecheck_filtered(
 				combined.push_str(&stderr);
 			}
 			let mut diagnostics = parse_luau_analyze_output(&combined);
+			for d in &mut diagnostics {
+				let cleaned = d.file.trim().trim_start_matches('[').trim_end_matches(']');
+				let cleaned = cleaned.strip_prefix("game/").unwrap_or(cleaned);
+				d.file = normalize_diag_path(cleaned, work_dir.as_deref());
+			}
 			let mut filtered_out_count = 0usize;
 			if let Some(changed) = changed_files {
 				if filter.changed_only {

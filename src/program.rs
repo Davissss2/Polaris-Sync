@@ -193,11 +193,13 @@ impl Program {
 		let raw_cwd = self.current_dir.to_string_lossy();
 		let clean_cwd = strip_windows_verbatim(&raw_cwd);
 
-		// CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
-		const BREAKAWAY_FLAGS: u32 = 0x0000_0200 | 0x0800_0000 | 0x0100_0000;
+		// Try CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP first,
+		// then CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+		// (never combine DETACHED_PROCESS and CREATE_NO_WINDOW in the same CreateProcessW call).
+		const DETACHED_BREAKAWAY_FLAGS: u32 = 0x0100_0000 | 0x0000_0008 | 0x0000_0200;
+		const NOWINDOW_BREAKAWAY_FLAGS: u32 = 0x0100_0000 | 0x0800_0000 | 0x0000_0200;
 		const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
 
-		let mut cmd_wide: Vec<u16> = OsStr::new(&cmd_line).encode_wide().chain(Some(0)).collect();
 		let cwd_wide: Vec<u16> = OsStr::new(clean_cwd).encode_wide().chain(Some(0)).collect();
 		let si = StartupInfoW {
 			cb: std::mem::size_of::<StartupInfoW>() as u32,
@@ -219,38 +221,42 @@ impl Program {
 			h_std_output: 0,
 			h_std_error: 0,
 		};
-		let mut pi = ProcessInformation {
-			h_process: 0,
-			h_thread: 0,
-			dw_process_id: 0,
-			dw_thread_id: 0,
-		};
 
-		let spawned = unsafe {
-			CreateProcessW(
-				std::ptr::null(),
-				cmd_wide.as_mut_ptr(),
-				std::ptr::null(),
-				std::ptr::null(),
-				0, // bInheritHandles = FALSE (never leak parent stdout/stderr pipes!)
-				BREAKAWAY_FLAGS,
-				std::ptr::null(),
-				cwd_wide.as_ptr(),
-				&si,
-				&mut pi,
-			)
-		};
+		for creation_flags in [DETACHED_BREAKAWAY_FLAGS, NOWINDOW_BREAKAWAY_FLAGS] {
+			let mut cmd_wide: Vec<u16> = OsStr::new(&cmd_line).encode_wide().chain(Some(0)).collect();
+			let mut pi = ProcessInformation {
+				h_process: 0,
+				h_thread: 0,
+				dw_process_id: 0,
+				dw_thread_id: 0,
+			};
 
-		if spawned != 0 {
-			unsafe {
-				if pi.h_thread != 0 {
-					CloseHandle(pi.h_thread);
+			let spawned = unsafe {
+				CreateProcessW(
+					std::ptr::null(),
+					cmd_wide.as_mut_ptr(),
+					std::ptr::null(),
+					std::ptr::null(),
+					0, // bInheritHandles = FALSE (never leak parent stdout/stderr pipes!)
+					creation_flags,
+					std::ptr::null(),
+					cwd_wide.as_ptr(),
+					&si,
+					&mut pi,
+				)
+			};
+
+			if spawned != 0 {
+				unsafe {
+					if pi.h_thread != 0 {
+						CloseHandle(pi.h_thread);
+					}
+					if pi.h_process != 0 {
+						CloseHandle(pi.h_process);
+					}
 				}
-				if pi.h_process != 0 {
-					CloseHandle(pi.h_process);
-				}
+				return Ok(true);
 			}
-			return Ok(true);
 		}
 
 		// Parent Job Object forbids breakaway (common in AI agent subshells & IDE terminals):

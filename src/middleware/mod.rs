@@ -224,7 +224,7 @@ fn new_snapshot_file(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option
 fn new_snapshot_file_child(path: &Path, context: &Context, vfs: &Vfs) -> Result<Option<Snapshot>> {
 	if path.contains(&[".src.luau"]) || path.contains(&[".src.lua"]) {
 		argon_warn!(
-			"Your project uses legacy {} files which won't be supported in the next versions of Argon. \
+			"Your project uses legacy {} files which won't be supported in the next versions of Polaris. \
 			Make sure to rename {} file to {} for future compatibility!",
 			".src".bold(),
 			path.to_string().bold(),

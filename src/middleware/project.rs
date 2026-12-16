@@ -141,7 +141,7 @@ pub fn new_snapshot_node(
 			}
 		} else if let ProjectPath::Required(_) = path_node {
 			argon_warn!(
-				"Path specified in the project does not exist: {}. Please create this path and restart Argon \
+				"Path specified in the project does not exist: {}. Please create this path and restart Polaris \
 				to watch for file changes in this path or remove it from the project to suppress this warning",
 				path.to_string().bold()
 			);

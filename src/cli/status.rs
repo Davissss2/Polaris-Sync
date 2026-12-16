@@ -22,6 +22,10 @@ pub struct Status {
 	#[arg()]
 	project: Option<PathBuf>,
 
+	/// Project path (alias for positional `<PROJECT>`)
+	#[arg(long = "project", value_name = "PATH", conflicts_with = "project")]
+	project_flag: Option<PathBuf>,
+
 	/// Session identifier
 	#[arg(short = 's', long)]
 	session: Option<String>,
@@ -81,6 +85,8 @@ pub struct StatusReport {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub live_only: bool,
 	pub clients: Vec<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub workspace_clients: Vec<client_util::WorkspaceClientInfo>,
 	pub pending_consent: Option<Pending>,
 	pub unsynced_changes: usize,
 	pub pending_playtest_changes: usize,
@@ -96,7 +102,8 @@ fn is_zero_usize(n: &usize) -> bool {
 
 impl Status {
 	pub fn main(self) -> Result<()> {
-		let report = collect_status(self.project, self.session, self.host, self.port)?;
+		let project = self.project.or(self.project_flag);
+		let report = collect_status(project, self.session, self.host, self.port)?;
 
 		if Cli::json() {
 			println!("{}", serde_json::to_string_pretty(&report)?);
@@ -137,6 +144,22 @@ impl Status {
 
 		for warning in &report.warnings {
 			argon_warn!("{}", warning);
+		}
+
+		if report.workspace_clients.len() > 1 {
+			let summary: Vec<String> = report
+				.workspace_clients
+				.iter()
+				.map(|wc| {
+					let pid = wc.place_id.map(|id| format!(" placeId={id}")).unwrap_or_default();
+					format!("{} [{}]{}", wc.project, wc.clients.join(", "), pid)
+				})
+				.collect();
+			argon_info!(
+				"Workspace Studios ({}): {}",
+				report.workspace_clients.len(),
+				summary.join(" | ")
+			);
 		}
 
 		if !report.ok {
@@ -351,6 +374,10 @@ pub fn collect_status(
 		scripts_only: daemon_status.as_ref().is_some_and(|s| s.scripts_only),
 		live_only,
 		clients,
+		workspace_clients: daemon_status
+			.as_ref()
+			.map(|s| s.workspace_clients.clone())
+			.unwrap_or_default(),
 		pending_consent,
 		unsynced_changes,
 		pending_playtest_changes,

@@ -23,6 +23,21 @@ pub struct Session {
 	pub projects: Vec<PathBuf>,
 }
 
+fn normalize_project_key(path: &Path) -> String {
+	let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+	let raw = canon.to_string_lossy();
+	let stripped = raw
+		.strip_prefix(r"\\?\")
+		.or_else(|| raw.strip_prefix("//?/"))
+		.unwrap_or(&raw)
+		.replace('\\', "/");
+	if cfg!(target_os = "windows") {
+		stripped.to_ascii_lowercase()
+	} else {
+		stripped
+	}
+}
+
 impl Session {
 	pub fn get_address(&self) -> Option<String> {
 		if let Some(host) = &self.host {
@@ -35,16 +50,28 @@ impl Session {
 	}
 
 	pub fn serves_project(&self, project_path: &Path) -> bool {
-		let target_canon = project_path
-			.canonicalize()
-			.unwrap_or_else(|_| project_path.to_path_buf());
+		let target_key = normalize_project_key(project_path);
 
-		let matches = |p: &PathBuf| {
-			let c = p.canonicalize().unwrap_or_else(|_| p.clone());
-			c == target_canon
-		};
+		let matches = |p: &PathBuf| normalize_project_key(p) == target_key;
 
 		self.project.as_ref().is_some_and(matches) || self.projects.iter().any(matches)
+	}
+
+	/// Returns true when this multi-project/workspace session serves sibling projects
+	/// under the same workspace parent folder (e.g. `games/`) as `project_path`.
+	pub fn serves_workspace_sibling(&self, project_path: &Path) -> bool {
+		if self.projects.len() <= 1 {
+			return false;
+		}
+		let Some(target_ws) = project_path.parent().and_then(|p| p.parent()) else {
+			return false;
+		};
+		let target_ws_key = normalize_project_key(target_ws);
+		self.projects.iter().any(|p| {
+			p.parent()
+				.and_then(|dir| dir.parent())
+				.is_some_and(|ws| normalize_project_key(ws) == target_ws_key)
+		})
 	}
 }
 
@@ -214,13 +241,30 @@ pub fn get(id: Option<String>, host: Option<String>, port: Option<u16>) -> Resul
 	Ok(None)
 }
 
-/// Finds a running session serving `project_path`, preferring alive processes.
-pub fn find_for_project(project_path: &Path) -> Result<Option<(String, Session)>> {
+/// Returns all active sessions serving `project_path` (or its workspace sibling folder),
+/// ordered with exact matches first and multi-project workspace daemons prioritized deterministically.
+pub fn find_all_for_project(project_path: &Path) -> Result<Vec<(String, Session)>> {
 	let active = purge_dead()?;
+	let mut exact: Vec<(String, Session)> = Vec::new();
+	let mut sibling_ws: Vec<(String, Session)> = Vec::new();
 
-	let candidates = active.into_iter().find(|(_, s)| s.serves_project(project_path));
+	for (id, s) in active {
+		if s.serves_project(project_path) {
+			exact.push((id, s));
+		} else if s.serves_workspace_sibling(project_path) {
+			sibling_ws.push((id, s));
+		}
+	}
 
-	Ok(candidates)
+	exact.sort_by(|a, b| b.1.projects.len().cmp(&a.1.projects.len()).then_with(|| a.0.cmp(&b.0)));
+	sibling_ws.sort_by(|a, b| b.1.projects.len().cmp(&a.1.projects.len()).then_with(|| a.0.cmp(&b.0)));
+	exact.extend(sibling_ws);
+	Ok(exact)
+}
+
+/// Finds a running session serving `project_path`, preferring alive processes and workspace daemons.
+pub fn find_for_project(project_path: &Path) -> Result<Option<(String, Session)>> {
+	Ok(find_all_for_project(project_path)?.into_iter().next())
 }
 
 /// Finds a running serve session bound to `port`.

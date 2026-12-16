@@ -207,8 +207,8 @@ pub struct Serve {
 	#[arg(short = 'A', long = "async")]
 	run_async: bool,
 
-	/// Run Polaris as a real detached background daemon that survives subshell/terminal exit
-	#[arg(short = 'D', long = "daemon")]
+	/// Run Polaris as a real detached background daemon that survives subshell/terminal exit (Windows Job Object breakaway)
+	#[arg(short = 'D', long = "daemon", alias = "detach")]
 	daemon: bool,
 
 	/// Require a session token from clients that can modify the project

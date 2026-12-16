@@ -343,3 +343,88 @@ impl Serialize for Config {
 		map.end()
 	}
 }
+
+/// Optional `[lint]` table inside `polaris.toml` for project-wide trap suppression and rig profile.
+/// Example:
+/// ```toml
+/// [lint]
+/// rig = "R6"
+/// ignore = ["trap-billboardgui-on-npc"]
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LintConfig {
+	#[serde(default)]
+	pub ignore: Vec<String>,
+	#[serde(default)]
+	pub rig: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LintConfigWrapper {
+	#[serde(default)]
+	lint: LintConfig,
+}
+
+/// Loads `[lint]` settings from `polaris.toml` in `dir` (and optional parent workspace `polaris.toml`).
+pub fn load_lint_config(dir: &Path) -> LintConfig {
+	let mut merged = LintConfig::default();
+	let mut candidates: Vec<PathBuf> = Vec::new();
+	let mut cur = Some(dir);
+	for _ in 0..=3 {
+		let Some(d) = cur else {
+			break;
+		};
+		let cfg_path = Config::workspace_config_path(d);
+		if cfg_path.is_file() {
+			candidates.push(cfg_path);
+		}
+		cur = d.parent();
+	}
+	// Apply outermost -> innermost so project-local `rig` overrides workspace default
+	candidates.reverse();
+	for path in candidates {
+		if let Ok(raw) = fs::read_to_string(&path) {
+			if let Ok(parsed) = toml::from_str::<LintConfigWrapper>(&raw) {
+				for rule in parsed.lint.ignore {
+					if !merged.ignore.iter().any(|r| r.eq_ignore_ascii_case(&rule)) {
+						merged.ignore.push(rule);
+					}
+				}
+				if parsed.lint.rig.is_some() {
+					merged.rig = parsed.lint.rig;
+				}
+			}
+		}
+	}
+	merged
+}
+
+#[cfg(test)]
+mod lint_config_tests {
+	use super::*;
+
+	#[test]
+	fn loads_lint_table_from_polaris_toml_without_breaking_opt_config() {
+		let dir = std::env::temp_dir().join(format!("polaris_lint_cfg_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let toml_text = r#"
+scripts_only = true
+
+[lint]
+rig = "R6"
+ignore = ["trap-billboardgui-on-npc"]
+"#;
+		fs::write(dir.join("polaris.toml"), toml_text).unwrap();
+
+		// OptConfig must ignore unknown `[lint]` table cleanly
+		let opt: OptConfig = toml::from_str(toml_text).unwrap();
+		assert_eq!(opt.scripts_only, Some(true));
+
+		let lint = load_lint_config(&dir);
+		assert_eq!(lint.rig.as_deref(), Some("R6"));
+		assert_eq!(lint.ignore, vec!["trap-billboardgui-on-npc"]);
+
+		let _ = fs::remove_dir_all(&dir);
+	}
+}

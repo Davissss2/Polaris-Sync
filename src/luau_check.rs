@@ -1713,9 +1713,23 @@ fn is_npc_entity_expr(expr: &str) -> bool {
 	has_rig_owner && has_body_part
 }
 
+fn is_non_npc_billboard_name(ident_or_expr: &str) -> bool {
+	let low = ident_or_expr.to_ascii_lowercase();
+	low.contains("prompt")
+		|| low.contains("waypoint")
+		|| low.contains("district")
+		|| low.contains("marker")
+		|| low.contains("beacon")
+		|| low.contains("aimdistance")
+		|| low.contains("hpbar")
+		|| low.contains("healthbar")
+		|| low.contains("damagepopup")
+		|| low.contains("dmgpopup")
+}
+
 fn is_npc_billboard_target(target_expr: &str, npc_vars: &std::collections::HashSet<String>, is_npc_file: bool) -> bool {
 	let trimmed = target_expr.trim().trim_end_matches(';').trim();
-	if trimmed.is_empty() || trimmed == "nil" {
+	if trimmed.is_empty() || trimmed == "nil" || is_non_npc_billboard_name(trimmed) {
 		return false;
 	}
 	if is_npc_entity_expr(trimmed) {
@@ -1793,7 +1807,29 @@ fn is_rig_motor6d_query(code_part: &str) -> bool {
 /// Supports per-line (`-- polaris-ignore <rule>`), next-line (`-- polaris-ignore-next-line <rule>`),
 /// and file-level (`-- polaris-ignore-file <rule>`) suppression comments.
 pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
-	let ignores = PolarisIgnoreSet::parse(source);
+	lint_roblox_traps_with_config(source, file, &[], None)
+}
+
+pub fn lint_roblox_traps_with_config(
+	source: &str,
+	file: Option<&str>,
+	config_ignore: &[String],
+	rig_mode: Option<&str>,
+) -> Vec<LintWarning> {
+	let mut ignores = PolarisIgnoreSet::parse(source);
+	for rule in config_ignore {
+		let r = rule.trim().to_ascii_lowercase();
+		if r == "all" || r == "*" {
+			ignores.file_all = true;
+		} else if !r.is_empty() {
+			ignores.file_rules.insert(r);
+		}
+	}
+	if rig_mode.is_some_and(|r| r.trim().eq_ignore_ascii_case("r6")) {
+		ignores
+			.file_rules
+			.insert(String::from("trap-motor6d-no-animconstraint"));
+	}
 	let mut traps = Vec::new();
 	let mut clean_lines: Vec<(usize, String)> = Vec::new();
 	let mut in_block_comment = false;
@@ -2018,6 +2054,7 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 					}
 					if let Some(&created_line) = billboard_vars.get(lhs) {
 						if !flagged_billboards.contains(lhs)
+							&& !is_non_npc_billboard_name(lhs)
 							&& is_npc_billboard_target(rhs, &npc_part_vars, is_npc_file)
 						{
 							flagged_billboards.insert(lhs.to_owned());
@@ -2122,6 +2159,7 @@ pub fn lint_roblox_traps(source: &str, file: Option<&str>) -> Vec<LintWarning> {
 					let rhs = rest.trim().trim_end_matches(';').trim();
 					if let Some(&created_line) = billboard_vars.get(lhs) {
 						if !flagged_billboards.contains(lhs)
+							&& !is_non_npc_billboard_name(lhs)
 							&& is_npc_billboard_target(rhs, &npc_part_vars, is_npc_file)
 						{
 							flagged_billboards.insert(lhs.to_owned());
@@ -2576,5 +2614,34 @@ spawn(function() end)
 			traps_file.is_empty(),
 			"expected file-ignored traps suppressed, got: {traps_file:?}"
 		);
+	}
+
+	#[test]
+	fn lint_roblox_traps_respects_polaris_toml_r6_and_ignore_list() {
+		let r6_src = r#"
+local motor = rig:FindFirstChildOfClass("Motor6D")
+local promptUi = Instance.new("BillboardGui")
+promptUi.Adornee = npcHead
+local districtWaypoint = Instance.new("BillboardGui")
+districtWaypoint.Adornee = npcModel
+"#;
+		let traps = lint_roblox_traps_with_config(r6_src, Some("src/Client/R6Combat.client.luau"), &[], Some("R6"));
+		assert!(
+			traps.is_empty(),
+			"expected R6 rig + prompt/waypoint billboards clean, got: {traps:?}"
+		);
+
+		let npc_src = r#"
+local npcHead = npcModel:FindFirstChild("Head")
+local tag = Instance.new("BillboardGui")
+tag.Adornee = npcHead
+"#;
+		let suppressed = lint_roblox_traps_with_config(
+			npc_src,
+			Some("src/Client/Npc.client.luau"),
+			&[String::from("trap-billboardgui-on-npc")],
+			None,
+		);
+		assert!(suppressed.is_empty());
 	}
 }

@@ -33,6 +33,9 @@ struct SessionEntry {
 	/// Editors attached to the session. None when the server is too old to
 	/// answer, an empty list when nobody is listening
 	clients: Option<Vec<String>>,
+	/// All connected Studio projects/clients across a `--workspace` / `--multi` daemon
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	workspace_clients: Vec<crate::cli::client_util::WorkspaceClientInfo>,
 	/// Confirmation the plugin is waiting on, if any
 	pending: Option<Pending>,
 	/// Place the attached editor is on, when the server can tell
@@ -81,9 +84,21 @@ impl List {
 					}
 				});
 
+				let workspace_clients = status.as_ref().map(|s| s.workspace_clients.clone()).unwrap_or_default();
+				let all_clients: Option<Vec<String>> = if !workspace_clients.is_empty() {
+					let merged: Vec<String> = workspace_clients
+						.iter()
+						.flat_map(|wc| wc.clients.iter().cloned())
+						.collect();
+					Some(merged)
+				} else {
+					status.as_ref().map(|status| status.clients.clone())
+				};
+
 				SessionEntry {
 					healthy,
-					clients: status.as_ref().map(|status| status.clients.clone()),
+					clients: all_clients,
+					workspace_clients,
 					pending: status.as_ref().and_then(|status| status.pending.clone()),
 					place_id: status.and_then(|status| status.place_id),
 					id,
@@ -150,6 +165,10 @@ impl List {
 }
 
 fn format_entry_project(entry: &SessionEntry) -> String {
+	if entry.workspace_clients.len() > 1 {
+		let names: Vec<&str> = entry.workspace_clients.iter().map(|wc| wc.project.as_str()).collect();
+		return format!("{} (workspace)", names.join(", "));
+	}
 	if let Some(ref active) = entry.active_project {
 		if entry.multi_project {
 			return format!("{active} (workspace)");
@@ -216,6 +235,8 @@ struct StatusResponse {
 	multi_project: bool,
 	#[serde(default)]
 	route_count: usize,
+	#[serde(default)]
+	workspace_clients: Vec<crate::cli::client_util::WorkspaceClientInfo>,
 }
 
 /// Asks the session which editors are attached to it and what it is waiting on.

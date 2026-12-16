@@ -51,7 +51,7 @@ pub struct Build {
 	#[arg(short, long)]
 	ts: bool,
 
-	/// Run Argon asynchronously
+	/// Run Polaris asynchronously
 	#[arg(short = 'A', long = "async")]
 	run_async: bool,
 

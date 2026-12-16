@@ -16,6 +16,10 @@ pub struct Push {
 	#[arg()]
 	project: Option<PathBuf>,
 
+	/// Project path (alias for positional `<PROJECT>`)
+	#[arg(long = "project", value_name = "PATH", conflicts_with = "project")]
+	project_flag: Option<PathBuf>,
+
 	/// Push directly to the live Roblox Studio session (default)
 	#[arg(long)]
 	studio: bool,
@@ -77,7 +81,7 @@ struct PushPayload {
 impl Push {
 	pub fn main(self) -> Result<()> {
 		let _ = self.studio;
-		let project_path = client_util::resolve_optional_project(self.project);
+		let project_path = client_util::resolve_optional_project(self.project.or(self.project_flag));
 		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
 		let timeout_ms = self.timeout.saturating_mul(1000).clamp(1000, 120_000);
 

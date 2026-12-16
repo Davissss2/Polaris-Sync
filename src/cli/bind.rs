@@ -17,6 +17,10 @@ pub struct Bind {
 	#[arg()]
 	project: Option<PathBuf>,
 
+	/// Project path (alias for positional `<PROJECT>`)
+	#[arg(long = "project", value_name = "PATH", conflicts_with = "project")]
+	project_flag: Option<PathBuf>,
+
 	/// Roblox PlaceId to bind to this project
 	#[arg(long = "place-id")]
 	place_id: Option<u64>,
@@ -49,7 +53,7 @@ pub struct Bind {
 impl Bind {
 	pub fn main(self) -> Result<()> {
 		let res = run_bind(
-			self.project,
+			self.project.or(self.project_flag),
 			self.place_id,
 			self.game_id,
 			self.from_studio,

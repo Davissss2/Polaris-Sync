@@ -60,14 +60,34 @@ pub fn resolve_target(
 	}
 
 	if let Some(path) = project_path {
-		if let Some((sid, found)) = sessions::find_for_project(path)? {
-			if let Some(address) = found.get_address() {
-				return Ok(TargetSession {
+		let matches = sessions::find_all_for_project(path)?;
+		if !matches.is_empty() {
+			let mut best_healthy: Option<TargetSession> = None;
+			let mut first_candidate: Option<TargetSession> = None;
+			for (sid, found) in matches {
+				let Some(address) = found.get_address() else {
+					continue;
+				};
+				let candidate = TargetSession {
 					address,
-					project_header,
+					project_header: project_header.clone(),
 					session_id: Some(sid),
 					pid: Some(found.pid),
-				});
+				};
+				if let Some(st) = fetch_daemon_status(&candidate) {
+					if !st.clients.is_empty() {
+						return Ok(candidate);
+					}
+					if best_healthy.is_none() {
+						best_healthy = Some(candidate.clone());
+					}
+				}
+				if first_candidate.is_none() {
+					first_candidate = Some(candidate);
+				}
+			}
+			if let Some(target) = best_healthy.or(first_candidate) {
+				return Ok(target);
 			}
 		}
 	}
@@ -122,12 +142,29 @@ pub fn with_headers_timeout(req: RequestBuilder, target: &TargetSession, timeout
 	with_headers(req, target).timeout(Duration::from_millis(timeout_ms))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct ClientRoleInfo {
 	pub name: String,
 	pub role: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceClientInfo {
+	pub project: String,
+	pub project_path: String,
+	pub clients: Vec<String>,
+	#[serde(default)]
+	pub client_roles: Vec<ClientRoleInfo>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub place_id: Option<u64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub game_id: Option<u64>,
+	#[serde(default = "default_edit")]
+	pub studio_mode: String,
+	#[serde(default)]
+	pub team_create: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,6 +214,8 @@ pub struct DaemonStatus {
 	pub multi_project: bool,
 	#[serde(default)]
 	pub route_count: usize,
+	#[serde(default)]
+	pub workspace_clients: Vec<WorkspaceClientInfo>,
 }
 
 fn default_edit() -> String {

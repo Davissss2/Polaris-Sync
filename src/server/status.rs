@@ -13,6 +13,21 @@ struct ClientRoleInfo {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct WorkspaceClientInfo {
+	project: String,
+	project_path: String,
+	clients: Vec<String>,
+	client_roles: Vec<ClientRoleInfo>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	place_id: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	game_id: Option<u64>,
+	studio_mode: String,
+	team_create: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Status {
 	clients: Vec<String>,
 	client_roles: Vec<ClientRoleInfo>,
@@ -54,6 +69,9 @@ struct Status {
 	client_relay_ready: bool,
 	multi_project: bool,
 	route_count: usize,
+	/// All connected Studio sessions across every mounted route in `--workspace` / `--multi` mode
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	workspace_clients: Vec<WorkspaceClientInfo>,
 }
 
 /// Reports which editors are attached to this session and full Studio state,
@@ -111,6 +129,38 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 	} else {
 		(None, None)
 	};
+	let workspace_clients: Vec<WorkspaceClientInfo> = if multi_project {
+		router
+			.all_cores()
+			.into_iter()
+			.filter_map(|route_core| {
+				let rq = route_core.queue();
+				let rclients = rq.clients();
+				if rclients.is_empty() {
+					return None;
+				}
+				let rroles = rq
+					.client_roles()
+					.into_iter()
+					.map(|(name, role)| ClientRoleInfo { name, role })
+					.collect();
+				let p = route_core.project();
+				Some(WorkspaceClientInfo {
+					project: p.name.clone(),
+					project_path: p.path.to_string_lossy().to_string(),
+					clients: rclients,
+					client_roles: rroles,
+					place_id: route_core.place(),
+					game_id: route_core.game_id(),
+					studio_mode: route_core.studio_mode(),
+					team_create: route_core.team_create(),
+				})
+			})
+			.collect()
+	} else {
+		Vec::new()
+	};
+
 	let client_relay_ready = !clients.is_empty() && queue.has_client_with_role("server") && core.client_relay_ready();
 
 	HttpResponse::Ok().json(Status {
@@ -136,5 +186,6 @@ async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Resp
 		client_relay_ready,
 		multi_project,
 		route_count,
+		workspace_clients,
 	})
 }

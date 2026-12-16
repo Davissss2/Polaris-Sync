@@ -23,6 +23,7 @@ mod debug;
 mod diff;
 mod doc;
 mod exec;
+mod import_rbxmx;
 mod info;
 mod init;
 mod list;
@@ -183,6 +184,7 @@ impl Cli {
 			Commands::Pull(command) => command.main(),
 			Commands::PullInstance(command) => command.main(),
 			Commands::PushInstance(command) => command.main(),
+			Commands::ImportRbxmx(command) => command.main(),
 			Commands::Save(command) => command.main(),
 			Commands::SmokePlay(command) => command.main(),
 			Commands::Diff(command) => command.main(),
@@ -231,6 +233,7 @@ pub enum Commands {
 	Pull(pull::Pull),
 	PullInstance(pull_instance::PullInstance),
 	PushInstance(push_instance::PushInstance),
+	ImportRbxmx(import_rbxmx::ImportRbxmx),
 	Save(save::Save),
 	SmokePlay(smoke_play::SmokePlay),
 	Diff(diff::Diff),
