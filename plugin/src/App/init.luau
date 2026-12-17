@@ -291,8 +291,11 @@ end
 function App:probePorts(ports: { number }, manual: boolean?): { Types.DiscoveredServer }
 	local Client = require(Polaris.Client)
 	local https = Config:get("Https")
-	-- Direct IPv4 loopback avoids WinInet's ::1 -> 127.0.0.1 double-timeout on closed ports
-	local probeHost = if self.host == "localhost" then "127.0.0.1" else self.host
+	-- Always use "localhost" for loopback: Roblox Studio 0.751+ blocks raw loopback IPs
+	-- (127.0.0.1 / ::1) with "Request to private/reserved IP addresses is not allowed".
+	local probeHost = if self.host == "127.0.0.1" or self.host == "::1" or self.host == "[::1]"
+		then "localhost"
+		else self.host
 
 	local now = os.clock()
 	local filtered = {}

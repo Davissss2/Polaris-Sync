@@ -65,9 +65,9 @@ if RunService:IsRunning() then
 	end)
 
 	local function resolvePlaytestClient(): any?
-		-- Fast-path: probe preferredPort (and :8000 if different) first over 127.0.0.1
-		-- to avoid Windows WinInet closed-port queue starvation during Playtest start.
-		local probeHost = if host == "localhost" then "127.0.0.1" else host
+		-- Always use "localhost" for loopback: Roblox Studio 0.751+ blocks raw loopback IPs
+		-- (127.0.0.1 / ::1) with "Request to private/reserved IP addresses is not allowed".
+		local probeHost = if host == "127.0.0.1" or host == "::1" or host == "[::1]" then "localhost" else host
 
 		local function probeBatch(ports: { number }, timeoutSec: number): (any?, any?, any?, any?)
 			local results: { [number]: { probe: any, details: any } } = {}

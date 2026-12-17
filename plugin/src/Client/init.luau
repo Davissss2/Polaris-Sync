@@ -20,11 +20,14 @@ Client.__index = Client
 
 function Client.new(host: string, port: number, https: boolean)
 	local self = setmetatable({}, Client)
+	-- Roblox Studio 0.751+ blocks raw loopback IPs (127.0.0.1 / ::1) with
+	-- "Request to private/reserved IP addresses is not allowed", while allowing "localhost".
+	local safeHost = if host == "127.0.0.1" or host == "::1" or host == "[::1]" then "localhost" else host
 
 	self.isSubscribed = false
 	self.clientId = generateId()
 	self.placeName = Place.Name
-	self.host = host
+	self.host = safeHost
 	self.port = port
 	self.https = https
 
