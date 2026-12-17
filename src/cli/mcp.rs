@@ -225,7 +225,7 @@ pub fn handle_rpc_request(
 						"name": "polaris",
 						"version": env!("CARGO_PKG_VERSION")
 					},
-					"instructions": "Polaris syncs local Roblox projects with live Studio (auto-detecting `games/` workspaces with `--scripts-only` by default, or falling back to a zero-config live bridge). Start with `polaris_diagnose(scope='all')` for 1-shot health/UI/perf/remotes/errors, or `polaris_batch` to bundle multiple reads in 1 call. Use `polaris_resolve_assets` to validate/resolve DecalId -> ImageId on SurfaceAppearance and ImageLabel before Play. Prefer polaris_tree, polaris_inspect, polaris_search, polaris_set_props, polaris_logs, and polaris_project_map over polaris_exec. All tools return compact plain text by default (`compact=false` for raw JSON)."
+					"instructions": "Polaris syncs local Roblox projects with live Studio (auto-detecting `games/` workspaces with `--scripts-only` by default, or falling back to a zero-config live bridge). Relative paths (e.g. `games/DeepCast`, `src/...`) are resolved against the MCP workspace root, active project, `POLARIS_WORKSPACE`, or live daemon workspace (absolute paths also work). Start with `polaris_diagnose(scope='all')` for 1-shot health/UI/perf/remotes/errors, or `polaris_batch` to bundle multiple reads in 1 call. Use `polaris_resolve_assets` to validate/resolve DecalId -> ImageId on SurfaceAppearance and ImageLabel before Play. Prefer polaris_tree, polaris_inspect, polaris_search, polaris_set_props, polaris_logs, and polaris_project_map over polaris_exec. All tools return compact plain text by default (`compact=false` for raw JSON)."
 				})),
 				error: None,
 			}
@@ -295,45 +295,89 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
 	args.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-/// Resolves a relative MCP `project` / `workspace` path against CWD, the MCP
-/// workspace root (from `initialize`), ancestor directories, or the persisted
-/// `~/.polaris/last_daemon.json` workspace so `project="games/DeepCast"` works
-/// regardless of which directory spawned the MCP server process.
-fn resolve_mcp_path(raw: &Path) -> PathBuf {
-	if raw.is_absolute() || raw.exists() {
-		return raw.to_path_buf();
+fn push_unique_base(bases: &mut Vec<PathBuf>, candidate: PathBuf) {
+	if !candidate.as_os_str().is_empty() && !bases.contains(&candidate) {
+		bases.push(candidate);
 	}
+}
 
+fn collect_mcp_base_dirs(project_hint: Option<&Path>) -> Vec<PathBuf> {
 	let mut bases: Vec<PathBuf> = Vec::new();
+	if let Some(proj) = project_hint {
+		let proj_dir = if proj.is_file() {
+			proj.parent().map(Path::to_path_buf)
+		} else if proj.is_dir() {
+			Some(proj.to_path_buf())
+		} else {
+			proj.parent().map(Path::to_path_buf)
+		};
+		if let Some(dir) = proj_dir {
+			push_unique_base(&mut bases, dir);
+		}
+	}
 	if let Some(mcp_root) = get_mcp_workspace_root() {
-		bases.push(mcp_root);
+		push_unique_base(&mut bases, mcp_root);
+	}
+	if let Ok(env_ws) = std::env::var("POLARIS_WORKSPACE") {
+		let trimmed = env_ws.trim();
+		if !trimmed.is_empty() {
+			let ws_path = PathBuf::from(trimmed);
+			if let Some(parent) = ws_path.parent() {
+				push_unique_base(&mut bases, parent.to_path_buf());
+			}
+			push_unique_base(&mut bases, ws_path);
+		}
 	}
 	if let Ok(cwd) = std::env::current_dir() {
-		if !bases.contains(&cwd) {
-			bases.push(cwd);
+		push_unique_base(&mut bases, cwd);
+	}
+	if let Ok(all) = sessions::get_all() {
+		for (_, s) in all {
+			if !crate::util::process_exists(s.pid) {
+				continue;
+			}
+			if let Some(proj) = s.project {
+				if let Some(proj_dir) = proj.parent() {
+					if let Some(ws_dir) = proj_dir.parent() {
+						if let Some(repo_root) = ws_dir.parent() {
+							push_unique_base(&mut bases, repo_root.to_path_buf());
+						}
+						push_unique_base(&mut bases, ws_dir.to_path_buf());
+					}
+					push_unique_base(&mut bases, proj_dir.to_path_buf());
+				}
+			}
 		}
 	}
 	if let Some(last) = sessions::load_last_daemon() {
 		if let Some(ws) = last.workspace {
 			if let Some(parent) = ws.parent() {
-				let p = parent.to_path_buf();
-				if !bases.contains(&p) {
-					bases.push(p);
-				}
+				push_unique_base(&mut bases, parent.to_path_buf());
 			}
-			if !bases.contains(&ws) {
-				bases.push(ws);
-			}
+			push_unique_base(&mut bases, ws);
 		}
 		if let Some(proj) = last.project {
 			if let Some(parent) = proj.parent() {
-				let p = parent.to_path_buf();
-				if !bases.contains(&p) {
-					bases.push(p);
-				}
+				push_unique_base(&mut bases, parent.to_path_buf());
 			}
 		}
 	}
+	bases
+}
+
+/// Resolves a relative MCP path against the active project directory, MCP workspace
+/// root (from `initialize`), `POLARIS_WORKSPACE`, CWD, active daemon sessions, or
+/// persisted `~/.polaris/last_daemon.json` so relative paths like `games/DeepCast` or
+/// `src/Server/Init.server.luau` work regardless of which directory spawned `polaris mcp`.
+/// When `anchor_if_missing` is true, non-existent output targets (e.g. `polaris_bootstrap`,
+/// `polaris_pull_instance`, `polaris_snapshot`, `--baseline`) are anchored under the
+/// primary workspace/project root instead of leaving them relative to the MCP host's CWD.
+fn resolve_mcp_path_in_context(raw: &Path, project_hint: Option<&Path>, anchor_if_missing: bool) -> PathBuf {
+	if raw.is_absolute() || raw.exists() {
+		return raw.to_path_buf();
+	}
+
+	let bases = collect_mcp_base_dirs(project_hint);
 
 	for base in &bases {
 		let mut cursor = Some(base.as_path());
@@ -353,7 +397,17 @@ fn resolve_mcp_path(raw: &Path) -> PathBuf {
 		}
 	}
 
+	if anchor_if_missing {
+		if let Some(anchor) = bases.into_iter().find(|b| b.is_dir()) {
+			return anchor.join(raw);
+		}
+	}
+
 	raw.to_path_buf()
+}
+
+fn resolve_mcp_path(raw: &Path) -> PathBuf {
+	resolve_mcp_path_in_context(raw, None, false)
 }
 
 fn opt_path(args: &Value, key: &str, default_project: Option<&PathBuf>) -> Option<PathBuf> {
@@ -2248,7 +2302,7 @@ fn post_daemon_json(
 fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>) -> Result<(Value, bool)> {
 	// Latch explicit `project` into session default so subsequent calls can omit it
 	if let Some(explicit_proj) = opt_str(args, "project") {
-		let p = PathBuf::from(&explicit_proj);
+		let p = resolve_mcp_path(Path::new(&explicit_proj));
 		if p.exists() {
 			*default_project = Some(p);
 		}
@@ -2487,10 +2541,11 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		}
 		"polaris_sync_file" => {
 			let file = opt_str(args, "file").ok_or_else(|| anyhow::anyhow!("Missing required argument 'file'"))?;
+			let file_path = resolve_mcp_path_in_context(Path::new(&file), project.as_deref(), false);
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let val = sync_file::run_sync_file(
 				&target,
-				PathBuf::from(file),
+				file_path,
 				opt_str(args, "direction").as_deref().unwrap_or("push"),
 				opt_str(args, "expectedHash"),
 				opt_bool(args, "force").unwrap_or(false),
@@ -2511,11 +2566,15 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			if files.is_empty() {
 				anyhow::bail!("Missing required argument 'files' (or 'file')");
 			}
+			let resolved_files: Vec<PathBuf> = files
+				.iter()
+				.map(|f| resolve_mcp_path_in_context(Path::new(f), project.as_deref(), false))
+				.collect();
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			if files.len() == 1 && opt_str(args, "expectedHash").is_some() {
+			if resolved_files.len() == 1 && opt_str(args, "expectedHash").is_some() {
 				let val = sync_file::run_sync_file(
 					&target,
-					PathBuf::from(&files[0]),
+					resolved_files[0].clone(),
 					opt_str(args, "direction").as_deref().unwrap_or("push"),
 					opt_str(args, "expectedHash"),
 					opt_bool(args, "force").unwrap_or(false),
@@ -2525,9 +2584,13 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				let ok = val["ok"].as_bool().unwrap_or(false);
 				return Ok((val, !ok));
 			}
+			let files_payload: Vec<String> = resolved_files
+				.into_iter()
+				.map(|p| p.to_string_lossy().into_owned())
+				.collect();
 			let timeout_ms = opt_timeout_ms(args, 20);
 			let body = json!({
-				"files": files,
+				"files": files_payload,
 				"direction": opt_str(args, "direction").unwrap_or_else(|| String::from("push")),
 				"force": opt_bool(args, "force").unwrap_or(false),
 				"validate": opt_bool(args, "validate").unwrap_or(true),
@@ -2732,17 +2795,25 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let typecheck = opt_bool(args, "typecheck").unwrap_or(false);
 			let lint_traps = opt_bool(args, "lintTraps").unwrap_or(false);
 			let fail_on_traps = opt_bool(args, "failOnTraps").unwrap_or(false);
-			let sourcemap = opt_str(args, "sourcemap").map(PathBuf::from);
+			let target = opt_str(args, "target")
+				.map(|s| resolve_mcp_path(Path::new(&s)))
+				.or(project);
+			let proj_hint = target.as_deref().or(default_project.as_deref());
+			let sourcemap =
+				opt_str(args, "sourcemap").map(|s| resolve_mcp_path_in_context(Path::new(&s), proj_hint, false));
+			let update_baseline = opt_bool(args, "updateBaseline").unwrap_or(false);
 			let filter = check::TypecheckFilter {
 				changed_only: opt_bool(args, "changedOnly").unwrap_or(false),
 				base_ref: opt_str(args, "baseRef"),
-				baseline: opt_str(args, "baseline").map(PathBuf::from),
-				update_baseline: opt_bool(args, "updateBaseline").unwrap_or(false),
+				baseline: opt_str(args, "baseline")
+					.map(|s| resolve_mcp_path_in_context(Path::new(&s), proj_hint, update_baseline)),
+				update_baseline,
 			};
-			let files_vec: Option<Vec<PathBuf>> = opt_str_list(args, "files")
-				.filter(|v| !v.is_empty())
-				.map(|v| v.into_iter().map(PathBuf::from).collect());
-			let target = opt_str(args, "target").map(PathBuf::from).or(project);
+			let files_vec: Option<Vec<PathBuf>> = opt_str_list(args, "files").filter(|v| !v.is_empty()).map(|v| {
+				v.into_iter()
+					.map(|s| resolve_mcp_path_in_context(Path::new(&s), proj_hint, false))
+					.collect()
+			});
 			let use_daemon = opt_bool(args, "useDaemon").unwrap_or(true);
 			let report = check::run_check_filtered(
 				target,
@@ -2988,31 +3059,22 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				.ok_or_else(|| anyhow::anyhow!("Missing required argument 'instancePath'"))?;
 			let output =
 				opt_str(args, "output").ok_or_else(|| anyhow::anyhow!("Missing required argument 'output'"))?;
+			let output_path = resolve_mcp_path_in_context(Path::new(&output), project.as_deref(), true);
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			let val = pull_instance::run_pull_instance(
-				&target,
-				&instance_path,
-				PathBuf::from(output),
-				opt_timeout_ms(args, 30),
-			)?;
+			let val = pull_instance::run_pull_instance(&target, &instance_path, output_path, opt_timeout_ms(args, 30))?;
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
 		}
 		"polaris_push_instance" => {
 			let file = opt_str(args, "file").ok_or_else(|| anyhow::anyhow!("Missing required argument 'file'"))?;
+			let file_path = resolve_mcp_path_in_context(Path::new(&file), project.as_deref(), false);
 			let parent =
 				opt_str(args, "parent").ok_or_else(|| anyhow::anyhow!("Missing required argument 'parent'"))?;
 			let replace = opt_bool(args, "replace").unwrap_or(true);
 			let name = opt_str(args, "name");
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			let val = push_instance::run_push_instance(
-				&target,
-				PathBuf::from(file),
-				&parent,
-				replace,
-				name,
-				opt_timeout_ms(args, 30),
-			)?;
+			let val =
+				push_instance::run_push_instance(&target, file_path, &parent, replace, name, opt_timeout_ms(args, 30))?;
 			let ok = val["ok"].as_bool().unwrap_or(false);
 			Ok((val, !ok))
 		}
@@ -3050,13 +3112,15 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		}
 		"polaris_ship" => {
 			let proj_for_check = project.clone().or_else(|| default_project.clone());
+			let ship_baseline = opt_str(args, "baseline")
+				.map(|s| resolve_mcp_path_in_context(Path::new(&s), proj_for_check.as_deref(), false));
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let opts = ship::ShipOptions {
 				project: proj_for_check,
 				typecheck: opt_bool(args, "typecheck").unwrap_or(false),
 				changed_only: opt_bool(args, "changedOnly").unwrap_or(false),
 				base_ref: opt_str(args, "baseRef"),
-				baseline: opt_str(args, "baseline").map(PathBuf::from),
+				baseline: ship_baseline,
 				lint_traps: opt_bool(args, "lintTraps").unwrap_or(true),
 				fail_on_traps: opt_bool(args, "failOnTraps").unwrap_or(false),
 				scripts_only: opt_bool(args, "scriptsOnly").unwrap_or(true),
@@ -3085,7 +3149,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		}
 		"polaris_snapshot" => {
 			let action = opt_str(args, "action").unwrap_or_else(|| String::from("create"));
-			let dir = opt_str(args, "dir").map(PathBuf::from);
+			let dir =
+				opt_str(args, "dir").map(|s| resolve_mcp_path_in_context(Path::new(&s), project.as_deref(), true));
 			let resolved_proj =
 				client_util::resolve_optional_project(project.clone().or_else(|| default_project.clone()));
 			let snap_root = snapshot::resolve_snapshots_root(dir, resolved_proj.as_deref())?;
@@ -3137,7 +3202,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		"polaris_bootstrap" => {
 			let raw_dir = opt_str(args, "dir").ok_or_else(|| anyhow::anyhow!("Missing required argument 'dir'"))?;
 			let target = resolve_target_or_autostart(None, session, host, port, auto_start, default_project)?;
-			let dir = resolve_mcp_path(Path::new(&raw_dir));
+			let dir = resolve_mcp_path_in_context(Path::new(&raw_dir), None, true);
 			let val = bootstrap::run_bootstrap(
 				&target,
 				&dir,
@@ -3155,8 +3220,9 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				.ok_or_else(|| anyhow::anyhow!("Missing required argument 'source'"))?;
 			let parent =
 				opt_str(args, "parent").ok_or_else(|| anyhow::anyhow!("Missing required argument 'parent'"))?;
+			let proj_hint = project.clone();
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			let source = resolve_mcp_path(Path::new(&raw_source));
+			let source = resolve_mcp_path_in_context(Path::new(&raw_source), proj_hint.as_deref(), false);
 			let val = import_rbxmx::run_import_rbxmx(
 				&target,
 				&source,
@@ -3174,7 +3240,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let raw_project =
 				opt_str(args, "project").ok_or_else(|| anyhow::anyhow!("Missing required argument 'project'"))?;
 			let val = switch_project(
-				PathBuf::from(raw_project),
+				resolve_mcp_path(Path::new(&raw_project)),
 				host,
 				port,
 				opt_bool(args, "scriptsOnly"),
@@ -4461,5 +4527,25 @@ mod tests {
 			diff_str.contains("[surfaceAppearance] Workspace.Rod.SurfaceAppearance.colorMap"),
 			"{diff_str}"
 		);
+	}
+
+	#[test]
+	fn resolve_mcp_path_in_context_handles_relative_project_and_output_paths() {
+		let tmp = std::env::temp_dir().join(format!("polaris_mcp_relpath_{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&tmp);
+		let game_dir = tmp.join("games").join("DeepCast");
+		let script_path = game_dir.join("src").join("Init.server.luau");
+		std::fs::create_dir_all(script_path.parent().unwrap()).unwrap();
+		std::fs::write(&script_path, "print('hi')").unwrap();
+
+		// Relative script path resolves against explicit project hint
+		let resolved_script = resolve_mcp_path_in_context(Path::new("src/Init.server.luau"), Some(&game_dir), false);
+		assert_eq!(resolved_script, script_path);
+
+		// Non-existent output target anchors under project/workspace hint when anchor_if_missing=true
+		let new_out = resolve_mcp_path_in_context(Path::new("exports/Model.rbxmx"), Some(&game_dir), true);
+		assert_eq!(new_out, game_dir.join("exports/Model.rbxmx"));
+
+		let _ = std::fs::remove_dir_all(&tmp);
 	}
 }

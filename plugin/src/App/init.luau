@@ -329,6 +329,7 @@ function App:probePorts(ports: { number }, manual: boolean?): { Types.Discovered
 
 				if ok and details then
 					self.portCooldownUntil[port] = nil
+					self.loggedProbeErrors = nil
 					local target = details.pluginTarget
 					if
 						type(target) == "table"
@@ -381,6 +382,21 @@ function App:probePorts(ports: { number }, manual: boolean?): { Types.Discovered
 				elseif details == ClientError.Timedout then
 					-- Avoid stacking another WinInet request onto a port that is still timing out
 					self.portCooldownUntil[port] = os.clock() + 5.0
+				elseif
+					details ~= nil
+					and details ~= ClientError.ConnectFail
+					and details ~= ClientError.ConnectionClosed
+				then
+					-- Surface non-timeout, non-connection-refused probe errors (e.g. HttpRequestsDenied,
+					-- DNS/TLS failures) once per distinct message so Studio Output never fails silently.
+					local errMsg = if type(details) == "table" and type(details.message) == "string"
+						then details.message
+						else tostring(details)
+					self.loggedProbeErrors = self.loggedProbeErrors or {}
+					if not self.loggedProbeErrors[errMsg] then
+						self.loggedProbeErrors[errMsg] = true
+						warn("[Polaris] probe error:", errMsg)
+					end
 				end
 
 				active -= 1
