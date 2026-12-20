@@ -648,6 +648,10 @@ function Core:__startSyncLoop()
 				self:__handleRaycastAuditRequest(data)
 			elseif kind == "AabbOverlapRequest" then
 				self:__handleAabbOverlapRequest(data)
+			elseif kind == "ApplyLightingRequest" then
+				self:__handleApplyLightingRequest(data)
+			elseif kind == "TerrainSplineRequest" then
+				self:__handleTerrainSplineRequest(data)
 			elseif kind == "SyncAckRequest" then
 				if data.requestId then
 					local ackPayload: { [string]: any } = {
@@ -1630,6 +1634,28 @@ end
 function Core:__handleAabbOverlapRequest(data: Types.AabbOverlapRequest)
 	task.spawn(function()
 		local ok, payload = pcall(StudioQuery.aabbOverlap, data)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleApplyLightingRequest(data: Types.ApplyLightingRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.applyLighting, data, true)
+		if ok then
+			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
+		else
+			self.client:sendRpcResult(data.requestId, { ok = false, error = tostring(payload) }):catch(function() end)
+		end
+	end)
+end
+
+function Core:__handleTerrainSplineRequest(data: Types.TerrainSplineRequest)
+	task.spawn(function()
+		local ok, payload = pcall(StudioQuery.terrainSpline, data, true)
 		if ok then
 			self.client:sendRpcResult(data.requestId, payload):catch(function() end)
 		else

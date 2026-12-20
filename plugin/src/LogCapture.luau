@@ -5,6 +5,16 @@ local RunService = game:GetService("RunService")
 local MAX_BUFFER = 250
 local MAX_STACK_LINES = 6
 local STACK_ATTACH_WINDOW_SEC = 0.4
+local MAX_LOG_LINE_CHARS = 1000
+local TRUNC_SUFFIX = "... <truncated>"
+local MAX_LOG_PREFIX = MAX_LOG_LINE_CHARS - #TRUNC_SUFFIX
+
+local function truncateLogLine(raw: string): string
+	if #raw <= MAX_LOG_LINE_CHARS then
+		return raw
+	end
+	return string.sub(raw, 1, MAX_LOG_PREFIX) .. TRUNC_SUFFIX
+end
 
 export type LogEntry = {
 	seq: number,
@@ -129,7 +139,7 @@ local function flushPendingStack()
 	if lastErrorEntry and #pendingStackLines > 0 then
 		local joined = table.concat(pendingStackLines, " | ")
 		if #joined > 512 then
-			joined = string.sub(joined, 1, 512) .. "..."
+			joined = string.sub(joined, 1, 509) .. "..."
 		end
 		lastErrorEntry.stack = joined
 	end
@@ -145,8 +155,11 @@ local function recordMessage(
 	tsOverride: number?,
 	fromHistory: boolean?
 )
+	-- Truncate immediately before any string scanning/lowering so accidental
+	-- recursive table prints (e.g. AssemblyRootPart) never bloat logs or stall Studio.
+	local msg = truncateLogLine(message)
 	local level = mapType(messageType)
-	local assetErr = isEngineAssetError(message)
+	local assetErr = isEngineAssetError(msg)
 	if assetErr and level ~= "error" then
 		level = "error"
 	end
@@ -155,7 +168,7 @@ local function recordMessage(
 	-- Attach Roblox MessageInfo stack frames directly to the preceding MessageError
 	-- so drainRecentErrors / drainForDaemon never lose line numbers or call stacks.
 	if not fromHistory and level == "info" and lastErrorEntry and (clockNow - lastErrorClock) <= STACK_ATTACH_WINDOW_SEC then
-		local trimmed = string.match(message, "^%s*(.-)%s*$") or message
+		local trimmed = string.match(msg, "^%s*(.-)%s*$") or msg
 		if trimmed == "Stack Begin" then
 			collectingStack = true
 			table.clear(pendingStackLines)
@@ -174,10 +187,6 @@ local function recordMessage(
 		flushPendingStack()
 	end
 
-	local msg = message
-	if #msg > 1024 then
-		msg = string.sub(msg, 1, 1024) .. "... <truncated>"
-	end
 	local now = if tsOverride and tsOverride > 0 then math.floor(tsOverride) else math.floor(os.time())
 
 	local key = makeKey(level, msg)
@@ -251,11 +260,12 @@ function LogCapture.ingestLogHistory(sinceTs: number?)
 		if type(item) == "table" and type(item.message) == "string" and item.message ~= "" then
 			local itemTs = tonumber(item.timestamp) or 0
 			if minTs <= 0 or itemTs >= minTs then
-				if not isPolarisInternal(item.message) then
+				local safeMsg = truncateLogLine(item.message)
+				if not isPolarisInternal(safeMsg) then
 					local mType = item.messageType or Enum.MessageType.MessageOutput
 					local lvl = mapType(mType)
-					if lvl == "error" or lvl == "warn" or isEngineAssetError(item.message) then
-						recordMessage(item.message, mType, if itemTs > 0 then itemTs else nil, true)
+					if lvl == "error" or lvl == "warn" or isEngineAssetError(safeMsg) then
+						recordMessage(safeMsg, mType, if itemTs > 0 then itemTs else nil, true)
 					end
 				end
 			end

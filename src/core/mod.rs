@@ -66,6 +66,26 @@ pub struct PlaytestLogEntry {
 	pub stack: Option<String>,
 }
 
+pub const MAX_LOG_LINE_CHARS: usize = 1000;
+
+/// Truncates a captured log line safely to `<= max_chars` Unicode scalar values so
+/// accidental recursive table prints (e.g. `AssemblyRootPart`) never bloat logs.
+pub fn truncate_log_line(raw: &str, max_chars: usize) -> String {
+	const SUFFIX: &str = "... <truncated>";
+	let total_chars = raw.chars().count();
+	if total_chars <= max_chars {
+		return raw.to_owned();
+	}
+	let suffix_len = SUFFIX.chars().count();
+	if max_chars <= suffix_len {
+		return raw.chars().take(max_chars).collect();
+	}
+	let keep = max_chars - suffix_len;
+	let mut out: String = raw.chars().take(keep).collect();
+	out.push_str(SUFFIX);
+	out
+}
+
 fn default_log_count() -> usize {
 	1
 }
@@ -443,6 +463,10 @@ impl Core {
 			if entry.count == 0 {
 				entry.count = 1;
 			}
+			entry.msg = truncate_log_line(&entry.msg, MAX_LOG_LINE_CHARS);
+			if let Some(ref st) = entry.stack {
+				entry.stack = Some(truncate_log_line(st, MAX_LOG_LINE_CHARS));
+			}
 			if let Some(pos) = buf
 				.iter()
 				.position(|e| e.role == entry.role && e.level == entry.level && e.msg == entry.msg)
@@ -784,15 +808,24 @@ impl Core {
 	}
 
 	/// Enriches `logs` / `recentErrors` / `serverErrors` / `clientErrors` / `health.logs.recent`
-	/// JSON arrays in-place with local disk `file`, `diskPath`, `line`, 3-line `context`,
-	/// and full `mappedStack` resolved from the in-memory Tree.
+	/// JSON arrays in-place with safe <= 1000-char line truncation and (when not live_only)
+	/// local disk `file`, `diskPath`, `line`, 3-line `context`, and full `mappedStack`.
 	pub fn enrich_log_value(&self, val: &mut serde_json::Value) {
-		if self.live_only {
-			return;
-		}
 		let enrich_array = |arr: &mut Vec<serde_json::Value>| {
 			for item in arr.iter_mut() {
 				if let Some(obj) = item.as_object_mut() {
+					// Always enforce safe <= 1000-char truncation on captured lines
+					for field in ["msg", "message", "stack"] {
+						if let Some(raw) = obj.get(field).and_then(|v| v.as_str()) {
+							let capped = truncate_log_line(raw, MAX_LOG_LINE_CHARS);
+							if capped.len() != raw.len() {
+								obj.insert(field.to_owned(), serde_json::Value::String(capped));
+							}
+						}
+					}
+					if self.live_only {
+						continue;
+					}
 					let mut combined = String::new();
 					if let Some(msg) = obj.get("msg").and_then(|v| v.as_str()) {
 						combined.push_str(msg);

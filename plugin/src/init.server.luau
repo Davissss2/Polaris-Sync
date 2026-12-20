@@ -411,6 +411,22 @@ if RunService:IsRunning() then
 							if qOk then payload else { ok = false, error = tostring(payload) }
 						):catch(function() end)
 					end)
+				elseif kind == "ApplyLightingRequest" and data then
+					task.spawn(function()
+						local qOk, payload = pcall(StudioQuery.applyLighting, data, false)
+						client:sendRpcResult(
+							data.requestId,
+							if qOk then payload else { ok = false, error = tostring(payload) }
+						):catch(function() end)
+					end)
+				elseif kind == "TerrainSplineRequest" and data then
+					task.spawn(function()
+						local qOk, payload = pcall(StudioQuery.terrainSpline, data, false)
+						client:sendRpcResult(
+							data.requestId,
+							if qOk then payload else { ok = false, error = tostring(payload) }
+						):catch(function() end)
+					end)
 				elseif kind == "Disconnect" then
 					break
 				end

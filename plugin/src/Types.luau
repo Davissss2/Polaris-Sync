@@ -128,6 +128,8 @@ export type Message =
 	| InstallMeshRequest
 	| RaycastAuditRequest
 	| AabbOverlapRequest
+	| ApplyLightingRequest
+	| TerrainSplineRequest
 export type MessageKind =
 	"SyncChanges"
 	| "SyncDetails"
@@ -154,6 +156,8 @@ export type MessageKind =
 	| "InstallMeshRequest"
 	| "RaycastAuditRequest"
 	| "AabbOverlapRequest"
+	| "ApplyLightingRequest"
+	| "TerrainSplineRequest"
 
 export type SyncChanges = {
 	SyncChanges: Changes,
@@ -344,6 +348,17 @@ export type InstallMeshRequest = {
 	pbr: { [string]: any }?,
 	placements: { { [string]: any } }?,
 	replace: boolean?,
+	snapToGround: boolean?,
+	embedDepth: number?,
+	maxSlopeDeg: number?,
+	alignToNormal: boolean?,
+	groundPaths: { string }?,
+	ignorePaths: { string }?,
+	ignoreWater: boolean?,
+	respectCanCollide: boolean?,
+	rayStartY: number?,
+	rayLength: number?,
+	yieldEvery: number?,
 }
 
 export type RaycastAuditRequest = {
@@ -369,6 +384,41 @@ export type AabbOverlapRequest = {
 	minOverlap: number?,
 	maxPairs: number?,
 	ignoreNames: { string }?,
+}
+
+export type ApplyLightingRequest = {
+	requestId: string,
+	preset: string?,
+	lighting: { [string]: any }?,
+	atmosphere: any?,
+	bloom: any?,
+	sunRays: any?,
+	colorCorrection: any?,
+	sky: any?,
+	clearExistingEffects: boolean?,
+}
+
+export type TerrainSplineRequest = {
+	requestId: string,
+	kind: string,
+	points: { any },
+	width: number?,
+	depth: number?,
+	bankWidth: number?,
+	bankMaterial: string?,
+	bedMaterial: string?,
+	material: string?,
+	borderMaterial: string?,
+	borderWidth: number?,
+	waterSurfaceOffset: number?,
+	waterColor: any?,
+	waterTransparency: number?,
+	waterWaveSize: number?,
+	waterWaveSpeed: number?,
+	waterReflectance: number?,
+	snapToTerrain: boolean?,
+	flatten: boolean?,
+	clearAbove: number?,
 }
 
 return nil

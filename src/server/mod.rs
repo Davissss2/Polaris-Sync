@@ -62,6 +62,8 @@ pub enum Message {
 	InstallMeshRequest(InstallMeshRequest),
 	RaycastAuditRequest(RaycastAuditRequest),
 	AabbOverlapRequest(AabbOverlapRequest),
+	ApplyLightingRequest(ApplyLightingRequest),
+	TerrainSplineRequest(TerrainSplineRequest),
 }
 
 impl Message {
@@ -357,6 +359,28 @@ pub struct InstallMeshRequest {
 	pub placements: Option<Vec<serde_json::Value>>,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub replace: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub snap_to_ground: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub embed_depth: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_slope_deg: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub align_to_normal: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ground_paths: Option<Vec<String>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ignore_paths: Option<Vec<String>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ignore_water: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub respect_can_collide: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ray_start_y: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ray_length: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub yield_every: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -403,6 +427,70 @@ pub struct AabbOverlapRequest {
 	pub max_pairs: Option<usize>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub ignore_names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyLightingRequest {
+	pub request_id: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub preset: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub lighting: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub atmosphere: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub bloom: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub sun_rays: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub color_correction: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub sky: Option<serde_json::Value>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub clear_existing_effects: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerrainSplineRequest {
+	pub request_id: String,
+	pub kind: String,
+	pub points: Vec<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub width: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub depth: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub bank_width: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub bank_material: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub bed_material: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub material: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub border_material: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub border_width: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub water_surface_offset: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub water_color: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub water_transparency: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub water_wave_size: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub water_wave_speed: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub water_reflectance: Option<f64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub snap_to_terrain: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub flatten: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub clear_above: Option<f64>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -514,6 +602,9 @@ impl Server {
 				.service(sync_ops::studio_install_mesh)
 				.service(sync_ops::studio_raycast_audit)
 				.service(sync_ops::studio_aabb_overlap)
+				.service(sync_ops::studio_apply_lighting)
+				.service(sync_ops::studio_terrain_river)
+				.service(sync_ops::studio_terrain_path)
 				.service(sync_ops::studio_batch)
 				.service(open::main)
 				.service(switch::main)

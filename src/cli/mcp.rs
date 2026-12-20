@@ -1360,10 +1360,28 @@ fn compact_inspect_response(val: Value) -> Value {
 	Value::String(lines.join("\n"))
 }
 
-fn compact_logs_response(val: Value) -> Value {
+fn sanitize_logs_payload(val: &mut Value) {
+	if let Some(logs) = val.get_mut("logs").and_then(Value::as_array_mut) {
+		for entry in logs {
+			if let Some(obj) = entry.as_object_mut() {
+				for field in ["msg", "message", "stack"] {
+					if let Some(raw) = obj.get(field).and_then(Value::as_str) {
+						let capped = crate::core::truncate_log_line(raw, crate::core::MAX_LOG_LINE_CHARS);
+						if capped.len() != raw.len() {
+							obj.insert(field.to_owned(), Value::String(capped));
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+fn compact_logs_response(mut val: Value) -> Value {
 	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
 		return Value::String(format_error_with_hints(&val));
 	}
+	sanitize_logs_payload(&mut val);
 	let mut lines = Vec::new();
 	if let Some(logs) = val.get("logs").and_then(Value::as_array) {
 		for entry in logs {
@@ -1385,17 +1403,23 @@ fn compact_logs_response(val: Value) -> Value {
 			if let Some(f) = file {
 				line.push_str(&format!(" -> {f}"));
 			}
-			lines.push(line);
+			lines.push(crate::core::truncate_log_line(&line, crate::core::MAX_LOG_LINE_CHARS));
 			if let Some(ctx) = entry.get("context").and_then(Value::as_array) {
 				for c in ctx {
 					if let Some(s) = c.as_str() {
-						lines.push(format!("    {s}"));
+						lines.push(crate::core::truncate_log_line(
+							&format!("    {s}"),
+							crate::core::MAX_LOG_LINE_CHARS,
+						));
 					}
 				}
 			}
 			if let Some(st) = stack {
 				if !st.is_empty() {
-					lines.push(format!("  stack: {st}"));
+					lines.push(crate::core::truncate_log_line(
+						&format!("  stack: {st}"),
+						crate::core::MAX_LOG_LINE_CHARS,
+					));
 				}
 			}
 		}
@@ -2782,7 +2806,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
 				"timeoutMs": timeout_ms,
 			});
-			let raw = post_daemon_json(&target, "logs", &body, timeout_ms)?;
+			let mut raw = post_daemon_json(&target, "logs", &body, timeout_ms)?;
+			sanitize_logs_payload(&mut raw);
 			let ok = raw["ok"].as_bool().unwrap_or(false);
 			let val = if opt_bool(args, "compact").unwrap_or(true) {
 				compact_logs_response(raw)
@@ -2946,6 +2971,17 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				"surfaceAppearanceTemplate",
 				"pbr",
 				"placements",
+				"snapToGround",
+				"embedDepth",
+				"maxSlopeDeg",
+				"alignToNormal",
+				"groundPaths",
+				"ignorePaths",
+				"ignoreWater",
+				"respectCanCollide",
+				"rayStartY",
+				"rayLength",
+				"yieldEvery",
 			] {
 				if let Some(v) = args.get(key) {
 					if !v.is_null() {
@@ -3003,6 +3039,106 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				}
 			}
 			let raw = post_daemon_json(&target, "aabb-overlap", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			Ok((raw, !ok))
+		}
+		"polaris_apply_lighting" => {
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 15);
+			let mut body = json!({
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+				"clearExistingEffects": opt_bool(args, "clearExistingEffects").unwrap_or(false),
+			});
+			for key in [
+				"preset",
+				"lighting",
+				"atmosphere",
+				"bloom",
+				"sunRays",
+				"colorCorrection",
+				"sky",
+			] {
+				if let Some(v) = args.get(key) {
+					if !v.is_null() {
+						body[key] = v.clone();
+					}
+				}
+			}
+			let raw = post_daemon_json(&target, "apply-lighting", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			Ok((raw, !ok))
+		}
+		"polaris_terrain_river" => {
+			let points = args
+				.get("points")
+				.and_then(Value::as_array)
+				.filter(|a| a.len() >= 2)
+				.cloned()
+				.ok_or_else(|| anyhow::anyhow!("Missing required 'points' array with at least 2 waypoints"))?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 60);
+			let mut body = json!({
+				"points": points,
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			for key in [
+				"width",
+				"depth",
+				"bankWidth",
+				"bankMaterial",
+				"bedMaterial",
+				"waterSurfaceOffset",
+				"waterColor",
+				"waterTransparency",
+				"waterWaveSize",
+				"waterWaveSpeed",
+				"waterReflectance",
+				"snapToTerrain",
+			] {
+				if let Some(v) = args.get(key) {
+					if !v.is_null() {
+						body[key] = v.clone();
+					}
+				}
+			}
+			let raw = post_daemon_json(&target, "terrain-river", &body, timeout_ms)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			Ok((raw, !ok))
+		}
+		"polaris_terrain_path" => {
+			let points = args
+				.get("points")
+				.and_then(Value::as_array)
+				.filter(|a| a.len() >= 2)
+				.cloned()
+				.ok_or_else(|| anyhow::anyhow!("Missing required 'points' array with at least 2 waypoints"))?;
+			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let timeout_ms = opt_timeout_ms(args, 60);
+			let mut body = json!({
+				"points": points,
+				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
+				"timeoutMs": timeout_ms,
+			});
+			for key in [
+				"width",
+				"depth",
+				"material",
+				"bankMaterial",
+				"borderMaterial",
+				"borderWidth",
+				"snapToTerrain",
+				"flatten",
+				"clearAbove",
+			] {
+				if let Some(v) = args.get(key) {
+					if !v.is_null() {
+						body[key] = v.clone();
+					}
+				}
+			}
+			let raw = post_daemon_json(&target, "terrain-path", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
 			Ok((raw, !ok))
 		}
@@ -3743,7 +3879,7 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_logs",
-			"description": "Read deduplicated Studio Output messages (default warn+error); mode='lastPlaytest' reads persisted server/client Playtest logs even after Playtest stops.",
+			"description": "Read deduplicated Studio Output messages (default warn+error, safely truncated to <=1000 chars per line); mode='lastPlaytest' reads persisted server/client Playtest logs even after Playtest stops.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
@@ -4114,7 +4250,7 @@ pub fn tool_definitions() -> Value {
 		},
 		{
 			"name": "polaris_install_mesh",
-			"description": "Native mesh installer (zero loadstring): creates a MeshPart via CreateMeshPartAsync and attaches a cloned SurfaceAppearance template (anti-HTTP-429), supporting single or batch placements with atomic Ctrl+Z undo.",
+			"description": "Native mesh installer (zero loadstring): creates a MeshPart via CreateMeshPartAsync and attaches a cloned SurfaceAppearance template (anti-HTTP-429). Supports single or batch placements with automatic task.wait() yielding every 25 instances, atomic Ctrl+Z undo, and real Terrain/map ground raycasting (`snapToGround`, `embedDepth`, `maxSlopeDeg`, `alignToNormal`) so props sit cleanly on their exact bounding-box base.",
 			"inputSchema": {
 				"type": "object",
 				"required": ["meshId"],
@@ -4134,6 +4270,17 @@ pub fn tool_definitions() -> Value {
 					"pbr": { "type": "object" },
 					"placements": { "type": "array", "items": { "type": "object" } },
 					"replace": { "type": "boolean", "default": false },
+					"snapToGround": { "type": "boolean", "default": false, "description": "Raycast against Workspace.Terrain & ground parts to seat each mesh by the exact bottom of its world bounding box" },
+					"embedDepth": { "type": "number", "default": 0.0, "description": "Studs to embed the bounding-box base into the ground when snapToGround=true (e.g. 0.4 for trees/rocks)" },
+					"maxSlopeDeg": { "type": "number", "description": "Maximum allowed ground slope in degrees (e.g. 28); steeper placements are skipped and reported" },
+					"alignToNormal": { "type": "boolean", "default": false, "description": "Tilt the mesh UpVector to align with the hit ground surface normal while preserving yaw" },
+					"groundPaths": { "type": "array", "items": { "type": "string" }, "description": "Optional whitelist of ground instance paths to raycast against (default: all collidable Terrain & map parts excluding newly placed meshes)" },
+					"ignorePaths": { "type": "array", "items": { "type": "string" }, "description": "Optional instance paths excluded from ground raycasts" },
+					"ignoreWater": { "type": "boolean", "default": true, "description": "Ignore Terrain water during ground snapping (default true)" },
+					"respectCanCollide": { "type": "boolean", "default": true, "description": "Skip non-collidable trigger volumes during ground raycasts (default true)" },
+					"rayStartY": { "type": "number", "description": "Optional override Y height to cast ground rays downward from" },
+					"rayLength": { "type": "number", "default": 1500, "description": "Maximum downward ray length in studs" },
+					"yieldEvery": { "type": "integer", "default": 25, "description": "Auto-yield with task.wait() every N placements in batches > N to keep Studio responsive" },
 					"project": { "type": "string" },
 					"autoStart": { "type": "boolean", "default": true },
 					"timeout": { "type": "integer", "default": 30 }
@@ -4180,6 +4327,92 @@ pub fn tool_definitions() -> Value {
 					"timeout": { "type": "integer", "default": 30 }
 				}
 			}
+		},
+		{
+			"name": "polaris_apply_lighting",
+			"description": "Atomically configure Lighting (Technology=Future, ClockTime, Brightness, Ambient, OutdoorAmbient, ColorShift_Top, ShadowSoftness), Atmosphere, BloomEffect, SunRaysEffect, ColorCorrectionEffect, and Sky from verified cinematic presets or custom overrides with atomic Ctrl+Z undo.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"preset": {
+						"type": "string",
+						"enum": ["sunny_cartoon", "cozy_golden", "backrooms_fluorescent", "fantasy_mist", "night_neon"],
+						"description": "Verified cinematic lighting preset (can be combined with custom overrides below)"
+					},
+					"lighting": { "type": "object", "description": "Custom Lighting property overrides (technology, clockTime, brightness, ambient, outdoorAmbient, colorShiftTop, colorShiftBottom, shadowSoftness, exposureCompensation, globalShadows, environmentDiffuseScale, environmentSpecularScale, geographicLatitude)" },
+					"atmosphere": { "description": "Custom Atmosphere overrides ({density, offset, color, decay, glare, haze}) or false to remove" },
+					"bloom": { "description": "Custom BloomEffect overrides ({enabled, intensity, size, threshold}) or false to disable" },
+					"sunRays": { "description": "Custom SunRaysEffect overrides ({enabled, intensity, spread}) or false to disable" },
+					"colorCorrection": { "description": "Custom ColorCorrectionEffect overrides ({enabled, brightness, contrast, saturation, tintColor}) or false to disable" },
+					"sky": { "description": "Custom Sky overrides ({celestialBodiesShown, sunAngularSize, moonAngularSize, starCount, skyboxBk/Dn/Ft/Lf/Rt/Up, sunTextureId, moonTextureId}) or false to remove" },
+					"clearExistingEffects": { "type": "boolean", "default": false, "description": "Remove duplicate Atmosphere/Bloom/SunRays/ColorCorrection/Sky instances before applying" },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 15 }
+				}
+			}
+		},
+		{
+			"name": "polaris_terrain_river",
+			"description": "Carve a smooth organic riverbed along a Catmull-Rom spline in Workspace.Terrain, fill it with real Enum.Material.Water (configuring WaterColor, WaterTransparency, WaterWaveSize), seal the bed, and automatically paint sloped banks (Sand/Rock/Cobblestone) in chunked non-blocking passes with atomic Ctrl+Z undo.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["points"],
+				"properties": {
+					"points": {
+						"type": "array",
+						"minItems": 2,
+						"description": "Ordered river waypoints [{x,y,z}, ...] (or [[x,y,z], ...]) where y is rim/surface elevation",
+						"items": { "type": "object" }
+					},
+					"width": { "type": "number", "default": 16, "description": "River channel width in studs (4..200)" },
+					"depth": { "type": "number", "default": 6, "description": "Riverbed carve depth in studs (2..80)" },
+					"bankWidth": { "type": "number", "description": "Painted sloped bank width on each side in studs (default ~45% of width, min 4)" },
+					"bankMaterial": { "type": "string", "default": "Sand", "description": "Enum.Material for river banks (e.g. Sand, Rock, Mud, Cobblestone, Slate, Ground)" },
+					"bedMaterial": { "type": "string", "description": "Optional Enum.Material for underwater riverbed (defaults to bankMaterial)" },
+					"waterSurfaceOffset": { "type": "number", "default": 1.2, "description": "Studs below rim y where the water surface sits" },
+					"waterColor": { "description": "Terrain.WaterColor as '#RRGGBB' or [r,g,b]" },
+					"waterTransparency": { "type": "number", "default": 0.35, "description": "Terrain.WaterTransparency (0..1)" },
+					"waterWaveSize": { "type": "number", "default": 0.12, "description": "Terrain.WaterWaveSize (0..1)" },
+					"waterWaveSpeed": { "type": "number", "default": 10, "description": "Terrain.WaterWaveSpeed (0..100)" },
+					"waterReflectance": { "type": "number", "default": 0.65, "description": "Terrain.WaterReflectance (0..1)" },
+					"snapToTerrain": { "type": "boolean", "default": false, "description": "Auto-sample Workspace.Terrain elevation at each waypoint" },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 60 }
+				}
+			}
+		},
+		{
+			"name": "polaris_terrain_path",
+			"description": "Grade and paint a smooth natural path/road along a Catmull-Rom spline in Workspace.Terrain (Cobblestone/Sand/Rock/Ground) with optional border feathering and automatic terrain contour snapping in chunked non-blocking passes with atomic Ctrl+Z undo.",
+			"inputSchema": {
+				"type": "object",
+				"required": ["points"],
+				"properties": {
+					"points": {
+						"type": "array",
+						"minItems": 2,
+						"description": "Ordered path waypoints [{x,y,z}, ...] (or [[x,y,z], ...])",
+						"items": { "type": "object" }
+					},
+					"width": { "type": "number", "default": 10, "description": "Path width in studs (4..160)" },
+					"depth": { "type": "number", "default": 0, "description": "Optional slight recessed grading depth in studs (0..20)" },
+					"material": { "type": "string", "default": "Cobblestone", "description": "Enum.Material for the path surface (e.g. Cobblestone, Ground, Sand, Slate, Asphalt, Brick)" },
+					"bankMaterial": { "type": "string", "description": "Alias for material / edge material" },
+					"borderMaterial": { "type": "string", "description": "Optional Enum.Material feathered along path edges (e.g. LeafyGrass, Ground, Sand, Rock)" },
+					"borderWidth": { "type": "number", "default": 3, "description": "Outer edge feather width in studs" },
+					"snapToTerrain": { "type": "boolean", "default": true, "description": "Sample existing Terrain height along the spline and smoothly follow hills (false uses explicit waypoint Y)" },
+					"flatten": { "type": "boolean", "default": true, "description": "Smoothly level/grade terrain along the path width and clear overhead bumps" },
+					"clearAbove": { "type": "number", "default": 6, "description": "Vertical headroom in studs cleared of overhanging terrain above the path" },
+					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
+					"project": { "type": "string" },
+					"autoStart": { "type": "boolean", "default": true },
+					"timeout": { "type": "integer", "default": 60 }
+				}
+			}
 		}
 	])
 }
@@ -4220,8 +4453,18 @@ mod tests {
 			"polaris_install_mesh",
 			"polaris_raycast_audit",
 			"polaris_aabb_overlap",
+			"polaris_apply_lighting",
+			"polaris_terrain_river",
+			"polaris_terrain_path",
 		] {
 			assert!(arr.iter().any(|t| t["name"] == expected), "missing tool {expected}");
+		}
+		let install_mesh = arr.iter().find(|t| t["name"] == "polaris_install_mesh").unwrap();
+		for prop in ["snapToGround", "embedDepth", "maxSlopeDeg", "alignToNormal", "yieldEvery"] {
+			assert!(
+				install_mesh["inputSchema"]["properties"].get(prop).is_some(),
+				"missing polaris_install_mesh property {prop}"
+			);
 		}
 	}
 
@@ -4547,5 +4790,43 @@ mod tests {
 		assert_eq!(new_out, game_dir.join("exports/Model.rbxmx"));
 
 		let _ = std::fs::remove_dir_all(&tmp);
+	}
+
+	#[test]
+	fn polaris_logs_truncates_oversized_recursive_lines_to_1000_chars() {
+		let giant_recursive = format!(
+			"table: 0xdeadbeef {{ AssemblyRootPart = {} }}",
+			"AssemblyRootPart -> ".repeat(3000)
+		);
+		assert!(giant_recursive.chars().count() > 50_000);
+
+		let capped = crate::core::truncate_log_line(&giant_recursive, crate::core::MAX_LOG_LINE_CHARS);
+		assert!(capped.chars().count() <= 1000);
+		assert!(capped.ends_with("... <truncated>"));
+
+		let mut raw = json!({
+			"ok": true,
+			"totalMatched": 1,
+			"truncated": false,
+			"logs": [{
+				"ts": 100,
+				"level": "output",
+				"msg": giant_recursive
+			}]
+		});
+		sanitize_logs_payload(&mut raw);
+		let raw_msg = raw["logs"][0]["msg"].as_str().unwrap();
+		assert!(raw_msg.chars().count() <= 1000);
+		assert!(raw_msg.ends_with("... <truncated>"));
+
+		let compact = compact_logs_response(raw);
+		let text = compact.as_str().unwrap();
+		for line in text.lines() {
+			assert!(
+				line.chars().count() <= 1000,
+				"compact log line exceeded 1000 chars: {}",
+				line.chars().count()
+			);
+		}
 	}
 }

@@ -235,8 +235,8 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 			local droppedLogs = 0
 			local function recordLog(level: string, msg: string)
 				if #logs < MAX_LOG_ENTRIES then
-					if #msg > 2048 then
-						msg = string.sub(msg, 1, 2048) .. "... <truncated>"
+					if #msg > 1000 then
+						msg = string.sub(msg, 1, 985) .. "... <truncated>"
 					end
 					table.insert(logs, { level = level, message = msg })
 				else

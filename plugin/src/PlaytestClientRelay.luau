@@ -82,6 +82,17 @@ local function mapMessageType(msgType)
 	return nil
 end
 
+local MAX_LOG_LINE_CHARS = 1000
+local TRUNC_SUFFIX = "... <truncated>"
+local MAX_LOG_PREFIX = MAX_LOG_LINE_CHARS - #TRUNC_SUFFIX
+
+local function truncateLine(raw)
+	if #raw <= MAX_LOG_LINE_CHARS then
+		return raw
+	end
+	return string.sub(raw, 1, MAX_LOG_PREFIX) .. TRUNC_SUFFIX
+end
+
 local pending = {}
 local seen = {}
 
@@ -89,7 +100,7 @@ local function recordLog(level, msg, ts)
 	if not level or type(msg) ~= "string" or msg == "" then
 		return
 	end
-	local trimmed = string.sub(msg, 1, 500)
+	local trimmed = truncateLine(msg)
 	local key = level .. "|" .. trimmed
 	if seen[key] then
 		return
@@ -124,7 +135,7 @@ local function collectHistory(sinceTs)
 		local lvl = mapMessageType(item.messageType)
 		local ts = tonumber(item.timestamp) or 0
 		if lvl and (not sinceTs or ts == 0 or ts >= sinceTs) then
-			local msg = string.sub(tostring(item.message or ""), 1, 500)
+			local msg = truncateLine(tostring(item.message or ""))
 			table.insert(out, {
 				ts = ts > 0 and ts or os.time(),
 				role = "client",
@@ -440,7 +451,7 @@ local function appendClientLogs(entries: any)
 	for _, raw in entries do
 		if type(raw) == "table" and type(raw.msg) == "string" and raw.msg ~= "" then
 			local level = if raw.level == "error" then "error" else "warn"
-			local msg = string.sub(raw.msg, 1, 500)
+			local msg = if #raw.msg <= 1000 then raw.msg else (string.sub(raw.msg, 1, 985) .. "... <truncated>")
 			local key = level .. "|" .. msg
 			if not seenLogKeys[key] then
 				seenLogKeys[key] = true

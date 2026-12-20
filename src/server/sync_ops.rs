@@ -34,10 +34,11 @@ use crate::{
 	},
 	luau_check::{self, SyntaxIssue},
 	server::{
-		self, AabbOverlapRequest, Auth, CompileCheckRequest, DiagnoseRequest, DiffRequest, GetLogsRequest,
-		InspectFileRequest, InspectInstanceRequest, InstallMeshRequest, PullInstanceRequest, PullRequest,
-		PushInstanceRequest, RaycastAuditRequest, ResolveAssetsRequest, Router, SavePlaceRequest, SearchRequest,
-		SetPropsRequest, SmokeProbeRequest, SyncAckRequest, SyncChanges, TreeRequest, VerifySyncRequest,
+		self, AabbOverlapRequest, ApplyLightingRequest, Auth, CompileCheckRequest, DiagnoseRequest, DiffRequest,
+		GetLogsRequest, InspectFileRequest, InspectInstanceRequest, InstallMeshRequest, PullInstanceRequest,
+		PullRequest, PushInstanceRequest, RaycastAuditRequest, ResolveAssetsRequest, Router, SavePlaceRequest,
+		SearchRequest, SetPropsRequest, SmokeProbeRequest, SyncAckRequest, SyncChanges, TerrainSplineRequest,
+		TreeRequest, VerifySyncRequest,
 	},
 	util,
 };
@@ -3897,6 +3898,28 @@ struct InstallMeshBody {
 	placements: Option<Vec<serde_json::Value>>,
 	#[serde(default)]
 	replace: bool,
+	#[serde(default)]
+	snap_to_ground: Option<bool>,
+	#[serde(default)]
+	embed_depth: Option<f64>,
+	#[serde(default)]
+	max_slope_deg: Option<f64>,
+	#[serde(default)]
+	align_to_normal: Option<bool>,
+	#[serde(default)]
+	ground_paths: Option<Vec<String>>,
+	#[serde(default)]
+	ignore_paths: Option<Vec<String>>,
+	#[serde(default)]
+	ignore_water: Option<bool>,
+	#[serde(default)]
+	respect_can_collide: Option<bool>,
+	#[serde(default)]
+	ray_start_y: Option<f64>,
+	#[serde(default)]
+	ray_length: Option<f64>,
+	#[serde(default)]
+	yield_every: Option<usize>,
 	#[serde(default = "default_push_mode")]
 	mode: String,
 	#[serde(default = "default_timeout_ms")]
@@ -3957,6 +3980,17 @@ pub async fn studio_install_mesh(
 			pbr: body.pbr.clone(),
 			placements: body.placements.clone(),
 			replace: body.replace,
+			snap_to_ground: body.snap_to_ground,
+			embed_depth: body.embed_depth,
+			max_slope_deg: body.max_slope_deg,
+			align_to_normal: body.align_to_normal,
+			ground_paths: body.ground_paths.clone(),
+			ignore_paths: body.ignore_paths.clone(),
+			ignore_water: body.ignore_water,
+			respect_can_collide: body.respect_can_collide,
+			ray_start_y: body.ray_start_y,
+			ray_length: body.ray_length,
+			yield_every: body.yield_every,
 		},
 		role,
 	) {
@@ -3968,7 +4002,7 @@ pub async fn studio_install_mesh(
 	}
 
 	let rpc = core.rpc();
-	let timeout = Duration::from_millis(body.timeout_ms.clamp(2000, 120_000));
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(2000, 300_000));
 	let id_clone = request_id.clone();
 
 	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
@@ -4186,6 +4220,265 @@ pub async fn studio_aabb_overlap(
 			"error": err.to_string(),
 		})),
 	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyLightingBody {
+	#[serde(default)]
+	preset: Option<String>,
+	#[serde(default)]
+	lighting: Option<serde_json::Value>,
+	#[serde(default)]
+	atmosphere: Option<serde_json::Value>,
+	#[serde(default)]
+	bloom: Option<serde_json::Value>,
+	#[serde(default)]
+	sun_rays: Option<serde_json::Value>,
+	#[serde(default)]
+	color_correction: Option<serde_json::Value>,
+	#[serde(default)]
+	sky: Option<serde_json::Value>,
+	#[serde(default)]
+	clear_existing_effects: bool,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+#[post("/apply-lighting")]
+pub async fn studio_apply_lighting(
+	http_request: HttpRequest,
+	body: web::Json<ApplyLightingBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		ApplyLightingRequest {
+			request_id: request_id.clone(),
+			preset: body.preset.clone(),
+			lighting: body.lighting.clone(),
+			atmosphere: body.atmosphere.clone(),
+			bloom: body.bloom.clone(),
+			sun_rays: body.sun_rays.clone(),
+			color_correction: body.color_correction.clone(),
+			sky: body.sky.clone(),
+			clear_existing_effects: body.clear_existing_effects,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(2000, 60_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "APPLY_LIGHTING_TIMEOUT",
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerrainSplineBody {
+	#[serde(default)]
+	points: Vec<serde_json::Value>,
+	#[serde(default)]
+	width: Option<f64>,
+	#[serde(default)]
+	depth: Option<f64>,
+	#[serde(default)]
+	bank_width: Option<f64>,
+	#[serde(default)]
+	bank_material: Option<String>,
+	#[serde(default)]
+	bed_material: Option<String>,
+	#[serde(default)]
+	material: Option<String>,
+	#[serde(default)]
+	border_material: Option<String>,
+	#[serde(default)]
+	border_width: Option<f64>,
+	#[serde(default)]
+	water_surface_offset: Option<f64>,
+	#[serde(default)]
+	water_color: Option<serde_json::Value>,
+	#[serde(default)]
+	water_transparency: Option<f64>,
+	#[serde(default)]
+	water_wave_size: Option<f64>,
+	#[serde(default)]
+	water_wave_speed: Option<f64>,
+	#[serde(default)]
+	water_reflectance: Option<f64>,
+	#[serde(default)]
+	snap_to_terrain: Option<bool>,
+	#[serde(default)]
+	flatten: Option<bool>,
+	#[serde(default)]
+	clear_above: Option<f64>,
+	#[serde(default = "default_push_mode")]
+	mode: String,
+	#[serde(default = "default_timeout_ms")]
+	timeout_ms: u64,
+}
+
+async fn handle_terrain_spline(
+	kind: &str,
+	http_request: HttpRequest,
+	body: web::Json<TerrainSplineBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	if let Some(response) = server::unauthorized(&http_request, &auth) {
+		return response;
+	}
+
+	if body.points.len() < 2 {
+		return HttpResponse::BadRequest().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "INVALID_POINTS",
+			"error": format!("terrain-{kind} requires at least 2 points in 'points'"),
+		}));
+	}
+
+	let core = match router.resolve(&http_request, None, None, None) {
+		Ok(core) => core,
+		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+	};
+
+	let role = match body.mode.as_str() {
+		"edit" | "server" | "client" => body.mode.as_str(),
+		other => {
+			return HttpResponse::BadRequest().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "INVALID_MODE",
+				"error": format!("Invalid mode '{other}'"),
+			}));
+		}
+	};
+
+	if !core.queue().has_client_with_role(role) {
+		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+			"ok": false,
+			"errorCode": "STUDIO_NOT_CONNECTED",
+			"error": format!("No Studio client connected with role '{role}'"),
+		}));
+	}
+
+	let (request_id, rx) = core.rpc().register();
+	if let Err(err) = core.queue().push_to_role(
+		TerrainSplineRequest {
+			request_id: request_id.clone(),
+			kind: kind.to_owned(),
+			points: body.points.clone(),
+			width: body.width,
+			depth: body.depth,
+			bank_width: body.bank_width,
+			bank_material: body.bank_material.clone(),
+			bed_material: body.bed_material.clone(),
+			material: body.material.clone(),
+			border_material: body.border_material.clone(),
+			border_width: body.border_width,
+			water_surface_offset: body.water_surface_offset,
+			water_color: body.water_color.clone(),
+			water_transparency: body.water_transparency,
+			water_wave_size: body.water_wave_size,
+			water_wave_speed: body.water_wave_speed,
+			water_reflectance: body.water_reflectance,
+			snap_to_terrain: body.snap_to_terrain,
+			flatten: body.flatten,
+			clear_above: body.clear_above,
+		},
+		role,
+	) {
+		core.rpc().cancel(&request_id);
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		}));
+	}
+
+	let rpc = core.rpc();
+	let timeout = Duration::from_millis(body.timeout_ms.clamp(2000, 300_000));
+	let id_clone = request_id.clone();
+
+	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
+		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
+			"ok": false,
+			"errorCode": if kind == "river" { "TERRAIN_RIVER_TIMEOUT" } else { "TERRAIN_PATH_TIMEOUT" },
+			"error": err.to_string(),
+		})),
+		Err(err) => HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": err.to_string(),
+		})),
+	}
+}
+
+#[post("/terrain-river")]
+pub async fn studio_terrain_river(
+	http_request: HttpRequest,
+	body: web::Json<TerrainSplineBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	handle_terrain_spline("river", http_request, body, router, auth).await
+}
+
+#[post("/terrain-path")]
+pub async fn studio_terrain_path(
+	http_request: HttpRequest,
+	body: web::Json<TerrainSplineBody>,
+	router: web::Data<Arc<Router>>,
+	auth: web::Data<Auth>,
+) -> HttpResponse {
+	handle_terrain_spline("path", http_request, body, router, auth).await
 }
 
 #[cfg(test)]

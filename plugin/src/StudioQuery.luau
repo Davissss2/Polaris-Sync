@@ -2995,8 +2995,28 @@ local function createMeshPartNative(
 	return nil, "CreateMeshPartAsync failed for " .. meshUrl .. ": " .. tostring(insRes)
 end
 
+local function buildAlignedRotationCFrame(normal: Vector3, rot: Vector3?): CFrame
+	local up = if normal.Magnitude > 1e-4 then normal.Unit else Vector3.yAxis
+	local yawRad = if rot then math.rad(rot.Y) else 0
+	local desiredLook = Vector3.new(-math.sin(yawRad), 0, -math.cos(yawRad))
+	local look = desiredLook - up * desiredLook:Dot(up)
+	if look.Magnitude < 1e-4 then
+		local fallback = if math.abs(up.X) < 0.9 then Vector3.xAxis else Vector3.zAxis
+		look = fallback - up * fallback:Dot(up)
+	end
+	look = look.Unit
+	local right = look:Cross(up).Unit
+	local cf = CFrame.fromMatrix(Vector3.zero, right, up, -look)
+	if rot and (rot.X ~= 0 or rot.Z ~= 0) then
+		cf = cf * CFrame.Angles(math.rad(rot.X), 0, math.rad(rot.Z))
+	end
+	return cf
+end
+
 -- Native builtin #1: polaris_install_mesh (zero loadstring).
 -- Creates MeshPart via CreateMeshPartAsync + clones a single SurfaceAppearance template (anti-429).
+-- Supports snapToGround raycasting against Terrain & ground parts, embedDepth, maxSlopeDeg,
+-- alignToNormal, and automatic task.wait() batch yielding every ~25 placements.
 function StudioQuery.installMesh(data: any, withUndo: boolean?): { [string]: any }
 	local meshUrl = normalizeAssetUrl(data.meshId)
 	if not meshUrl then
@@ -3098,9 +3118,59 @@ function StudioQuery.installMesh(data: any, withUndo: boolean?): { [string]: any
 		return { ok = false, error = createErr or "Failed to create MeshPart" }
 	end
 
-	local anchored = if type(data.anchored) == "boolean" then data.anchored else true
-	local canCollide = if type(data.canCollide) == "boolean" then data.canCollide else true
+	local baseMeshSize = baseMesh.Size
+	local defaultAnchored = if type(data.anchored) == "boolean" then data.anchored else true
+	local defaultCanCollide = if type(data.canCollide) == "boolean" then data.canCollide else true
 	local replace = data.replace == true
+
+	local defaultSnap = data.snapToGround == true
+	local defaultEmbed = tonumber(data.embedDepth) or 0
+	local defaultMaxSlope: number? = tonumber(data.maxSlopeDeg)
+	local defaultAlignNormal = data.alignToNormal == true
+	local rayStartYOverride: number? = tonumber(data.rayStartY)
+	local rayLength = math.clamp(tonumber(data.rayLength) or 1500, 10, 10000)
+	local yieldEvery = math.clamp(math.floor(tonumber(data.yieldEvery) or 25), 5, 200)
+
+	local rayParams = RaycastParams.new()
+	rayParams.IgnoreWater = if type(data.ignoreWater) == "boolean" then data.ignoreWater else true
+	pcall(function()
+		rayParams.RespectCanCollide = if type(data.respectCanCollide) == "boolean" then data.respectCanCollide else true
+	end)
+
+	local useIncludeGround = false
+	local excludedInstances: { Instance } = {}
+	if type(data.groundPaths) == "table" and #data.groundPaths > 0 then
+		local included: { Instance } = {}
+		for _, gp in data.groundPaths do
+			if type(gp) == "string" and gp ~= "" then
+				local inst = StudioQuery.resolvePath(gp)
+				if inst then
+					table.insert(included, inst)
+				end
+			end
+		end
+		if #included > 0 then
+			useIncludeGround = true
+			rayParams.FilterType = Enum.RaycastFilterType.Include
+			rayParams.FilterDescendantsInstances = included
+		end
+	end
+	if not useIncludeGround then
+		rayParams.FilterType = Enum.RaycastFilterType.Exclude
+		if type(data.ignorePaths) == "table" then
+			for _, ip in data.ignorePaths do
+				if type(ip) == "string" and ip ~= "" then
+					local inst = StudioQuery.resolvePath(ip)
+					if inst then
+						table.insert(excludedInstances, inst)
+					end
+				end
+			end
+		end
+		if #excludedInstances > 0 then
+			rayParams.FilterDescendantsInstances = excludedInstances
+		end
+	end
 
 	local placements: { { [string]: any } } = {}
 	if type(data.placements) == "table" and #data.placements > 0 then
@@ -3116,20 +3186,116 @@ function StudioQuery.installMesh(data: any, withUndo: boolean?): { [string]: any
 			rotation = data.rotation,
 			size = data.size,
 			scale = data.scale,
+			anchored = data.anchored,
+			canCollide = data.canCollide,
+			snapToGround = data.snapToGround,
+			embedDepth = data.embedDepth,
+			maxSlopeDeg = data.maxSlopeDeg,
+			alignToNormal = data.alignToNormal,
 		})
 	end
 
 	local installed: { { [string]: any } } = {}
+	local skipped: { { [string]: any } } = {}
+	local skippedTotal = 0
+	local usedBaseMesh = false
+
+	local function recordSkipped(entry: { [string]: any })
+		skippedTotal += 1
+		if #skipped < 100 then
+			table.insert(skipped, entry)
+		end
+	end
 
 	local function applyInstall()
 		for idx, item in placements do
-			local mesh: MeshPart = if idx == 1 then baseMesh else baseMesh:Clone()
+			-- Auto-yield every ~25 placements in large batches so Studio's main thread never freezes
+			if #placements > yieldEvery and idx > 1 and (idx - 1) % yieldEvery == 0 then
+				task.wait()
+			end
+
 			local targetName = if type(item.name) == "string" and item.name ~= ""
 				then item.name
 				elseif type(data.name) == "string" and data.name ~= "" then (if #placements > 1
 					then `{data.name}_{idx}`
 					else data.name)
-				else mesh.Name
+				else baseMesh.Name
+
+			local targetSize = parseVec3Table(item.size or data.size)
+			local finalSize = baseMeshSize
+			if targetSize then
+				finalSize = targetSize
+			elseif type(item.scale or data.scale) == "number" then
+				local sc = tonumber(item.scale or data.scale) :: number
+				if sc > 0 then
+					finalSize = baseMeshSize * sc
+				end
+			end
+
+			local pos = parseVec3Table(item.position or data.position) or Vector3.new(0, 0, 0)
+			local rot = parseVec3Table(item.rotation or data.rotation)
+			local snap = if type(item.snapToGround) == "boolean" then item.snapToGround else defaultSnap
+			local embed = if type(item.embedDepth) == "number" then item.embedDepth else defaultEmbed
+			local maxSlope: number? = if type(item.maxSlopeDeg) == "number" then item.maxSlopeDeg else defaultMaxSlope
+			local alignNormal = if type(item.alignToNormal) == "boolean" then item.alignToNormal else defaultAlignNormal
+
+			local rotCFrame: CFrame
+			local finalPos = pos
+			local snapped = false
+			local groundY: number? = nil
+			local slopeDegVal: number? = nil
+			local groundMaterial: string? = nil
+
+			if snap then
+				local startY = rayStartYOverride or math.max(pos.Y + 250, 500)
+				local hit = workspace:Raycast(Vector3.new(pos.X, startY, pos.Z), Vector3.new(0, -rayLength, 0), rayParams)
+				if not hit then
+					recordSkipped({
+						index = idx,
+						name = targetName,
+						reason = "no_ground_hit",
+						position = { x = round2(pos.X), y = round2(pos.Y), z = round2(pos.Z) },
+					})
+					continue
+				end
+
+				local normalUnit = if hit.Normal.Magnitude > 1e-4 then hit.Normal.Unit else Vector3.yAxis
+				local slopeDeg = math.deg(math.acos(math.clamp(normalUnit:Dot(Vector3.yAxis), -1, 1)))
+				if maxSlope ~= nil and slopeDeg > maxSlope then
+					recordSkipped({
+						index = idx,
+						name = targetName,
+						reason = "slope_exceeded",
+						slopeDeg = round2(slopeDeg),
+						maxSlopeDeg = round2(maxSlope),
+						groundMaterial = hit.Material.Name,
+						position = { x = round2(hit.Position.X), y = round2(hit.Position.Y), z = round2(hit.Position.Z) },
+					})
+					continue
+				end
+
+				if alignNormal then
+					rotCFrame = buildAlignedRotationCFrame(normalUnit, rot)
+				elseif rot then
+					rotCFrame = CFrame.Angles(math.rad(rot.X), math.rad(rot.Y), math.rad(rot.Z))
+				else
+					rotCFrame = CFrame.identity
+				end
+
+				-- Seat the exact lowest point of the rotated world bounding box at groundY - embedDepth
+				local bMin, _ = computeWorldAabbFromCFrameAndSize(rotCFrame, finalSize)
+				finalPos = Vector3.new(hit.Position.X, hit.Position.Y - bMin.Y - embed, hit.Position.Z)
+				snapped = true
+				groundY = round2(hit.Position.Y)
+				slopeDegVal = round2(slopeDeg)
+				groundMaterial = hit.Material.Name
+			else
+				if rot then
+					rotCFrame = CFrame.Angles(math.rad(rot.X), math.rad(rot.Y), math.rad(rot.Z))
+				else
+					rotCFrame = CFrame.identity
+				end
+			end
 
 			if replace then
 				local old = parentInst:FindFirstChild(targetName)
@@ -3140,27 +3306,19 @@ function StudioQuery.installMesh(data: any, withUndo: boolean?): { [string]: any
 				end
 			end
 
-			mesh.Name = targetName
-			mesh.Anchored = anchored
-			mesh.CanCollide = canCollide
-
-			local targetSize = parseVec3Table(item.size or data.size)
-			if targetSize then
-				mesh.Size = targetSize
-			elseif type(item.scale or data.scale) == "number" then
-				local sc = tonumber(item.scale or data.scale) :: number
-				if sc > 0 then
-					mesh.Size = mesh.Size * sc
-				end
-			end
-
-			local pos = parseVec3Table(item.position or data.position) or Vector3.new(0, 0, 0)
-			local rot = parseVec3Table(item.rotation or data.rotation)
-			if rot then
-				mesh.CFrame = CFrame.new(pos) * CFrame.Angles(math.rad(rot.X), math.rad(rot.Y), math.rad(rot.Z))
+			local mesh: MeshPart
+			if not usedBaseMesh then
+				usedBaseMesh = true
+				mesh = baseMesh
 			else
-				mesh.CFrame = CFrame.new(pos)
+				mesh = baseMesh:Clone()
 			end
+
+			mesh.Name = targetName
+			mesh.Anchored = if type(item.anchored) == "boolean" then item.anchored else defaultAnchored
+			mesh.CanCollide = if type(item.canCollide) == "boolean" then item.canCollide else defaultCanCollide
+			mesh.Size = finalSize
+			mesh.CFrame = CFrame.new(finalPos) * rotCFrame
 
 			local hasSa = false
 			if saTemplate then
@@ -3176,13 +3334,38 @@ function StudioQuery.installMesh(data: any, withUndo: boolean?): { [string]: any
 			end
 
 			mesh.Parent = parentInst
-			table.insert(installed, {
+
+			-- Exclude newly placed meshes from subsequent ground raycasts so batch trees never stack on canopies
+			if not useIncludeGround and snap then
+				local added = pcall(function()
+					rayParams:AddToFilter(mesh)
+				end)
+				if not added then
+					table.insert(excludedInstances, mesh)
+					rayParams.FilterDescendantsInstances = excludedInstances
+				end
+			end
+
+			local entry: { [string]: any } = {
 				name = mesh.Name,
 				path = mesh:GetFullName(),
 				size = { x = round2(mesh.Size.X), y = round2(mesh.Size.Y), z = round2(mesh.Size.Z) },
 				position = { x = round2(mesh.Position.X), y = round2(mesh.Position.Y), z = round2(mesh.Position.Z) },
 				hasSurfaceAppearance = hasSa,
-			})
+			}
+			if snapped then
+				entry.snapped = true
+				entry.groundY = groundY
+				entry.slopeDeg = slopeDegVal
+				entry.groundMaterial = groundMaterial
+			end
+			table.insert(installed, entry)
+		end
+
+		if not usedBaseMesh then
+			pcall(function()
+				baseMesh:Destroy()
+			end)
 		end
 	end
 
@@ -3192,14 +3375,23 @@ function StudioQuery.installMesh(data: any, withUndo: boolean?): { [string]: any
 		applyInstall()
 	end
 
-	return {
+	local out: { [string]: any } = {
 		ok = true,
 		meshId = meshUrl,
 		parent = parentInst:GetFullName(),
 		installedCount = #installed,
+		skippedCount = skippedTotal,
+		snapToGround = defaultSnap,
 		templatePath = templatePath,
 		instances = installed,
 	}
+	if skippedTotal > 0 then
+		out.skipped = skipped
+		if skippedTotal > #skipped then
+			out.skippedTruncated = skippedTotal - #skipped
+		end
+	end
+	return out
 end
 
 -- Native builtin #2: polaris_raycast_audit (top-down zenithal grid raycast, zero loadstring).
@@ -3515,6 +3707,1088 @@ function StudioQuery.aabbOverlap(data: any): { [string]: any }
 		truncated = truncated,
 		overlaps = overlaps,
 	}
+end
+
+-- Verified cinematic lighting presets for Front-Page Roblox maps
+local LIGHTING_PRESETS: { [string]: { [string]: any } } = {
+	sunny_cartoon = {
+		lighting = {
+			technology = "Future",
+			clockTime = 14.2,
+			geographicLatitude = 36,
+			brightness = 2.6,
+			ambient = { 115, 132, 155 },
+			outdoorAmbient = { 140, 158, 178 },
+			colorShiftTop = { 255, 248, 228 },
+			colorShiftBottom = { 105, 135, 170 },
+			shadowSoftness = 0.25,
+			globalShadows = true,
+			environmentDiffuseScale = 0.85,
+			environmentSpecularScale = 0.9,
+			exposureCompensation = 0.1,
+		},
+		atmosphere = {
+			density = 0.26,
+			offset = 0.25,
+			color = { 199, 224, 255 },
+			decay = { 106, 155, 215 },
+			glare = 0.18,
+			haze = 1.2,
+		},
+		bloom = {
+			enabled = true,
+			intensity = 0.35,
+			size = 20,
+			threshold = 1.4,
+		},
+		sunRays = {
+			enabled = true,
+			intensity = 0.08,
+			spread = 0.55,
+		},
+		colorCorrection = {
+			enabled = true,
+			brightness = 0.03,
+			contrast = 0.08,
+			saturation = 0.18,
+			tintColor = { 255, 252, 245 },
+		},
+		sky = {
+			celestialBodiesShown = true,
+			sunAngularSize = 18,
+			moonAngularSize = 11,
+			starCount = 1500,
+		},
+	},
+	cozy_golden = {
+		lighting = {
+			technology = "Future",
+			clockTime = 17.35,
+			geographicLatitude = 32,
+			brightness = 2.2,
+			ambient = { 105, 86, 98 },
+			outdoorAmbient = { 148, 118, 108 },
+			colorShiftTop = { 255, 198, 135 },
+			colorShiftBottom = { 88, 72, 102 },
+			shadowSoftness = 0.35,
+			globalShadows = true,
+			environmentDiffuseScale = 0.75,
+			environmentSpecularScale = 0.85,
+			exposureCompensation = 0.05,
+		},
+		atmosphere = {
+			density = 0.34,
+			offset = 0.18,
+			color = { 255, 198, 148 },
+			decay = { 175, 98, 78 },
+			glare = 0.45,
+			haze = 2.1,
+		},
+		bloom = {
+			enabled = true,
+			intensity = 0.55,
+			size = 26,
+			threshold = 1.15,
+		},
+		sunRays = {
+			enabled = true,
+			intensity = 0.16,
+			spread = 0.7,
+		},
+		colorCorrection = {
+			enabled = true,
+			brightness = 0.02,
+			contrast = 0.1,
+			saturation = 0.12,
+			tintColor = { 255, 242, 224 },
+		},
+		sky = {
+			celestialBodiesShown = true,
+			sunAngularSize = 24,
+			moonAngularSize = 11,
+			starCount = 2000,
+		},
+	},
+	backrooms_fluorescent = {
+		lighting = {
+			technology = "Future",
+			clockTime = 0.0,
+			geographicLatitude = 41,
+			brightness = 0.45,
+			ambient = { 78, 76, 54 },
+			outdoorAmbient = { 38, 38, 30 },
+			colorShiftTop = { 225, 222, 165 },
+			colorShiftBottom = { 45, 44, 32 },
+			shadowSoftness = 0.42,
+			globalShadows = true,
+			environmentDiffuseScale = 0.35,
+			environmentSpecularScale = 0.3,
+			exposureCompensation = -0.15,
+		},
+		atmosphere = {
+			density = 0.48,
+			offset = 0.0,
+			color = { 148, 145, 102 },
+			decay = { 72, 70, 48 },
+			glare = 0.0,
+			haze = 3.2,
+		},
+		bloom = {
+			enabled = true,
+			intensity = 0.65,
+			size = 28,
+			threshold = 0.95,
+		},
+		sunRays = {
+			enabled = false,
+			intensity = 0.0,
+			spread = 0.3,
+		},
+		colorCorrection = {
+			enabled = true,
+			brightness = -0.04,
+			contrast = 0.14,
+			saturation = -0.22,
+			tintColor = { 246, 248, 214 },
+		},
+		sky = {
+			celestialBodiesShown = false,
+			sunAngularSize = 0,
+			moonAngularSize = 0,
+			starCount = 0,
+		},
+	},
+	fantasy_mist = {
+		lighting = {
+			technology = "Future",
+			clockTime = 8.4,
+			geographicLatitude = 45,
+			brightness = 1.9,
+			ambient = { 86, 106, 126 },
+			outdoorAmbient = { 108, 128, 148 },
+			colorShiftTop = { 218, 242, 255 },
+			colorShiftBottom = { 74, 88, 118 },
+			shadowSoftness = 0.45,
+			globalShadows = true,
+			environmentDiffuseScale = 0.75,
+			environmentSpecularScale = 0.7,
+			exposureCompensation = 0.05,
+		},
+		atmosphere = {
+			density = 0.42,
+			offset = 0.1,
+			color = { 172, 214, 224 },
+			decay = { 94, 112, 152 },
+			glare = 0.3,
+			haze = 2.6,
+		},
+		bloom = {
+			enabled = true,
+			intensity = 0.6,
+			size = 28,
+			threshold = 1.05,
+		},
+		sunRays = {
+			enabled = true,
+			intensity = 0.14,
+			spread = 0.65,
+		},
+		colorCorrection = {
+			enabled = true,
+			brightness = 0.0,
+			contrast = 0.08,
+			saturation = 0.08,
+			tintColor = { 235, 248, 255 },
+		},
+		sky = {
+			celestialBodiesShown = true,
+			sunAngularSize = 16,
+			moonAngularSize = 14,
+			starCount = 2500,
+		},
+	},
+	night_neon = {
+		lighting = {
+			technology = "Future",
+			clockTime = 22.5,
+			geographicLatitude = 35,
+			brightness = 0.85,
+			ambient = { 36, 42, 68 },
+			outdoorAmbient = { 48, 56, 88 },
+			colorShiftTop = { 110, 140, 220 },
+			colorShiftBottom = { 52, 32, 74 },
+			shadowSoftness = 0.3,
+			globalShadows = true,
+			environmentDiffuseScale = 0.45,
+			environmentSpecularScale = 0.95,
+			exposureCompensation = 0.1,
+		},
+		atmosphere = {
+			density = 0.36,
+			offset = 0.05,
+			color = { 48, 62, 108 },
+			decay = { 24, 26, 52 },
+			glare = 0.1,
+			haze = 2.2,
+		},
+		bloom = {
+			enabled = true,
+			intensity = 0.85,
+			size = 30,
+			threshold = 0.95,
+		},
+		sunRays = {
+			enabled = false,
+			intensity = 0.0,
+			spread = 0.4,
+		},
+		colorCorrection = {
+			enabled = true,
+			brightness = 0.0,
+			contrast = 0.15,
+			saturation = 0.2,
+			tintColor = { 235, 240, 255 },
+		},
+		sky = {
+			celestialBodiesShown = true,
+			sunAngularSize = 11,
+			moonAngularSize = 16,
+			starCount = 4000,
+		},
+	},
+}
+
+local function mergeSection(base: any, override: any): any
+	if override == false then
+		return false
+	end
+	if type(base) ~= "table" and type(override) ~= "table" then
+		return nil
+	end
+	local merged: { [string]: any } = {}
+	if type(base) == "table" then
+		for k, v in pairs(base) do
+			merged[k] = v
+		end
+	end
+	if type(override) == "table" then
+		for k, v in pairs(override) do
+			merged[k] = v
+		end
+	end
+	return merged
+end
+
+local function pickKey(tbl: { [string]: any }, k1: string, k2: string?): any
+	local v = tbl[k1]
+	if v ~= nil then
+		return v
+	end
+	if k2 then
+		return tbl[k2]
+	end
+	return nil
+end
+
+local function ensureLightingEffect(className: string, defaultName: string, clearDuplicates: boolean): Instance
+	local existing: Instance? = nil
+	for _, child in Lighting:GetChildren() do
+		if child.ClassName == className then
+			if not existing then
+				existing = child
+			elseif clearDuplicates then
+				pcall(function()
+					child:Destroy()
+				end)
+			end
+		end
+	end
+	if existing then
+		return existing
+	end
+	local created = Instance.new(className)
+	created.Name = defaultName
+	created.Parent = Lighting
+	return created
+end
+
+-- Native builtin #4: polaris_apply_lighting (atomic cinematic lighting + post-effects, zero loadstring).
+function StudioQuery.applyLighting(data: any, withUndo: boolean?): { [string]: any }
+	local presetKey: string? = nil
+	local presetSpec: { [string]: any }? = nil
+	if type(data.preset) == "string" and data.preset ~= "" then
+		local normalized = string.gsub(string.lower(data.preset), "%-", "_")
+		presetSpec = LIGHTING_PRESETS[normalized]
+		if not presetSpec then
+			return {
+				ok = false,
+				error = `Unknown lighting preset '{data.preset}'. Valid presets: sunny_cartoon, cozy_golden, backrooms_fluorescent, fantasy_mist, night_neon`,
+			}
+		end
+		presetKey = normalized
+	end
+
+	local lightCfg = mergeSection(if presetSpec then presetSpec.lighting else nil, data.lighting)
+	local atmoCfg = mergeSection(if presetSpec then presetSpec.atmosphere else nil, data.atmosphere)
+	local bloomCfg = mergeSection(if presetSpec then presetSpec.bloom else nil, data.bloom)
+	local raysCfg = mergeSection(if presetSpec then presetSpec.sunRays else nil, data.sunRays)
+	local ccCfg = mergeSection(if presetSpec then presetSpec.colorCorrection else nil, data.colorCorrection)
+	local skyCfg = mergeSection(if presetSpec then presetSpec.sky else nil, data.sky)
+
+	if lightCfg == nil and atmoCfg == nil and bloomCfg == nil and raysCfg == nil and ccCfg == nil and skyCfg == nil then
+		return {
+			ok = false,
+			error = "Provide a 'preset' (sunny_cartoon, cozy_golden, backrooms_fluorescent, fantasy_mist, night_neon) or at least one custom section (lighting, atmosphere, bloom, sunRays, colorCorrection, sky)",
+		}
+	end
+
+	local clearDuplicates = data.clearExistingEffects == true
+	local warnings: { string } = {}
+	local appliedEffects: { string } = {}
+
+	local function setPropSafe(inst: Instance, prop: string, val: any)
+		local ok, err = pcall(function()
+			(inst :: any)[prop] = val
+		end)
+		if not ok then
+			table.insert(warnings, `{inst.ClassName}.{prop}: {tostring(err)}`)
+		end
+	end
+
+	local function applyAll()
+		if type(lightCfg) == "table" then
+			local techRaw = pickKey(lightCfg, "technology", "Technology")
+			if techRaw ~= nil then
+				local techEnum = resolveEnumItem(Enum.Technology, tostring(techRaw), nil)
+				if techEnum then
+					setPropSafe(Lighting, "Technology", techEnum)
+				else
+					table.insert(warnings, `Invalid Lighting.Technology '{tostring(techRaw)}'`)
+				end
+			end
+
+			local numProps = {
+				{ "clockTime", "ClockTime" },
+				{ "geographicLatitude", "GeographicLatitude" },
+				{ "brightness", "Brightness" },
+				{ "shadowSoftness", "ShadowSoftness" },
+				{ "environmentDiffuseScale", "EnvironmentDiffuseScale" },
+				{ "environmentSpecularScale", "EnvironmentSpecularScale" },
+				{ "exposureCompensation", "ExposureCompensation" },
+				{ "fogStart", "FogStart" },
+				{ "fogEnd", "FogEnd" },
+			}
+			for _, pair in numProps do
+				local raw = pickKey(lightCfg, pair[1], pair[2])
+				if raw ~= nil then
+					local n = tonumber(raw)
+					if n ~= nil then
+						setPropSafe(Lighting, pair[2], n)
+					end
+				end
+			end
+
+			local gs = pickKey(lightCfg, "globalShadows", "GlobalShadows")
+			if type(gs) == "boolean" then
+				setPropSafe(Lighting, "GlobalShadows", gs)
+			end
+
+			local colProps = {
+				{ "ambient", "Ambient" },
+				{ "outdoorAmbient", "OutdoorAmbient" },
+				{ "colorShiftTop", "ColorShift_Top" },
+				{ "colorShiftBottom", "ColorShift_Bottom" },
+				{ "fogColor", "FogColor" },
+			}
+			for _, pair in colProps do
+				local raw = pickKey(lightCfg, pair[1], pair[2])
+				if raw ~= nil then
+					local c = parseColor3(raw)
+					if c then
+						setPropSafe(Lighting, pair[2], c)
+					end
+				end
+			end
+			table.insert(appliedEffects, "Lighting")
+		end
+
+		if atmoCfg == false then
+			for _, child in Lighting:GetChildren() do
+				if child:IsA("Atmosphere") then
+					pcall(function()
+						child:Destroy()
+					end)
+				end
+			end
+		elseif type(atmoCfg) == "table" then
+			local atmo = ensureLightingEffect("Atmosphere", "PolarisAtmosphere", clearDuplicates)
+			for _, pair in { { "density", "Density" }, { "offset", "Offset" }, { "glare", "Glare" }, { "haze", "Haze" } } do
+				local raw = pickKey(atmoCfg, pair[1], pair[2])
+				if raw ~= nil then
+					local n = tonumber(raw)
+					if n ~= nil then
+						setPropSafe(atmo, pair[2], n)
+					end
+				end
+			end
+			for _, pair in { { "color", "Color" }, { "decay", "Decay" } } do
+				local raw = pickKey(atmoCfg, pair[1], pair[2])
+				if raw ~= nil then
+					local c = parseColor3(raw)
+					if c then
+						setPropSafe(atmo, pair[2], c)
+					end
+				end
+			end
+			table.insert(appliedEffects, "Atmosphere")
+		end
+
+		if bloomCfg == false then
+			for _, child in Lighting:GetChildren() do
+				if child:IsA("BloomEffect") then
+					setPropSafe(child, "Enabled", false)
+				end
+			end
+		elseif type(bloomCfg) == "table" then
+			local bloom = ensureLightingEffect("BloomEffect", "PolarisBloom", clearDuplicates)
+			local en = pickKey(bloomCfg, "enabled", "Enabled")
+			if type(en) == "boolean" then
+				setPropSafe(bloom, "Enabled", en)
+			else
+				setPropSafe(bloom, "Enabled", true)
+			end
+			for _, pair in { { "intensity", "Intensity" }, { "size", "Size" }, { "threshold", "Threshold" } } do
+				local raw = pickKey(bloomCfg, pair[1], pair[2])
+				if raw ~= nil then
+					local n = tonumber(raw)
+					if n ~= nil then
+						setPropSafe(bloom, pair[2], n)
+					end
+				end
+			end
+			table.insert(appliedEffects, "BloomEffect")
+		end
+
+		if raysCfg == false then
+			for _, child in Lighting:GetChildren() do
+				if child:IsA("SunRaysEffect") then
+					setPropSafe(child, "Enabled", false)
+				end
+			end
+		elseif type(raysCfg) == "table" then
+			local rays = ensureLightingEffect("SunRaysEffect", "PolarisSunRays", clearDuplicates)
+			local en = pickKey(raysCfg, "enabled", "Enabled")
+			if type(en) == "boolean" then
+				setPropSafe(rays, "Enabled", en)
+			else
+				setPropSafe(rays, "Enabled", true)
+			end
+			for _, pair in { { "intensity", "Intensity" }, { "spread", "Spread" } } do
+				local raw = pickKey(raysCfg, pair[1], pair[2])
+				if raw ~= nil then
+					local n = tonumber(raw)
+					if n ~= nil then
+						setPropSafe(rays, pair[2], n)
+					end
+				end
+			end
+			table.insert(appliedEffects, "SunRaysEffect")
+		end
+
+		if ccCfg == false then
+			for _, child in Lighting:GetChildren() do
+				if child:IsA("ColorCorrectionEffect") then
+					setPropSafe(child, "Enabled", false)
+				end
+			end
+		elseif type(ccCfg) == "table" then
+			local cc = ensureLightingEffect("ColorCorrectionEffect", "PolarisColorCorrection", clearDuplicates)
+			local en = pickKey(ccCfg, "enabled", "Enabled")
+			if type(en) == "boolean" then
+				setPropSafe(cc, "Enabled", en)
+			else
+				setPropSafe(cc, "Enabled", true)
+			end
+			for _, pair in { { "brightness", "Brightness" }, { "contrast", "Contrast" }, { "saturation", "Saturation" } } do
+				local raw = pickKey(ccCfg, pair[1], pair[2])
+				if raw ~= nil then
+					local n = tonumber(raw)
+					if n ~= nil then
+						setPropSafe(cc, pair[2], n)
+					end
+				end
+			end
+			local tint = pickKey(ccCfg, "tintColor", "TintColor")
+			if tint ~= nil then
+				local c = parseColor3(tint)
+				if c then
+					setPropSafe(cc, "TintColor", c)
+				end
+			end
+			table.insert(appliedEffects, "ColorCorrectionEffect")
+		end
+
+		if skyCfg == false then
+			for _, child in Lighting:GetChildren() do
+				if child:IsA("Sky") then
+					pcall(function()
+						child:Destroy()
+					end)
+				end
+			end
+		elseif type(skyCfg) == "table" then
+			local sky = ensureLightingEffect("Sky", "PolarisSky", clearDuplicates)
+			local cbs = pickKey(skyCfg, "celestialBodiesShown", "CelestialBodiesShown")
+			if type(cbs) == "boolean" then
+				setPropSafe(sky, "CelestialBodiesShown", cbs)
+			end
+			for _, pair in {
+				{ "sunAngularSize", "SunAngularSize" },
+				{ "moonAngularSize", "MoonAngularSize" },
+				{ "starCount", "StarCount" },
+			} do
+				local raw = pickKey(skyCfg, pair[1], pair[2])
+				if raw ~= nil then
+					local n = tonumber(raw)
+					if n ~= nil then
+						setPropSafe(sky, pair[2], n)
+					end
+				end
+			end
+			for _, pair in {
+				{ "skyboxBk", "SkyboxBk" },
+				{ "skyboxDn", "SkyboxDn" },
+				{ "skyboxFt", "SkyboxFt" },
+				{ "skyboxLf", "SkyboxLf" },
+				{ "skyboxRt", "SkyboxRt" },
+				{ "skyboxUp", "SkyboxUp" },
+				{ "sunTextureId", "SunTextureId" },
+				{ "moonTextureId", "MoonTextureId" },
+			} do
+				local raw = pickKey(skyCfg, pair[1], pair[2])
+				local url = normalizeAssetUrl(raw)
+				if url then
+					setPropSafe(sky, pair[2], url)
+				end
+			end
+			table.insert(appliedEffects, "Sky")
+		end
+	end
+
+	if withUndo ~= false and not RunService:IsRunning() then
+		recording.run("Polaris: Apply Lighting", applyAll, false)
+	else
+		applyAll()
+	end
+
+	local out: { [string]: any } = {
+		ok = true,
+		preset = presetKey or "custom",
+		applied = appliedEffects,
+		lighting = collectLightingSummary(),
+	}
+	if #warnings > 0 then
+		out.warnings = warnings
+	end
+	return out
+end
+
+local function catmullRomSample(pts: { Vector3 }, maxStep: number): ({ Vector3 }, number)
+	local n = #pts
+	local out: { Vector3 } = {}
+	local totalLen = 0
+	for i = 1, n - 1 do
+		local p0 = pts[math.max(1, i - 1)]
+		local p1 = pts[i]
+		local p2 = pts[i + 1]
+		local p3 = pts[math.min(n, i + 2)]
+		local chord = (p2 - p1).Magnitude
+		totalLen += chord
+		local steps = math.clamp(math.ceil(chord / maxStep), 2, 64)
+		local startJ = if i == 1 then 0 else 1
+		for j = startJ, steps do
+			local t = j / steps
+			local t2 = t * t
+			local t3 = t2 * t
+			local sample = 0.5 * (
+				(2 * p1)
+				+ (-p0 + p2) * t
+				+ (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2
+				+ (-p0 + 3 * p1 - 3 * p2 + p3) * t3
+			)
+			table.insert(out, sample)
+		end
+	end
+	return out, totalLen
+end
+
+-- Native builtin #5 & #6: polaris_terrain_river & polaris_terrain_path (chunked smooth voxel SDF, zero loadstring).
+function StudioQuery.terrainSpline(data: any, withUndo: boolean?): { [string]: any }
+	local kind = if type(data.kind) == "string" and string.lower(data.kind) == "path" then "path" else "river"
+	local rawPoints = data.points
+	if type(rawPoints) ~= "table" or #rawPoints < 2 then
+		return { ok = false, error = `terrain_{kind} requires at least 2 points in 'points'` }
+	end
+
+	local controlPoints: { Vector3 } = {}
+	for idx, rawPt in rawPoints do
+		local v = parseVec3Table(rawPt)
+		if not v then
+			return { ok = false, error = `Invalid point at index {idx}: expected \{x,y,z} or [x,y,z]` }
+		end
+		table.insert(controlPoints, v)
+	end
+
+	local terrain = workspace.Terrain
+	if not terrain then
+		return { ok = false, error = "Workspace.Terrain is not available" }
+	end
+
+	local isRiver = kind == "river"
+	local width = math.clamp(tonumber(data.width) or (if isRiver then 16 else 10), 4, 200)
+	local depth = math.clamp(tonumber(data.depth) or (if isRiver then 6 else 0), if isRiver then 2 else 0, 80)
+	local halfW = width * 0.5
+
+	local bankWidth = math.clamp(
+		tonumber(data.bankWidth) or math.max(4, width * 0.45),
+		0,
+		60
+	)
+	local borderWidth = math.clamp(tonumber(data.borderWidth) or 3, 0, 40)
+	local outerR = if isRiver then (halfW + bankWidth) else (halfW + borderWidth)
+
+	local bankMat = resolveEnumItem(
+		Enum.Material,
+		data.bankMaterial or data.material,
+		if isRiver then Enum.Material.Sand else Enum.Material.Cobblestone
+	)
+	local bedMat = resolveEnumItem(Enum.Material, data.bedMaterial, bankMat)
+	local pathMat = resolveEnumItem(
+		Enum.Material,
+		data.material or data.bankMaterial,
+		Enum.Material.Cobblestone
+	)
+	local borderMat: Enum.Material? = if type(data.borderMaterial) == "string" and data.borderMaterial ~= ""
+		then resolveEnumItem(Enum.Material, data.borderMaterial, nil)
+		else nil
+
+	local waterSurfaceOffset = math.clamp(
+		tonumber(data.waterSurfaceOffset) or 1.2,
+		0,
+		math.max(0.5, depth * 0.8)
+	)
+	local flatten = if type(data.flatten) == "boolean" then data.flatten else true
+	local clearAbove = math.clamp(tonumber(data.clearAbove) or 6, 0, 40)
+	local snapToTerrain = if type(data.snapToTerrain) == "boolean"
+		then data.snapToTerrain
+		else (not isRiver)
+
+	-- Optional Terrain surface elevation sampling for waypoints
+	local terrainRayParams = RaycastParams.new()
+	terrainRayParams.FilterType = Enum.RaycastFilterType.Include
+	terrainRayParams.FilterDescendantsInstances = { terrain }
+	terrainRayParams.IgnoreWater = true
+
+	if snapToTerrain and isRiver then
+		for i, pt in controlPoints do
+			local hit = workspace:Raycast(Vector3.new(pt.X, pt.Y + 500, pt.Z), Vector3.new(0, -1500, 0), terrainRayParams)
+			if hit then
+				controlPoints[i] = Vector3.new(pt.X, hit.Position.Y, pt.Z)
+			end
+		end
+	end
+
+	local samples, totalLength = catmullRomSample(controlPoints, 3.0)
+	if #samples < 2 then
+		return { ok = false, error = "Spline generated fewer than 2 samples" }
+	end
+
+	-- For paths with snapToTerrain, sample elevation smoothly along the spline and low-pass filter
+	if snapToTerrain and not isRiver then
+		for i, pt in samples do
+			if i % 80 == 0 then
+				task.wait()
+			end
+			local hit = workspace:Raycast(Vector3.new(pt.X, pt.Y + 500, pt.Z), Vector3.new(0, -1500, 0), terrainRayParams)
+			if hit then
+				samples[i] = Vector3.new(pt.X, hit.Position.Y, pt.Z)
+			end
+		end
+		-- 3-pass smoothing filter so path height glides over hills without jagged steps
+		for _ = 1, 3 do
+			local nextY: { number } = {}
+			nextY[1] = samples[1].Y
+			nextY[#samples] = samples[#samples].Y
+			for i = 2, #samples - 1 do
+				nextY[i] = (samples[i - 1].Y + 2 * samples[i].Y + samples[i + 1].Y) * 0.25
+			end
+			for i = 1, #samples do
+				local s = samples[i]
+				samples[i] = Vector3.new(s.X, nextY[i], s.Z)
+			end
+		end
+	end
+
+	-- Bin spline segments into sparse 32x32 XZ voxel chunks so diagonal/long rivers only touch their corridor
+	local CHUNK_SIZE = 32
+	local RES = 4
+	local padXZ = outerR + 8
+	local yPadBelow = depth + 8
+	local yPadAbove = if isRiver then math.max(12, depth * 1.3 + 12) else (clearAbove + 8)
+
+	type ChunkBucket = {
+		cx: number,
+		cz: number,
+		minY: number,
+		maxY: number,
+		segs: { number },
+		segSeen: { [number]: boolean },
+	}
+	local chunkMap: { [string]: ChunkBucket } = {}
+	local chunkList: { ChunkBucket } = {}
+
+	for segIdx = 1, #samples - 1 do
+		local a = samples[segIdx]
+		local b = samples[segIdx + 1]
+		local minX = math.min(a.X, b.X) - padXZ
+		local maxX = math.max(a.X, b.X) + padXZ
+		local minZ = math.min(a.Z, b.Z) - padXZ
+		local maxZ = math.max(a.Z, b.Z) + padXZ
+		local segMinY = math.min(a.Y, b.Y) - yPadBelow
+		local segMaxY = math.max(a.Y, b.Y) + yPadAbove
+
+		local cx0 = math.floor(minX / CHUNK_SIZE)
+		local cx1 = math.floor(maxX / CHUNK_SIZE)
+		local cz0 = math.floor(minZ / CHUNK_SIZE)
+		local cz1 = math.floor(maxZ / CHUNK_SIZE)
+
+		for cx = cx0, cx1 do
+			for cz = cz0, cz1 do
+				local key = `{cx},{cz}`
+				local bucket = chunkMap[key]
+				if not bucket then
+					bucket = {
+						cx = cx,
+						cz = cz,
+						minY = segMinY,
+						maxY = segMaxY,
+						segs = {},
+						segSeen = {},
+					}
+					chunkMap[key] = bucket
+					table.insert(chunkList, bucket)
+				else
+					if segMinY < bucket.minY then bucket.minY = segMinY end
+					if segMaxY > bucket.maxY then bucket.maxY = segMaxY end
+				end
+				if not bucket.segSeen[segIdx] then
+					bucket.segSeen[segIdx] = true
+					table.insert(bucket.segs, segIdx)
+				end
+			end
+		end
+	end
+
+	local chunksModified = 0
+	local voxelsModified = 0
+	local waterApplied: { [string]: any }? = nil
+
+	local function applyTerrain()
+		if isRiver then
+			local wColor = if data.waterColor ~= nil then parseColor3(data.waterColor) else Color3.fromRGB(28, 128, 156)
+			local wTrans = math.clamp(tonumber(data.waterTransparency) or 0.35, 0, 1)
+			local wWaveSize = math.clamp(tonumber(data.waterWaveSize) or 0.12, 0, 1)
+			local wWaveSpeed = math.clamp(tonumber(data.waterWaveSpeed) or 10, 0, 100)
+			local wReflect = math.clamp(tonumber(data.waterReflectance) or 0.65, 0, 1)
+
+			if wColor then
+				pcall(function()
+					terrain.WaterColor = wColor
+				end)
+			end
+			pcall(function()
+				terrain.WaterTransparency = wTrans
+				terrain.WaterWaveSize = wWaveSize
+				terrain.WaterWaveSpeed = wWaveSpeed
+				terrain.WaterReflectance = wReflect
+			end)
+			waterApplied = {
+				color = if wColor then formatColor3(wColor) else formatColor3(terrain.WaterColor),
+				transparency = round2(wTrans),
+				waveSize = round2(wWaveSize),
+				waveSpeed = round2(wWaveSpeed),
+				reflectance = round2(wReflect),
+			}
+		end
+
+		for chunkIdx, bucket in chunkList do
+			-- Yield every 2 chunks so Studio remains responsive even on huge rivers/roads
+			if chunkIdx > 1 and (chunkIdx - 1) % 2 == 0 then
+				task.wait()
+			end
+
+			local rMin = Vector3.new(bucket.cx * CHUNK_SIZE, bucket.minY, bucket.cz * CHUNK_SIZE)
+			local rMax = Vector3.new((bucket.cx + 1) * CHUNK_SIZE, bucket.maxY, (bucket.cz + 1) * CHUNK_SIZE)
+			local region = Region3.new(rMin, rMax):ExpandToGrid(RES)
+
+			local materials, occupancies = terrain:ReadVoxels(region, RES)
+			local sz = materials.Size
+			local origin = region.CFrame.Position - region.Size * 0.5
+			local segs = bucket.segs
+			local chunkDirty = false
+
+			for ix = 1, sz.X do
+				local vx = origin.X + (ix - 0.5) * RES
+				for iz = 1, sz.Z do
+					local vz = origin.Z + (iz - 0.5) * RES
+
+					-- Compute exact closest point on nearby spline segments in XZ
+					local bestDistSq = math.huge
+					local bestY = 0
+					for _, segIdx in segs do
+						local a = samples[segIdx]
+						local b = samples[segIdx + 1]
+						local abx = b.X - a.X
+						local abz = b.Z - a.Z
+						local lenSq = abx * abx + abz * abz
+						local t = 0
+						if lenSq > 1e-6 then
+							t = math.clamp(((vx - a.X) * abx + (vz - a.Z) * abz) / lenSq, 0, 1)
+						end
+						local px = a.X + abx * t
+						local pz = a.Z + abz * t
+						local dx = vx - px
+						local dz = vz - pz
+						local dSq = dx * dx + dz * dz
+						if dSq < bestDistSq then
+							bestDistSq = dSq
+							bestY = a.Y + (b.Y - a.Y) * t
+						end
+					end
+
+					if bestDistSq > (outerR + RES) * (outerR + RES) then
+						continue
+					end
+					local dXZ = math.sqrt(bestDistSq)
+					local sy = bestY
+
+					if isRiver then
+						if dXZ <= halfW then
+							local tNorm = dXZ / halfW
+							local carveDepth = depth * (0.5 * (1 + math.cos(math.pi * tNorm)))
+							local bedY = sy - carveDepth
+							local waterY = sy - waterSurfaceOffset
+
+							for iy = 1, sz.Y do
+								local vy = origin.Y + (iy - 0.5) * RES
+								local voxBottom = vy - RES * 0.5
+								local voxTop = vy + RES * 0.5
+								local curMat = materials[ix][iy][iz]
+								local curOcc = occupancies[ix][iy][iz]
+								local newMat = curMat
+								local newOcc = curOcc
+
+								if voxBottom >= waterY then
+									if curOcc > 0 or curMat ~= Enum.Material.Air then
+										newMat = Enum.Material.Air
+										newOcc = 0
+									end
+								elseif voxTop > bedY then
+									if vy > bedY then
+										newMat = Enum.Material.Water
+										newOcc = math.clamp((waterY - voxBottom) / RES, 0.25, 1)
+									else
+										newMat = bedMat
+										newOcc = math.clamp((bedY - voxBottom) / RES, 0.5, 1)
+									end
+								elseif vy >= bedY - 8 then
+									newMat = bedMat
+									if curOcc < 1 or curMat == Enum.Material.Water or curMat == Enum.Material.Air then
+										newOcc = 1
+									end
+								end
+
+								if newMat ~= curMat or math.abs(newOcc - curOcc) > 0.01 then
+									materials[ix][iy][iz] = newMat
+									occupancies[ix][iy][iz] = newOcc
+									chunkDirty = true
+									voxelsModified += 1
+								end
+							end
+						elseif dXZ <= outerR then
+							local bankT = if bankWidth > 0.01 then (dXZ - halfW) / bankWidth else 1
+							local maxBankY = sy + (bankT * bankT) * (depth * 1.15 + 8)
+							local innerRim = dXZ <= halfW + 4.5
+							local sealTopY = sy - waterSurfaceOffset * 0.35
+
+							for iy = 1, sz.Y do
+								local vy = origin.Y + (iy - 0.5) * RES
+								local voxBottom = vy - RES * 0.5
+								local curMat = materials[ix][iy][iz]
+								local curOcc = occupancies[ix][iy][iz]
+								local newMat = curMat
+								local newOcc = curOcc
+
+								if curOcc > 0 and curMat ~= Enum.Material.Water and vy > maxBankY + 2 then
+									local shavedOcc = math.clamp((maxBankY - voxBottom) / RES, 0, 1)
+									if shavedOcc <= 0.02 then
+										newMat = Enum.Material.Air
+										newOcc = 0
+									else
+										newOcc = math.min(curOcc, shavedOcc)
+										newMat = bankMat
+									end
+								elseif innerRim and vy <= sealTopY and vy >= sy - depth - 4 then
+									local rimOcc = math.clamp((sealTopY - voxBottom) / RES, 0, 1)
+									if curOcc < rimOcc or curMat == Enum.Material.Water or curMat == Enum.Material.Air then
+										newOcc = math.max(curOcc, rimOcc)
+										newMat = bankMat
+									elseif curOcc > 0.05 then
+										newMat = bankMat
+									end
+								elseif curOcc > 0.05 and curMat ~= Enum.Material.Water and vy >= sy - depth - 4 and vy <= maxBankY + 2 then
+									local isSurface = iy == sz.Y or occupancies[ix][iy + 1][iz] < 0.95 or vy >= sy - 4
+									if isSurface then
+										newMat = bankMat
+									end
+								end
+
+								if newMat ~= curMat or math.abs(newOcc - curOcc) > 0.01 then
+									materials[ix][iy][iz] = newMat
+									occupancies[ix][iy][iz] = newOcc
+									chunkDirty = true
+									voxelsModified += 1
+								end
+							end
+						end
+					else
+						-- kind == "path"
+						local pathY = sy - depth
+						if dXZ <= halfW then
+							for iy = 1, sz.Y do
+								local vy = origin.Y + (iy - 0.5) * RES
+								local voxBottom = vy - RES * 0.5
+								local curMat = materials[ix][iy][iz]
+								local curOcc = occupancies[ix][iy][iz]
+								local newMat = curMat
+								local newOcc = curOcc
+
+								if flatten then
+									if vy > pathY + 2 and vy <= pathY + clearAbove + 2 then
+										if curOcc > 0 and curMat ~= Enum.Material.Water then
+											newMat = Enum.Material.Air
+											newOcc = 0
+										end
+									elseif vy >= pathY - 6 and vy <= pathY + 2 then
+										local targetOcc = math.clamp((pathY - voxBottom) / RES, 0, 1)
+										if targetOcc > 0.02 then
+											newOcc = targetOcc
+											newMat = pathMat
+										elseif curOcc > 0 and curMat ~= Enum.Material.Water then
+											newMat = Enum.Material.Air
+											newOcc = 0
+										end
+									end
+								else
+									if curOcc > 0.05 and curMat ~= Enum.Material.Water and vy >= pathY - 6 and vy <= pathY + 6 then
+										local isSurface = iy == sz.Y or occupancies[ix][iy + 1][iz] < 0.95
+										if isSurface then
+											newMat = pathMat
+										end
+									end
+								end
+
+								if newMat ~= curMat or math.abs(newOcc - curOcc) > 0.01 then
+									materials[ix][iy][iz] = newMat
+									occupancies[ix][iy][iz] = newOcc
+									chunkDirty = true
+									voxelsModified += 1
+								end
+							end
+						elseif dXZ <= outerR then
+							local bT = if borderWidth > 0.01 then (dXZ - halfW) / borderWidth else 1
+							local maxBorderY = pathY + bT * (clearAbove * 0.75 + 4)
+
+							for iy = 1, sz.Y do
+								local vy = origin.Y + (iy - 0.5) * RES
+								local voxBottom = vy - RES * 0.5
+								local curMat = materials[ix][iy][iz]
+								local curOcc = occupancies[ix][iy][iz]
+								local newMat = curMat
+								local newOcc = curOcc
+
+								if flatten and curOcc > 0 and curMat ~= Enum.Material.Water and vy > maxBorderY + 2 and vy <= pathY + clearAbove + 2 then
+									local shavedOcc = math.clamp((maxBorderY - voxBottom) / RES, 0, 1)
+									if shavedOcc <= 0.02 then
+										newMat = Enum.Material.Air
+										newOcc = 0
+									else
+										newOcc = math.min(curOcc, shavedOcc)
+										if borderMat then
+											newMat = borderMat
+										end
+									end
+								elseif borderMat and curOcc > 0.05 and curMat ~= Enum.Material.Water and vy >= pathY - 6 and vy <= maxBorderY + 2 then
+									local isSurface = iy == sz.Y or occupancies[ix][iy + 1][iz] < 0.95
+									if isSurface then
+										newMat = borderMat
+									end
+								end
+
+								if newMat ~= curMat or math.abs(newOcc - curOcc) > 0.01 then
+									materials[ix][iy][iz] = newMat
+									occupancies[ix][iy][iz] = newOcc
+									chunkDirty = true
+									voxelsModified += 1
+								end
+							end
+						end
+					end
+				end
+			end
+
+			if chunkDirty then
+				terrain:WriteVoxels(region, RES, materials, occupancies)
+				chunksModified += 1
+			end
+		end
+	end
+
+	local label = if isRiver then "Polaris: Terrain River" else "Polaris: Terrain Path"
+	if withUndo ~= false and not RunService:IsRunning() then
+		recording.run(label, applyTerrain, false)
+	else
+		applyTerrain()
+	end
+
+	local out: { [string]: any } = {
+		ok = true,
+		kind = kind,
+		waypointCount = #controlPoints,
+		sampleCount = #samples,
+		totalLength = round2(totalLength),
+		width = round2(width),
+		depth = round2(depth),
+		chunksProcessed = #chunkList,
+		chunksModified = chunksModified,
+		voxelsModified = voxelsModified,
+	}
+	if isRiver then
+		out.bankWidth = round2(bankWidth)
+		out.bankMaterial = bankMat.Name
+		out.bedMaterial = bedMat.Name
+		out.waterSurfaceOffset = round2(waterSurfaceOffset)
+		out.water = waterApplied
+	else
+		out.material = pathMat.Name
+		out.flatten = flatten
+		out.snapToTerrain = snapToTerrain
+		if borderMat then
+			out.borderMaterial = borderMat.Name
+			out.borderWidth = round2(borderWidth)
+		end
+	end
+	return out
 end
 
 return StudioQuery
