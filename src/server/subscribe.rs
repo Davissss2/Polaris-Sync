@@ -29,7 +29,7 @@ fn default_role() -> String {
 }
 
 #[post("/subscribe")]
-async fn main(
+pub async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<Request>,
 	router: Data<Arc<Router>>,

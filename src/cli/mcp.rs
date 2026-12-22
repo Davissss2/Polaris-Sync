@@ -29,6 +29,76 @@ use crate::{
 
 static MCP_WORKSPACE_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 
+/// Default per-call UTF-8 byte ceiling for MCP tool responses. Keeps context lean
+/// (mirrors agy-fast's ~8KB cap); callers can opt-in up to `MAX_MCP_MAX_CHARS` via `maxChars`.
+const DEFAULT_MCP_MAX_CHARS: usize = 6_500;
+const MAX_MCP_MAX_CHARS: usize = 32_000;
+const COMPACT_LOG_LINE_CHARS: usize = 400;
+const TARGET_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CachedTarget {
+	cached_at: Instant,
+	project_key: Option<PathBuf>,
+	target: client_util::TargetSession,
+}
+
+static MCP_TARGET_CACHE: OnceLock<Mutex<Option<CachedTarget>>> = OnceLock::new();
+
+fn target_cache_cell() -> &'static Mutex<Option<CachedTarget>> {
+	MCP_TARGET_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_target_cache() {
+	if let Ok(mut guard) = target_cache_cell().lock() {
+		*guard = None;
+	}
+}
+
+fn get_cached_target(project_key: Option<&PathBuf>) -> Option<client_util::TargetSession> {
+	let guard = target_cache_cell().lock().ok()?;
+	let entry = guard.as_ref()?;
+	if entry.cached_at.elapsed() > TARGET_CACHE_TTL {
+		return None;
+	}
+	if entry.project_key.as_ref() != project_key {
+		return None;
+	}
+	Some(entry.target.clone())
+}
+
+fn store_cached_target(project_key: Option<PathBuf>, target: &client_util::TargetSession) {
+	if let Ok(mut guard) = target_cache_cell().lock() {
+		*guard = Some(CachedTarget {
+			cached_at: Instant::now(),
+			project_key,
+			target: target.clone(),
+		});
+	}
+}
+
+fn enforce_mcp_char_budget(text: String, max_chars: usize, tool_name: &str) -> String {
+	if text.len() <= max_chars {
+		return text;
+	}
+	let reserve = 150usize;
+	let mut cut = max_chars.saturating_sub(reserve).min(text.len());
+	while cut > 0 && !text.is_char_boundary(cut) {
+		cut -= 1;
+	}
+	// Prefer trimming at a newline boundary so lines aren't chopped in half.
+	if let Some(nl) = text[..cut].rfind('\n') {
+		if nl >= cut / 2 {
+			cut = nl;
+		}
+	}
+	let omitted = text.len().saturating_sub(cut);
+	let suggested = (max_chars.saturating_mul(2)).min(MAX_MCP_MAX_CHARS);
+	format!(
+		"{}\n... <truncated {omitted}B from {tool_name}; narrow with path/depth/filter/startLine or pass maxChars={suggested}>",
+		&text[..cut]
+	)
+}
+
 fn workspace_root_cell() -> &'static RwLock<Option<PathBuf>> {
 	MCP_WORKSPACE_ROOT.get_or_init(|| RwLock::new(None))
 }
@@ -225,7 +295,7 @@ pub fn handle_rpc_request(
 						"name": "polaris",
 						"version": env!("CARGO_PKG_VERSION")
 					},
-					"instructions": "Polaris syncs local Roblox projects with live Studio (auto-detecting `games/` workspaces with `--scripts-only` by default, or falling back to a zero-config live bridge). Relative paths (e.g. `games/DeepCast`, `src/...`) are resolved against the MCP workspace root, active project, `POLARIS_WORKSPACE`, or live daemon workspace (absolute paths also work). Start with `polaris_diagnose(scope='all')` for 1-shot health/UI/perf/remotes/errors, or `polaris_batch` to bundle multiple reads in 1 call. Use `polaris_resolve_assets` to validate/resolve DecalId -> ImageId on SurfaceAppearance and ImageLabel before Play. Prefer polaris_tree, polaris_inspect, polaris_search, polaris_set_props, polaris_logs, and polaris_project_map over polaris_exec. All tools return compact plain text by default (`compact=false` for raw JSON)."
+					"instructions": "Polaris syncs local Roblox projects with live Studio (auto-detecting `games/` workspaces with `--scripts-only` by default, or falling back to a live bridge). Relative paths resolve automatically and `project` latches per session. Prefer narrow queries to save tokens: `polaris_diagnose(scope='health')` (use `'ui'`/`'perf'`/`'remotes'`/`'physics'` only when needed), `polaris_tree(path='Workspace.Map', depth=2)`, `polaris_project_map(filter=...)`, and `polaris_batch` to bundle multi-reads. Prefer native tools over `polaris_exec`. All tools return compact plain text capped at ~6.5KB by default (`maxChars` up to 32000 or `compact=false` for raw JSON)."
 				})),
 				error: None,
 			}
@@ -245,13 +315,17 @@ pub fn handle_rpc_request(
 		"tools/call" => {
 			let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
 			let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+			let max_chars = opt_usize(&args, "maxChars")
+				.unwrap_or(DEFAULT_MCP_MAX_CHARS)
+				.clamp(512, MAX_MCP_MAX_CHARS);
 
 			match dispatch_tool(tool_name, &args, default_project) {
 				Ok((val, is_error)) => {
-					let text = match &val {
+					let raw_text = match &val {
 						Value::String(s) => s.clone(),
 						other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
 					};
+					let text = enforce_mcp_char_budget(raw_text, max_chars, tool_name);
 					RpcResponse {
 						jsonrpc: "2.0",
 						id,
@@ -789,6 +863,15 @@ fn resolve_target_or_autostart_with_options(
 	scripts_only_default: bool,
 	default_project: &mut Option<PathBuf>,
 ) -> Result<client_util::TargetSession> {
+	// Fast path: reuse recently resolved daemon target (5s TTL) to avoid per-call disk + HTTP status probes.
+	let cacheable = workspace_override.is_none() && session.is_none() && host.is_none() && port.is_none();
+	let cache_key = project.clone().or_else(|| default_project.clone());
+	if cacheable {
+		if let Some(cached) = get_cached_target(cache_key.as_ref()) {
+			return Ok(cached);
+		}
+	}
+
 	// If no explicit target was supplied and no project is latched yet, prefer
 	// the single live Studio-connected daemon automatically.
 	if project.is_none() && workspace_override.is_none() && session.is_none() && host.is_none() && port.is_none() {
@@ -800,6 +883,7 @@ fn resolve_target_or_autostart_with_options(
 					}
 				}
 			}
+			store_cached_target(default_project.clone(), &target);
 			return Ok(target);
 		}
 	}
@@ -832,6 +916,7 @@ fn resolve_target_or_autostart_with_options(
 							if default_project.is_none() && explicit_proj.exists() {
 								*default_project = Some(explicit_proj.clone());
 							}
+							store_cached_target(cache_key, &target);
 							return Ok(target);
 						}
 					}
@@ -856,7 +941,12 @@ fn resolve_target_or_autostart_with_options(
 	}
 
 	match client_util::resolve_target(project_path.as_deref(), session.clone(), host.clone(), port) {
-		Ok(target) => Ok(target),
+		Ok(target) => {
+			if cacheable {
+				store_cached_target(cache_key, &target);
+			}
+			Ok(target)
+		}
 		Err(err) => {
 			if auto_start && session.is_none() && host.is_none() && port.is_none() {
 				// 1. Auto-recover identical daemon persisted in `~/.polaris/last_daemon.json`
@@ -1210,12 +1300,16 @@ fn render_tree_lines(node: &Value, indent: usize, out: &mut Vec<String>) {
 	let name = node.get("name").and_then(Value::as_str).unwrap_or("?");
 	let class = node.get("class").and_then(Value::as_str).unwrap_or("?");
 	let child_count = node.get("childCount").and_then(Value::as_u64).unwrap_or(0);
+	let repeat = node.get("repeatCount").and_then(Value::as_u64).unwrap_or(1);
 	let pad = "  ".repeat(indent);
 	let mut line = if child_count > 0 {
 		format!("{pad}{name} [{class}] ({child_count})")
 	} else {
 		format!("{pad}{name} [{class}]")
 	};
+	if repeat > 1 {
+		line.push_str(&format!(" x{repeat}"));
+	}
 	if let Some(pos) = node.get("pos").and_then(format_vec3_compact) {
 		line.push_str(&format!(" @({pos})"));
 	}
@@ -1224,13 +1318,70 @@ fn render_tree_lines(node: &Value, indent: usize, out: &mut Vec<String>) {
 	}
 	out.push(line);
 	if let Some(children) = node.get("children").and_then(Value::as_array) {
-		for child in children {
-			render_tree_lines(child, indent + 1, out);
+		// Fold identical leaf siblings (name + class, no children, no spatial pos/size)
+		// so even older Studio plugins never spam repetitive Part/Tree/Attachment lines.
+		let mut leaf_order: Vec<Option<usize>> = Vec::with_capacity(children.len());
+		let mut folded_counts: Vec<u64> = vec![0; children.len()];
+		let mut seen_leaf: std::collections::HashMap<(&str, &str, u64), usize> = std::collections::HashMap::new();
+		for (i, child) in children.iter().enumerate() {
+			let has_sub = child
+				.get("children")
+				.and_then(Value::as_array)
+				.is_some_and(|a| !a.is_empty());
+			let has_spatial = child.get("pos").is_some() || child.get("size").is_some();
+			let c_repeat = child.get("repeatCount").and_then(Value::as_u64).unwrap_or(1);
+			if !has_sub && !has_spatial {
+				let c_name = child.get("name").and_then(Value::as_str).unwrap_or("?");
+				let c_class = child.get("class").and_then(Value::as_str).unwrap_or("?");
+				let c_kids = child.get("childCount").and_then(Value::as_u64).unwrap_or(0);
+				let key = (c_name, c_class, c_kids);
+				if let Some(&first_idx) = seen_leaf.get(&key) {
+					folded_counts[first_idx] += c_repeat;
+					leaf_order.push(None);
+				} else {
+					seen_leaf.insert(key, i);
+					folded_counts[i] = c_repeat;
+					leaf_order.push(Some(i));
+				}
+			} else {
+				folded_counts[i] = c_repeat;
+				leaf_order.push(Some(i));
+			}
 		}
+
+		for slot in leaf_order.into_iter().flatten() {
+			let child = &children[slot];
+			let total_rep = folded_counts[slot];
+			if total_rep > child.get("repeatCount").and_then(Value::as_u64).unwrap_or(1) {
+				let mut cloned = child.clone();
+				if let Some(obj) = cloned.as_object_mut() {
+					obj.insert("repeatCount".into(), json!(total_rep));
+				}
+				render_tree_lines(&cloned, indent + 1, out);
+			} else {
+				render_tree_lines(child, indent + 1, out);
+			}
+		}
+	}
+	if let Some(omitted) = node.get("omittedChildren").and_then(Value::as_u64).filter(|&n| n > 0) {
+		let child_pad = "  ".repeat(indent + 1);
+		let mut summary = String::new();
+		if let Some(map) = node.get("omittedSummary").and_then(Value::as_object) {
+			let mut pairs: Vec<(&str, u64)> = map
+				.iter()
+				.filter_map(|(k, v)| v.as_u64().map(|n| (k.as_str(), n)))
+				.collect();
+			pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+			let parts: Vec<String> = pairs.into_iter().take(5).map(|(k, n)| format!("{n} {k}")).collect();
+			if !parts.is_empty() {
+				summary = format!(" ({})", parts.join(", "));
+			}
+		}
+		out.push(format!("{child_pad}... +{omitted} more{summary}"));
 	}
 }
 
-fn compact_tree_response(val: Value) -> Value {
+pub(crate) fn compact_tree_response(val: Value) -> Value {
 	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
 		return Value::String(format_error_with_hints(&val));
 	}
@@ -1246,25 +1397,43 @@ fn compact_tree_response(val: Value) -> Value {
 		render_tree_lines(tree, 0, &mut lines);
 	}
 	if let Some(spawns) = val.get("spawnLocations").and_then(Value::as_array) {
-		lines.push(format!("# SpawnLocations ({})", spawns.len()));
-		for s in spawns {
-			let spath = s.get("path").and_then(Value::as_str).unwrap_or("?");
-			let pos = s.get("pos").and_then(format_vec3_compact).unwrap_or_default();
-			let size = s.get("size").and_then(format_vec3_compact).unwrap_or_default();
-			lines.push(format!("  {spath} @({pos}) [{size}]"));
+		let total = val
+			.get("spawnLocationsTotal")
+			.and_then(Value::as_u64)
+			.unwrap_or(spawns.len() as u64);
+		if total > 0 {
+			lines.push(format!("# SpawnLocations ({total})"));
+			for s in spawns.iter().take(12) {
+				let spath = s.get("path").and_then(Value::as_str).unwrap_or("?");
+				let pos = s.get("pos").and_then(format_vec3_compact).unwrap_or_default();
+				let size = s.get("size").and_then(format_vec3_compact).unwrap_or_default();
+				lines.push(format!("  {spath} @({pos}) [{size}]"));
+			}
+			if total > 12 {
+				lines.push(format!("  ... +{} more spawns", total - 12));
+			}
 		}
 	}
 	if let Some(prompts) = val.get("proximityPrompts").and_then(Value::as_array) {
-		lines.push(format!("# ProximityPrompts ({})", prompts.len()));
-		for p in prompts {
-			let ppath = p.get("path").and_then(Value::as_str).unwrap_or("?");
-			let action = p.get("actionText").and_then(Value::as_str).unwrap_or("");
-			let pos = p
-				.get("pos")
-				.and_then(format_vec3_compact)
-				.map(|s| format!(" @({s})"))
-				.unwrap_or_default();
-			lines.push(format!("  {ppath} \"{action}\"{pos}"));
+		let total = val
+			.get("proximityPromptsTotal")
+			.and_then(Value::as_u64)
+			.unwrap_or(prompts.len() as u64);
+		if total > 0 {
+			lines.push(format!("# ProximityPrompts ({total})"));
+			for p in prompts.iter().take(15) {
+				let ppath = p.get("path").and_then(Value::as_str).unwrap_or("?");
+				let action = p.get("actionText").and_then(Value::as_str).unwrap_or("");
+				let pos = p
+					.get("pos")
+					.and_then(format_vec3_compact)
+					.map(|s| format!(" @({s})"))
+					.unwrap_or_default();
+				lines.push(format!("  {ppath} \"{action}\"{pos}"));
+			}
+			if total > 15 {
+				lines.push(format!("  ... +{} more prompts", total - 15));
+			}
 		}
 	}
 	if let Some(lighting) = val.get("lighting") {
@@ -1403,13 +1572,13 @@ fn compact_logs_response(mut val: Value) -> Value {
 			if let Some(f) = file {
 				line.push_str(&format!(" -> {f}"));
 			}
-			lines.push(crate::core::truncate_log_line(&line, crate::core::MAX_LOG_LINE_CHARS));
+			lines.push(crate::core::truncate_log_line(&line, COMPACT_LOG_LINE_CHARS));
 			if let Some(ctx) = entry.get("context").and_then(Value::as_array) {
 				for c in ctx {
 					if let Some(s) = c.as_str() {
 						lines.push(crate::core::truncate_log_line(
 							&format!("    {s}"),
-							crate::core::MAX_LOG_LINE_CHARS,
+							COMPACT_LOG_LINE_CHARS,
 						));
 					}
 				}
@@ -1418,7 +1587,7 @@ fn compact_logs_response(mut val: Value) -> Value {
 				if !st.is_empty() {
 					lines.push(crate::core::truncate_log_line(
 						&format!("  stack: {st}"),
-						crate::core::MAX_LOG_LINE_CHARS,
+						COMPACT_LOG_LINE_CHARS,
 					));
 				}
 			}
@@ -2101,9 +2270,12 @@ fn compact_diagnose_response(val: Value) -> Value {
 						.map(|f| format!(" -> {f}"))
 						.unwrap_or_default();
 					let mult = if cnt > 1 { format!(" x{cnt}") } else { String::new() };
-					lines.push(format!("  [{lvl}{mult}] {msg}{file}"));
+					lines.push(crate::core::truncate_log_line(
+						&format!("  [{lvl}{mult}] {msg}{file}"),
+						350,
+					));
 					if let Some(st) = e.get("stack").and_then(Value::as_str) {
-						lines.push(format!("    stack: {st}"));
+						lines.push(crate::core::truncate_log_line(&format!("    stack: {st}"), 350));
 					}
 				}
 			}
@@ -2205,25 +2377,28 @@ fn compact_diagnose_response(val: Value) -> Value {
 		let total = r.get("total").and_then(Value::as_u64).unwrap_or(0);
 		let orph = r.get("orphanCount").and_then(Value::as_u64).unwrap_or(0);
 		lines.push(format!("remotes: total={total} orphans={orph}"));
-		if let Some(orphans) = r.get("orphans").and_then(Value::as_array) {
-			for o in orphans.iter().take(10) {
-				lines.push(format!(
-					"  [{}] {} [{}]",
-					o.get("reason").and_then(Value::as_str).unwrap_or("orphan"),
-					o.get("path").and_then(Value::as_str).unwrap_or("?"),
-					o.get("class").and_then(Value::as_str).unwrap_or("Remote")
-				));
+		if orph > 0 {
+			if let Some(orphans) = r.get("orphans").and_then(Value::as_array) {
+				for o in orphans.iter().take(10) {
+					lines.push(format!(
+						"  [{}] {} [{}]",
+						o.get("reason").and_then(Value::as_str).unwrap_or("orphan"),
+						o.get("path").and_then(Value::as_str).unwrap_or("?"),
+						o.get("class").and_then(Value::as_str).unwrap_or("Remote")
+					));
+				}
 			}
-		}
-		if let Some(items) = r.get("items").and_then(Value::as_array) {
-			for it in items.iter().take(20) {
-				lines.push(format!(
-					"  {} [{}] S={} C={}",
-					it.get("path").and_then(Value::as_str).unwrap_or("?"),
-					it.get("class").and_then(Value::as_str).unwrap_or("?"),
-					it.get("serverRefs").and_then(Value::as_u64).unwrap_or(0),
-					it.get("clientRefs").and_then(Value::as_u64).unwrap_or(0),
-				));
+		} else if scope == "remotes" {
+			if let Some(items) = r.get("items").and_then(Value::as_array) {
+				for it in items.iter().take(20) {
+					lines.push(format!(
+						"  {} [{}] S={} C={}",
+						it.get("path").and_then(Value::as_str).unwrap_or("?"),
+						it.get("class").and_then(Value::as_str).unwrap_or("?"),
+						it.get("serverRefs").and_then(Value::as_u64).unwrap_or(0),
+						it.get("clientRefs").and_then(Value::as_u64).unwrap_or(0),
+					));
+				}
 			}
 		}
 	}
@@ -2257,9 +2432,12 @@ fn compact_diagnose_response(val: Value) -> Value {
 					.and_then(Value::as_str)
 					.map(|f| format!(" -> {f}"))
 					.unwrap_or_default();
-				lines.push(format!("  [{role}:{lvl}] {msg}{file}"));
+				lines.push(crate::core::truncate_log_line(
+					&format!("  [{role}:{lvl}] {msg}{file}"),
+					350,
+				));
 				if let Some(st) = e.get("stack").and_then(Value::as_str) {
-					lines.push(format!("    stack: {st}"));
+					lines.push(crate::core::truncate_log_line(&format!("    stack: {st}"), 350));
 				}
 			}
 		}
@@ -2280,6 +2458,7 @@ fn compact_batch_response(val: Value) -> Value {
 		format!("# batch ({count} total, {failed} failed)")
 	}];
 	if let Some(results) = val.get("results").and_then(Value::as_array) {
+		let per_section_cap = (5800usize / results.len().max(1)).max(800);
 		for (idx, item) in results.iter().enumerate() {
 			let kind = item.get("kind").and_then(Value::as_str).unwrap_or("query");
 			let data = item.get("data").cloned().unwrap_or(Value::Null);
@@ -2291,14 +2470,599 @@ fn compact_batch_response(val: Value) -> Value {
 				"diagnose" => compact_diagnose_response(data),
 				_ => data,
 			};
-			let text = match rendered {
+			let raw_text = match rendered {
 				Value::String(s) => s,
 				other => serde_json::to_string(&other).unwrap_or_default(),
 			};
+			let text = enforce_mcp_char_budget(raw_text, per_section_cap, kind);
 			sections.push(format!("## [{idx}] {kind}\n{text}"));
 		}
 	}
 	Value::String(sections.join("\n"))
+}
+
+fn compact_smoke_play_response(val: &Value) -> Value {
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+	let dur = val.get("durationSec").and_then(Value::as_f64).unwrap_or(0.0);
+	let boot = val.get("bootTimeMs").and_then(Value::as_u64).unwrap_or(0);
+	let srv = val.get("serverConnected").and_then(Value::as_bool).unwrap_or(false);
+	let cli = val.get("clientConnected").and_then(Value::as_bool).unwrap_or(false);
+	let spawn = val.get("playerSpawned").and_then(Value::as_bool).unwrap_or(false);
+	let void_fall = val.get("fellToVoid").and_then(Value::as_bool).unwrap_or(false);
+	let srv_errs = val.get("serverErrors").and_then(Value::as_array);
+	let cli_errs = val.get("clientErrors").and_then(Value::as_array);
+	let asset_errs = val.get("assetErrors").and_then(Value::as_array);
+	let warns = val.get("warnings").and_then(Value::as_array);
+
+	let mut head = vec![
+		if ok { "OK smoke" } else { "ERR smoke" }.to_string(),
+		format!("{dur:.1}s(boot={boot}ms)"),
+		format!("srv={srv} cli={cli} spawn={spawn}"),
+	];
+	if void_fall {
+		head.push("VOID_FALL".into());
+	}
+	if let Some(pos) = val.get("playerPos").and_then(format_vec3_compact) {
+		head.push(format!("pos=({pos})"));
+	}
+	if let Some(hp) = val.get("humanoidHealth").and_then(Value::as_f64) {
+		head.push(format!("hp={hp:.0}"));
+	}
+	let e_srv = srv_errs.map_or(0, Vec::len);
+	let e_cli = cli_errs.map_or(0, Vec::len);
+	let e_ast = asset_errs.map_or(0, Vec::len);
+	let w_cnt = warns.map_or(0, Vec::len);
+	head.push(format!("err={e_srv}S/{e_cli}C/{e_ast}A warn={w_cnt}"));
+
+	let mut lines = vec![head.join(" | ")];
+	if let Some(reasons) = val.get("failureReasons").and_then(Value::as_array) {
+		for r in reasons.iter().take(8) {
+			if let Some(s) = r.as_str() {
+				lines.push(format!("FAIL: {s}"));
+			}
+		}
+	}
+	if let Some(err) = val.get("error").and_then(Value::as_str) {
+		lines.push(format!("error: {err}"));
+	}
+	for (label, list) in [("srvErr", srv_errs), ("cliErr", cli_errs), ("assetErr", asset_errs)] {
+		if let Some(arr) = list {
+			for e in arr.iter().take(8) {
+				let msg = e
+					.get("msg")
+					.or_else(|| e.get("message"))
+					.and_then(Value::as_str)
+					.unwrap_or("");
+				let cnt = e.get("count").and_then(Value::as_u64).unwrap_or(1);
+				let file = e
+					.get("file")
+					.and_then(Value::as_str)
+					.map(|f| format!(" -> {f}"))
+					.unwrap_or_default();
+				let mult = if cnt > 1 { format!(" x{cnt}") } else { String::new() };
+				lines.push(crate::core::truncate_log_line(
+					&format!("  [{label}{mult}] {msg}{file}"),
+					350,
+				));
+			}
+			if arr.len() > 8 {
+				lines.push(format!("  ... +{} more {label}", arr.len() - 8));
+			}
+		}
+	}
+	if let Some(arr) = warns {
+		for w in arr.iter().take(5) {
+			let msg = w
+				.get("msg")
+				.or_else(|| w.get("message"))
+				.and_then(Value::as_str)
+				.unwrap_or("");
+			let cnt = w.get("count").and_then(Value::as_u64).unwrap_or(1);
+			let mult = if cnt > 1 { format!(" x{cnt}") } else { String::new() };
+			lines.push(crate::core::truncate_log_line(&format!("  [warn{mult}] {msg}"), 300));
+		}
+		if arr.len() > 5 {
+			lines.push(format!("  ... +{} more warns", arr.len() - 5));
+		}
+	}
+	if let Some(ui) = val.get("uiCheck") {
+		let ui_ok = ui.get("ok").and_then(Value::as_bool).unwrap_or(true);
+		let issues = ui.get("issues").and_then(Value::as_array);
+		let icnt = issues.map_or(0, Vec::len);
+		lines.push(format!("uiCheck: ok={ui_ok} issues={icnt}"));
+		if let Some(arr) = issues {
+			for it in arr.iter().take(10) {
+				let kind = it.get("kind").and_then(Value::as_str).unwrap_or("ui");
+				let path = it.get("path").and_then(Value::as_str).unwrap_or("?");
+				let detail = it.get("detail").and_then(Value::as_str).unwrap_or("");
+				lines.push(format!("  [{kind}] {path} | {detail}"));
+			}
+			if arr.len() > 10 {
+				lines.push(format!("  ... +{} more ui issues", arr.len() - 10));
+			}
+		}
+	}
+	for (label, key) in [
+		("trigger", "triggerResult"),
+		("clientProbe", "clientProbe"),
+		("serverProbe", "serverProbe"),
+	] {
+		if let Some(p) = val.get(key) {
+			let p_ok = p.get("ok").and_then(Value::as_bool).unwrap_or(false);
+			let p_res = p
+				.get("result")
+				.map(|r| serde_json::to_string(r).unwrap_or_default())
+				.or_else(|| p.get("error").and_then(Value::as_str).map(str::to_owned))
+				.unwrap_or_default();
+			lines.push(crate::core::truncate_log_line(
+				&format!("{label}: ok={p_ok} {p_res}"),
+				350,
+			));
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_ship_response(val: Value) -> Value {
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+	let verdict = val
+		.get("verdict")
+		.and_then(Value::as_str)
+		.unwrap_or(if ok { "PASS" } else { "FAIL" });
+	let stage = val.get("stage").and_then(Value::as_str).unwrap_or("done");
+	let ms = val.get("totalDurationMs").and_then(Value::as_u64).unwrap_or(0);
+	let mut head = vec![format!("{verdict} ship stage={stage} ({ms}ms)")];
+
+	if let Some(chk) = val.get("check") {
+		let ic = chk.get("issueCount").and_then(Value::as_u64).unwrap_or(0);
+		let tc_traps = chk.get("trapCount").and_then(Value::as_u64).unwrap_or(0);
+		let mut s = format!("check:err={ic},traps={tc_traps}");
+		if let Some(tc) = chk.get("typecheck") {
+			let te = tc.get("errorCount").and_then(Value::as_u64).unwrap_or(0);
+			let tw = tc.get("warningCount").and_then(Value::as_u64).unwrap_or(0);
+			s.push_str(&format!(",tc={te}E/{tw}W"));
+		}
+		head.push(s);
+	}
+	if let Some(p) = val.get("push") {
+		let a = p.get("additions").and_then(Value::as_u64).unwrap_or(0);
+		let u = p.get("updates").and_then(Value::as_u64).unwrap_or(0);
+		let r = p.get("removals").and_then(Value::as_u64).unwrap_or(0);
+		head.push(format!("push:+{a}~{u}-{r}"));
+	}
+	if let Some(sm) = val.get("smoke") {
+		if sm.get("skipped").and_then(Value::as_bool) == Some(true) {
+			head.push("smoke:skipped".into());
+		} else {
+			let sm_ok = sm.get("ok").and_then(Value::as_bool).unwrap_or(false);
+			let spawn = sm.get("playerSpawned").and_then(Value::as_bool).unwrap_or(false);
+			head.push(format!("smoke:ok={sm_ok},spawn={spawn}"));
+		}
+	}
+
+	let mut lines = vec![head.join(" | ")];
+	if let Some(reasons) = val.get("failureReasons").and_then(Value::as_array) {
+		for r in reasons.iter().take(8) {
+			if let Some(s) = r.as_str() {
+				lines.push(format!("FAIL: {s}"));
+			}
+		}
+	}
+	if let Some(chk) = val.get("check") {
+		if let Some(issues) = chk.get("issues").and_then(Value::as_array) {
+			for i in issues.iter().take(10) {
+				lines.push(format!(
+					"  E {}:{} {}",
+					i.get("file").and_then(Value::as_str).unwrap_or("?"),
+					i.get("line").and_then(Value::as_u64).unwrap_or(0),
+					i.get("message").and_then(Value::as_str).unwrap_or("")
+				));
+			}
+			if issues.len() > 10 {
+				lines.push(format!("  ... +{} more check issues", issues.len() - 10));
+			}
+		}
+		if let Some(traps) = chk.get("traps").and_then(Value::as_array) {
+			let limit = if ok { 5 } else { 10 };
+			for t in traps.iter().take(limit) {
+				lines.push(format!(
+					"  T {}:{} [{}] {}",
+					t.get("file").and_then(Value::as_str).unwrap_or("?"),
+					t.get("line").and_then(Value::as_u64).unwrap_or(0),
+					t.get("rule").and_then(Value::as_str).unwrap_or("trap"),
+					t.get("message").and_then(Value::as_str).unwrap_or("")
+				));
+			}
+			if traps.len() > limit {
+				lines.push(format!("  ... +{} more traps", traps.len() - limit));
+			}
+		}
+		if let Some(diags) = chk
+			.get("typecheck")
+			.and_then(|tc| tc.get("diagnostics"))
+			.and_then(Value::as_array)
+		{
+			for d in diags.iter().take(10) {
+				let tag = if d.get("severity").and_then(Value::as_str) == Some("error") {
+					"TE"
+				} else {
+					"TW"
+				};
+				lines.push(format!(
+					"  {tag} {}:{} [{}] {}",
+					d.get("file").and_then(Value::as_str).unwrap_or("?"),
+					d.get("line").and_then(Value::as_u64).unwrap_or(0),
+					d.get("code").and_then(Value::as_str).unwrap_or("tc"),
+					d.get("message").and_then(Value::as_str).unwrap_or("")
+				));
+			}
+			if diags.len() > 10 {
+				lines.push(format!("  ... +{} more typecheck diagnostics", diags.len() - 10));
+			}
+		}
+	}
+	if let Some(p) = val.get("push") {
+		if let Some(errs) = p.get("compileErrors").and_then(Value::as_array) {
+			for e in errs.iter().take(8) {
+				lines.push(format!(
+					"  compile: {}:{} {}",
+					e.get("file").and_then(Value::as_str).unwrap_or("?"),
+					e.get("line").and_then(Value::as_u64).unwrap_or(0),
+					e.get("msg").and_then(Value::as_str).unwrap_or("")
+				));
+			}
+		}
+		if let Some(mism) = p.get("mismatched").and_then(Value::as_array) {
+			for m in mism.iter().take(8) {
+				lines.push(format!(
+					"  mismatch: {}",
+					m.get("file").and_then(Value::as_str).unwrap_or("?")
+				));
+			}
+		}
+	}
+	if let Some(a) = val.get("assets") {
+		if a.get("clean").and_then(Value::as_bool) != Some(true) {
+			if let Value::String(s) = compact_resolve_assets_response(a.clone()) {
+				lines.push(s);
+			}
+		}
+	}
+	if let Some(sm) = val.get("smoke") {
+		if sm.get("skipped").and_then(Value::as_bool) != Some(true) {
+			if let Value::String(s) = compact_smoke_play_response(sm) {
+				// Skip redundant first line if PASS and no smoke details beyond header
+				let sm_lines: Vec<&str> = s.lines().collect();
+				if !ok || sm_lines.len() > 1 {
+					lines.push(s);
+				}
+			}
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_install_mesh_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let installed = val.get("installedCount").and_then(Value::as_u64).unwrap_or(0);
+	let skipped = val.get("skippedCount").and_then(Value::as_u64).unwrap_or(0);
+	let parent = val.get("parent").and_then(Value::as_str).unwrap_or("Workspace");
+	let mesh = val.get("meshId").and_then(Value::as_str).unwrap_or("?");
+	let snap = val.get("snapToGround").and_then(Value::as_bool).unwrap_or(false);
+	let mut lines = vec![format!(
+		"OK install-mesh installed={installed} skipped={skipped} snap={snap} parent={parent} mesh={mesh}"
+	)];
+	if let Some(arr) = val.get("instances").and_then(Value::as_array) {
+		for inst in arr.iter().take(5) {
+			let name = inst.get("name").and_then(Value::as_str).unwrap_or("?");
+			let pos = inst
+				.get("position")
+				.and_then(format_vec3_compact)
+				.map(|p| format!(" @({p})"))
+				.unwrap_or_default();
+			let size = inst
+				.get("size")
+				.and_then(format_vec3_compact)
+				.map(|s| format!(" [{s}]"))
+				.unwrap_or_default();
+			let mat = inst
+				.get("groundMaterial")
+				.and_then(Value::as_str)
+				.map(|m| format!(" on={m}"))
+				.unwrap_or_default();
+			lines.push(format!("  + {name}{pos}{size}{mat}"));
+		}
+		if arr.len() > 5 {
+			lines.push(format!("  ... +{} more instances", arr.len() - 5));
+		}
+	}
+	if let Some(arr) = val.get("skipped").and_then(Value::as_array) {
+		for sk in arr.iter().take(5) {
+			let reason = sk.get("reason").and_then(Value::as_str).unwrap_or("skipped");
+			let idx = sk.get("index").and_then(Value::as_u64).unwrap_or(0);
+			lines.push(format!("  skip #{idx}: {reason}"));
+		}
+		if skipped as usize > arr.len().min(5) {
+			lines.push(format!("  ... +{} more skipped", skipped as usize - arr.len().min(5)));
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_raycast_audit_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let total = val.get("totalRays").and_then(Value::as_u64).unwrap_or(0);
+	let hits = val.get("hitCount").and_then(Value::as_u64).unwrap_or(0);
+	let misses = val.get("missCount").and_then(Value::as_u64).unwrap_or(0);
+	let ratio = val.get("hitRatio").and_then(Value::as_f64).unwrap_or(0.0);
+	let min_y = val
+		.get("minHitY")
+		.and_then(Value::as_f64)
+		.map(|v| format!("{v:.1}"))
+		.unwrap_or_else(|| "-".into());
+	let max_y = val
+		.get("maxHitY")
+		.and_then(Value::as_f64)
+		.map(|v| format!("{v:.1}"))
+		.unwrap_or_else(|| "-".into());
+	let avg_y = val
+		.get("avgHitY")
+		.and_then(Value::as_f64)
+		.map(|v| format!("{v:.1}"))
+		.unwrap_or_else(|| "-".into());
+	let mut lines = vec![format!(
+		"OK raycast rays={total} hit={hits} miss={misses} ({:.0}%) Y=[{min_y}..{max_y} avg={avg_y}]",
+		ratio * 100.0
+	)];
+	if let Some(top) = val.get("topHits").and_then(Value::as_array) {
+		for h in top.iter().take(8) {
+			let p = h.get("path").and_then(Value::as_str).unwrap_or("?");
+			let mat = h.get("material").and_then(Value::as_str).unwrap_or("?");
+			let c = h.get("count").and_then(Value::as_u64).unwrap_or(0);
+			lines.push(format!("  hit x{c} {p} [{mat}]"));
+		}
+		if top.len() > 8 {
+			lines.push(format!("  ... +{} more surfaces", top.len() - 8));
+		}
+	}
+	if let Some(holes) = val.get("holes").and_then(Value::as_array) {
+		if !holes.is_empty() {
+			let coords: Vec<String> = holes
+				.iter()
+				.take(8)
+				.map(|h| {
+					let x = h.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+					let z = h.get("z").and_then(Value::as_f64).unwrap_or(0.0);
+					format!("({x:.0},{z:.0})")
+				})
+				.collect();
+			let extra = if holes.len() > 8 {
+				format!(" +{} more", holes.len() - 8)
+			} else {
+				String::new()
+			};
+			lines.push(format!("  holes({}): {}{extra}", holes.len(), coords.join(", ")));
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_aabb_overlap_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let path = val.get("path").and_then(Value::as_str).unwrap_or("Workspace");
+	let checked = val.get("checkedCount").and_then(Value::as_u64).unwrap_or(0);
+	let count = val.get("overlapCount").and_then(Value::as_u64).unwrap_or(0);
+	let trunc = if val.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+		" truncated"
+	} else {
+		""
+	};
+	let mut lines = vec![format!(
+		"{} overlap path={path} checked={checked} overlaps={count}{trunc}",
+		if count == 0 { "OK" } else { "WARN" }
+	)];
+	if let Some(pairs) = val.get("overlaps").and_then(Value::as_array) {
+		for p in pairs.iter().take(15) {
+			let a = p.get("a").and_then(Value::as_str).unwrap_or("?");
+			let b = p.get("b").and_then(Value::as_str).unwrap_or("?");
+			let depth = p
+				.get("minPenetration")
+				.or_else(|| p.get("depth"))
+				.and_then(Value::as_f64)
+				.unwrap_or(0.0);
+			let vol = p.get("overlapVolume").and_then(Value::as_f64).unwrap_or(0.0);
+			lines.push(format!("  {a} <-> {b} depth={depth:.2} vol={vol:.1}"));
+		}
+		if pairs.len() > 15 {
+			lines.push(format!("  ... +{} more pairs", pairs.len() - 15));
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_apply_lighting_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let preset = val.get("preset").and_then(Value::as_str).unwrap_or("custom");
+	let applied: Vec<&str> = val
+		.get("applied")
+		.and_then(Value::as_array)
+		.map(|a| a.iter().filter_map(Value::as_str).collect())
+		.unwrap_or_default();
+	let mut head = format!("OK lighting preset={preset} applied=[{}]", applied.join(","));
+	if let Some(l) = val.get("lighting") {
+		let ct = l.get("clockTime").and_then(Value::as_f64).unwrap_or(0.0);
+		let br = l.get("brightness").and_then(Value::as_f64).unwrap_or(0.0);
+		let tech = l.get("technology").and_then(Value::as_str).unwrap_or("?");
+		head.push_str(&format!(" | clock={ct:.1} bright={br:.2} tech={tech}"));
+	}
+	let mut lines = vec![head];
+	if let Some(warns) = val.get("warnings").and_then(Value::as_array) {
+		for w in warns.iter().take(5) {
+			if let Some(s) = w.as_str() {
+				lines.push(format!("  warn: {s}"));
+			}
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_terrain_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let kind = val.get("kind").and_then(Value::as_str).unwrap_or("terrain");
+	let len = val.get("totalLength").and_then(Value::as_f64).unwrap_or(0.0);
+	let w = val.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+	let d = val.get("depth").and_then(Value::as_f64).unwrap_or(0.0);
+	let c_mod = val.get("chunksModified").and_then(Value::as_u64).unwrap_or(0);
+	let c_tot = val.get("chunksProcessed").and_then(Value::as_u64).unwrap_or(0);
+	let vox = val.get("voxelsModified").and_then(Value::as_u64).unwrap_or(0);
+	let mat = val
+		.get("material")
+		.or_else(|| val.get("bankMaterial"))
+		.and_then(Value::as_str)
+		.map(|m| format!(" mat={m}"))
+		.unwrap_or_default();
+	Value::String(format!(
+		"OK terrain({kind}) len={len:.1} w={w:.1} d={d:.1} chunks={c_mod}/{c_tot} voxels={vox}{mat}"
+	))
+}
+
+fn compact_snapshot_response(action: &str, val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(true) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	if action.eq_ignore_ascii_case("list") {
+		let snaps = val.get("snapshots").and_then(Value::as_array);
+		let count = snaps.map_or(0, Vec::len);
+		if count == 0 {
+			return Value::String("snapshots: 0".into());
+		}
+		let mut lines = vec![format!("# snapshots ({count})")];
+		if let Some(arr) = snaps {
+			for s in arr.iter().take(20) {
+				let name = s.get("name").and_then(Value::as_str).unwrap_or("?");
+				let created = s.get("createdAt").and_then(Value::as_str).unwrap_or("");
+				let cnt = s
+					.get("pathCount")
+					.or_else(|| s.get("count"))
+					.and_then(Value::as_u64)
+					.unwrap_or(0);
+				lines.push(format!("  {name} | {cnt} paths | {created}"));
+			}
+			if arr.len() > 20 {
+				lines.push(format!("  ... +{} more snapshots", arr.len() - 20));
+			}
+		}
+		return Value::String(lines.join("\n"));
+	}
+	let name = val.get("name").and_then(Value::as_str).unwrap_or("?");
+	let captured = val
+		.get("capturedCount")
+		.or_else(|| val.get("restoredCount"))
+		.or_else(|| val.get("count"))
+		.and_then(Value::as_u64)
+		.unwrap_or(0);
+	let skipped = val.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+	let mut lines = vec![format!(
+		"OK snapshot({action}) name={name} items={captured} skipped={skipped}"
+	)];
+	if let Some(reasons) = val.get("skipReasons").and_then(Value::as_object) {
+		let pairs: Vec<String> = reasons
+			.iter()
+			.take(5)
+			.map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?")))
+			.collect();
+		if !pairs.is_empty() {
+			lines.push(format!("  skipReasons: {}", pairs.join(" | ")));
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_import_rbxmx_response(val: Value) -> Value {
+	if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let imported_arr = val.get("imported").and_then(Value::as_array);
+	let count = val
+		.get("importedCount")
+		.and_then(Value::as_u64)
+		.unwrap_or_else(|| imported_arr.map_or(1, Vec::len) as u64);
+	let failed = val.get("failedCount").and_then(Value::as_u64).unwrap_or(0);
+	let parent = val.get("parent").and_then(Value::as_str).unwrap_or("?");
+	let mut lines = vec![format!(
+		"OK import-rbxmx imported={count} failed={failed} parent={parent}"
+	)];
+	if let Some(arr) = imported_arr {
+		let names: Vec<&str> = arr
+			.iter()
+			.take(10)
+			.filter_map(|v| {
+				v.get("name")
+					.or_else(|| v.get("path"))
+					.and_then(Value::as_str)
+					.or_else(|| v.as_str())
+			})
+			.collect();
+		if !names.is_empty() {
+			let extra = if arr.len() > 10 {
+				format!(" (+{} more)", arr.len() - 10)
+			} else {
+				String::new()
+			};
+			lines.push(format!("  items: {}{extra}", names.join(", ")));
+		}
+	}
+	Value::String(lines.join("\n"))
+}
+
+fn compact_simple_ok_response(label: &str, val: Value) -> Value {
+	let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
+	if !ok {
+		return Value::String(format_error_with_hints(&val));
+	}
+	let mut parts = vec![format!("OK {label}")];
+	for (key, tag) in [
+		("project", "proj"),
+		("dir", "dir"),
+		("file", "file"),
+		("output", "out"),
+		("parent", "parent"),
+		("instancePath", "inst"),
+		("path", "path"),
+		("direction", "dir"),
+		("decision", "decision"),
+		("port", "port"),
+		("placeId", "place"),
+		("gameId", "game"),
+		("scriptCount", "scripts"),
+		("pulledScripts", "scripts"),
+		("studioConnected", "connected"),
+		("switched", "switched"),
+		("reused", "reused"),
+	] {
+		if let Some(v) = val.get(key) {
+			if !v.is_null() {
+				let s = match v {
+					Value::String(st) if !st.is_empty() => st.clone(),
+					Value::Bool(b) => b.to_string(),
+					Value::Number(n) => n.to_string(),
+					_ => continue,
+				};
+				parts.push(format!("{tag}={s}"));
+			}
+		}
+	}
+	Value::String(parts.join(" | "))
 }
 
 fn post_daemon_json(
@@ -2308,12 +3072,19 @@ fn post_daemon_json(
 	timeout_ms: u64,
 ) -> Result<Value> {
 	let client = client_util::shared_client();
-	let resp = client_util::with_headers_timeout(
+	let resp = match client_util::with_headers_timeout(
 		client.post(format!("{}/{endpoint}", target.address)).json(body),
 		target,
 		timeout_ms + 5000,
 	)
-	.send()?;
+	.send()
+	{
+		Ok(r) => r,
+		Err(err) => {
+			invalidate_target_cache();
+			return Err(err.into());
+		}
+	};
 	let text = resp.text()?;
 	Ok(serde_json::from_str(&text).unwrap_or_else(|_| {
 		json!({
@@ -2554,7 +3325,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				opt_timeout_ms(args, 20),
 			)?;
 			let summary_only = opt_bool(args, "summaryOnly").unwrap_or(false);
-			let max_items = opt_usize(args, "maxItems").unwrap_or(50).clamp(1, 500);
+			let max_items = opt_usize(args, "maxItems").unwrap_or(30).clamp(1, 300);
 			let ok = raw["ok"].as_bool().unwrap_or(false);
 			let val = if opt_bool(args, "compact").unwrap_or(true) {
 				compact_diff_text(raw, summary_only, max_items)
@@ -2567,7 +3338,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let file = opt_str(args, "file").ok_or_else(|| anyhow::anyhow!("Missing required argument 'file'"))?;
 			let file_path = resolve_mcp_path_in_context(Path::new(&file), project.as_deref(), false);
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			let val = sync_file::run_sync_file(
+			let raw = sync_file::run_sync_file(
 				&target,
 				file_path,
 				opt_str(args, "direction").as_deref().unwrap_or("push"),
@@ -2576,7 +3347,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				opt_bool(args, "validate").unwrap_or(true),
 				opt_timeout_ms(args, 15),
 			)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_simple_ok_response("sync-file", raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_sync_files" => {
@@ -2644,8 +3420,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				opt_bool(args, "rollback").unwrap_or(false),
 			)?;
 			let ok = res.ok;
-			let max_logs = opt_usize(args, "maxLogs").unwrap_or(50).clamp(1, 250);
-			let max_chars = opt_usize(args, "maxChars").unwrap_or(8000).clamp(256, 64_000);
+			let max_logs = opt_usize(args, "maxLogs").unwrap_or(25).clamp(1, 250);
+			let max_chars = opt_usize(args, "maxChars").unwrap_or(4000).clamp(256, 32_000);
 			let capped = cap_exec_response(serde_json::to_value(res)?, max_logs, max_chars);
 			let val = if opt_bool(args, "compact").unwrap_or(true) {
 				compact_exec_response(capped)
@@ -2707,7 +3483,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 		"polaris_project_map" => {
 			let scripts_only = opt_bool(args, "scriptsOnly").unwrap_or(true);
 			let filter = opt_str(args, "filter");
-			let max_entries = opt_usize(args, "maxEntries").unwrap_or(200).clamp(1, 1000);
+			let max_entries = opt_usize(args, "maxEntries").unwrap_or(60).clamp(1, 500);
 			let compact = opt_bool(args, "compact").unwrap_or(true);
 			let project_path = client_util::resolve_optional_project(project.clone());
 
@@ -2752,7 +3528,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				"path": opt_str(args, "path").unwrap_or_else(|| String::from("game")),
 				"depth": opt_usize(args, "depth").unwrap_or(2).clamp(0, 6),
 				"classFilter": opt_str_list(args, "classFilter"),
-				"maxNodes": opt_usize(args, "maxNodes").unwrap_or(120).clamp(1, 500),
+				"maxNodes": opt_usize(args, "maxNodes").unwrap_or(60).clamp(1, 250),
+				"maxChildren": opt_usize(args, "maxChildren").unwrap_or(24).clamp(4, 100),
 				"scriptsOnly": opt_bool(args, "scriptsOnly").unwrap_or(false),
 				"bounds": bounds,
 				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
@@ -2760,8 +3537,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			});
 			let raw = post_daemon_json(&target, "tree", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
-			// When `bounds: true`, return native JSON by default unless compact is explicitly requested.
-			let use_compact = opt_bool(args, "compact").unwrap_or(!bounds);
+			// Always return compact plain text by default (including bounds=true); pass compact=false for raw JSON.
+			let use_compact = opt_bool(args, "compact").unwrap_or(true);
 			let val = if use_compact { compact_tree_response(raw) } else { raw };
 			Ok((val, !ok))
 		}
@@ -2800,7 +3577,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let timeout_ms = opt_timeout_ms(args, 10);
 			let body = json!({
 				"level": opt_str(args, "level").unwrap_or_else(|| String::from("warn")),
-				"limit": opt_usize(args, "limit").unwrap_or(30).clamp(1, 200),
+				"limit": opt_usize(args, "limit").unwrap_or(25).clamp(1, 200),
 				"contains": opt_str(args, "contains"),
 				"clear": opt_bool(args, "clear").unwrap_or(false),
 				"mode": opt_str(args, "mode").unwrap_or_else(|| String::from("edit")),
@@ -2991,7 +3768,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			}
 			let raw = post_daemon_json(&target, "install-mesh", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
-			Ok((raw, !ok))
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_install_mesh_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		"polaris_raycast_audit" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
@@ -3022,7 +3804,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			}
 			let raw = post_daemon_json(&target, "raycast-audit", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
-			Ok((raw, !ok))
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_raycast_audit_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		"polaris_aabb_overlap" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
@@ -3040,7 +3827,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			}
 			let raw = post_daemon_json(&target, "aabb-overlap", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
-			Ok((raw, !ok))
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_aabb_overlap_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		"polaris_apply_lighting" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
@@ -3067,7 +3859,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			}
 			let raw = post_daemon_json(&target, "apply-lighting", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
-			Ok((raw, !ok))
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_apply_lighting_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		"polaris_terrain_river" => {
 			let points = args
@@ -3105,7 +3902,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			}
 			let raw = post_daemon_json(&target, "terrain-river", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
-			Ok((raw, !ok))
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_terrain_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		"polaris_terrain_path" => {
 			let points = args
@@ -3140,7 +3942,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			}
 			let raw = post_daemon_json(&target, "terrain-path", &body, timeout_ms)?;
 			let ok = raw["ok"].as_bool().unwrap_or(false);
-			Ok((raw, !ok))
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_terrain_response(raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		"polaris_diagnose" => {
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
@@ -3185,9 +3992,15 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			Ok((val, !ok))
 		}
 		"polaris_consent" => {
+			invalidate_target_cache();
 			let target = resolve_target_or_autostart(project, session, host, port, false, default_project)?;
 			let decision = opt_str(args, "decision");
-			let val = consent::run_consent(&target, decision.as_deref())?;
+			let raw = consent::run_consent(&target, decision.as_deref())?;
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_simple_ok_response("consent", raw)
+			} else {
+				raw
+			};
 			Ok((val, false))
 		}
 		"polaris_pull_instance" => {
@@ -3197,8 +4010,13 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				opt_str(args, "output").ok_or_else(|| anyhow::anyhow!("Missing required argument 'output'"))?;
 			let output_path = resolve_mcp_path_in_context(Path::new(&output), project.as_deref(), true);
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			let val = pull_instance::run_pull_instance(&target, &instance_path, output_path, opt_timeout_ms(args, 30))?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let raw = pull_instance::run_pull_instance(&target, &instance_path, output_path, opt_timeout_ms(args, 30))?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_simple_ok_response("pull-instance", raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_push_instance" => {
@@ -3209,9 +4027,14 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let replace = opt_bool(args, "replace").unwrap_or(true);
 			let name = opt_str(args, "name");
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			let val =
+			let raw =
 				push_instance::run_push_instance(&target, file_path, &parent, replace, name, opt_timeout_ms(args, 30))?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_simple_ok_response("push-instance", raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_save" => {
@@ -3242,8 +4065,13 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				trigger_mode: opt_str(args, "triggerMode").unwrap_or_else(|| String::from("client")),
 				trigger_wait_sec: args.get("triggerWait").and_then(Value::as_f64).unwrap_or(0.5),
 			};
-			let val = smoke_play::run_smoke_play(&target, &opts)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let raw = smoke_play::run_smoke_play(&target, &opts)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_smoke_play_response(&raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_ship" => {
@@ -3279,8 +4107,13 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				require_player: opt_bool(args, "requirePlayer").unwrap_or(true),
 				skip_smoke: opt_bool(args, "skipSmoke").unwrap_or(false),
 			};
-			let val = ship::run_ship(&target, &opts)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let raw = ship::run_ship(&target, &opts)?;
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_ship_response(raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_snapshot" => {
@@ -3290,9 +4123,15 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let resolved_proj =
 				client_util::resolve_optional_project(project.clone().or_else(|| default_project.clone()));
 			let snap_root = snapshot::resolve_snapshots_root(dir, resolved_proj.as_deref())?;
+			let use_compact = opt_bool(args, "compact").unwrap_or(true);
 			match action.to_ascii_lowercase().as_str() {
 				"list" => {
-					let val = snapshot::run_snapshot_list(&snap_root)?;
+					let raw = snapshot::run_snapshot_list(&snap_root)?;
+					let val = if use_compact {
+						compact_snapshot_response("list", raw)
+					} else {
+						raw
+					};
 					Ok((val, false))
 				}
 				"create" => {
@@ -3301,8 +4140,13 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 					let name = opt_str(args, "name");
 					let paths = opt_str_list(args, "paths").unwrap_or_default();
 					let include = opt_str_list(args, "include").unwrap_or_default();
-					let val = snapshot::run_snapshot_create_with_include(&target, name, paths, include, &snap_root)?;
-					let ok = val["ok"].as_bool().unwrap_or(false);
+					let raw = snapshot::run_snapshot_create_with_include(&target, name, paths, include, &snap_root)?;
+					let ok = raw["ok"].as_bool().unwrap_or(false);
+					let val = if use_compact {
+						compact_snapshot_response("create", raw)
+					} else {
+						raw
+					};
 					Ok((val, !ok))
 				}
 				"restore" => {
@@ -3313,16 +4157,22 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 					let replace = opt_bool(args, "replace").unwrap_or(true);
 					let target =
 						resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-					let val = snapshot::run_snapshot_restore(&target, &selector, &paths, replace, &snap_root)?;
-					let ok = val["ok"].as_bool().unwrap_or(false);
+					let raw = snapshot::run_snapshot_restore(&target, &selector, &paths, replace, &snap_root)?;
+					let ok = raw["ok"].as_bool().unwrap_or(false);
+					let val = if use_compact {
+						compact_snapshot_response("restore", raw)
+					} else {
+						raw
+					};
 					Ok((val, !ok))
 				}
 				other => anyhow::bail!("Invalid polaris_snapshot action '{other}'. Expected: create, restore, list"),
 			}
 		}
 		"polaris_bind" => {
+			invalidate_target_cache();
 			let target_proj = project.or_else(|| default_project.clone());
-			let val = bind::run_bind(
+			let raw = bind::run_bind(
 				target_proj,
 				opt_u64(args, "placeId"),
 				opt_u64(args, "gameId"),
@@ -3332,14 +4182,20 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				host,
 				port,
 			)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_simple_ok_response("bind", raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_bootstrap" => {
+			invalidate_target_cache();
 			let raw_dir = opt_str(args, "dir").ok_or_else(|| anyhow::anyhow!("Missing required argument 'dir'"))?;
 			let target = resolve_target_or_autostart(None, session, host, port, auto_start, default_project)?;
 			let dir = resolve_mcp_path_in_context(Path::new(&raw_dir), None, true);
-			let val = bootstrap::run_bootstrap(
+			let raw = bootstrap::run_bootstrap(
 				&target,
 				&dir,
 				opt_str(args, "name").as_deref(),
@@ -3347,7 +4203,12 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				opt_bool(args, "pullScripts").unwrap_or(true),
 				opt_timeout_ms(args, 90),
 			)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_simple_ok_response("bootstrap", raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_import_rbxmx" => {
@@ -3359,7 +4220,7 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let proj_hint = project.clone();
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let source = resolve_mcp_path_in_context(Path::new(&raw_source), proj_hint.as_deref(), false);
-			let val = import_rbxmx::run_import_rbxmx(
+			let raw = import_rbxmx::run_import_rbxmx(
 				&target,
 				&source,
 				&parent,
@@ -3369,13 +4230,19 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				opt_str(args, "name"),
 				opt_timeout_ms(args, 30),
 			)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_import_rbxmx_response(raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_switch_project" => {
+			invalidate_target_cache();
 			let raw_project =
 				opt_str(args, "project").ok_or_else(|| anyhow::anyhow!("Missing required argument 'project'"))?;
-			let val = switch_project(
+			let raw = switch_project(
 				resolve_mcp_path(Path::new(&raw_project)),
 				host,
 				port,
@@ -3390,10 +4257,16 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				opt_timeout_ms(args, 8),
 				default_project,
 			)?;
-			let ok = val["ok"].as_bool().unwrap_or(false);
+			let ok = raw["ok"].as_bool().unwrap_or(false);
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_simple_ok_response("switch-project", raw)
+			} else {
+				raw
+			};
 			Ok((val, !ok))
 		}
 		"polaris_set_port" => {
+			invalidate_target_cache();
 			let target_port = port.ok_or_else(|| anyhow::anyhow!("Missing required argument 'port'"))?;
 			let target_host = host.unwrap_or_else(|| String::from("localhost"));
 			let place_ids = opt_u64(args, "placeId").into_iter().collect();
@@ -3418,7 +4291,13 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				wait_ms,
 			)?;
 			let ok = report.ok;
-			Ok((serde_json::to_value(report)?, !ok))
+			let raw = serde_json::to_value(report)?;
+			let val = if opt_bool(args, "compact").unwrap_or(true) {
+				compact_simple_ok_response("set-port", raw)
+			} else {
+				raw
+			};
+			Ok((val, !ok))
 		}
 		unknown => anyhow::bail!("Unknown Polaris MCP tool: {unknown}"),
 	}
@@ -3703,718 +4582,10 @@ fn switch_project(
 }
 
 pub fn tool_definitions() -> Value {
-	json!([
-		{
-			"name": "polaris_status",
-			"description": "Check Studio connection, placeId match, mode, Team Create, consent prompt and Luau errors (auto-detects `games/` workspace with `--scripts-only` by default when autoStart=true, or falls back to live bridge).",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"project": { "type": "string" },
-					"workspace": { "type": "string" },
-					"scriptsOnly": { "type": "boolean", "default": true },
-					"session": { "type": "string" },
-					"host": { "type": "string" },
-					"port": { "type": "integer" },
-					"autoStart": { "type": "boolean", "default": true },
-					"compact": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_diagnose",
-			"description": "1-shot Studio diagnostic audit (health, syntax/lint, UI QA, perf, remotes, physics, Studio/Playtest errors) in a single compact call. Works even without default.project.json.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"scope": { "type": "string", "enum": ["all", "health", "playtest", "ui", "perf", "remotes", "physics"], "default": "all" },
-					"path": { "type": "string" },
-					"maxIssues": { "type": "integer", "default": 25 },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"compact": { "type": "boolean", "default": true },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 20 }
-				}
-			}
-		},
-		{
-			"name": "polaris_batch",
-			"description": "Run 1-10 Studio read queries (tree, inspect, logs, search, diagnose) concurrently in a single MCP round-trip.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["queries"],
-				"properties": {
-					"queries": { "type": "array", "items": { "type": "object" } },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"compact": { "type": "boolean", "default": true },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 20 }
-				}
-			}
-		},
-		{
-			"name": "polaris_list",
-			"description": "List live Polaris daemons, ports, PIDs and connected Studio sessions.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"includeDead": { "type": "boolean", "default": false },
-					"compact": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_push",
-			"description": "Push local changes to Studio with loadstring check, SHA-256 verify, Playtest guard, and recent Studio errors.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"project": { "type": "string" },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"scriptsOnly": { "type": "boolean" },
-					"dryRun": { "type": "boolean" },
-					"validate": { "type": "boolean", "default": true },
-					"verifyScope": { "type": "string", "enum": ["auto", "changed", "all", "none"], "default": "auto" },
-					"force": { "type": "boolean" },
-					"compact": { "type": "boolean", "default": true },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 15 }
-				}
-			}
-		},
-		{
-			"name": "polaris_pull",
-			"description": "Pull changes from Studio back to local disk.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"project": { "type": "string" },
-					"scriptsOnly": { "type": "boolean" },
-					"dryRun": { "type": "boolean" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 20 }
-				}
-			}
-		},
-		{
-			"name": "polaris_diff",
-			"description": "Show live disk vs Studio differences plus visual drift/summary for StarterGui (DisplayOrder), Lighting, and SurfaceAppearance.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"project": { "type": "string" },
-					"scriptsOnly": { "type": "boolean" },
-					"includeVisual": { "type": "boolean", "default": true },
-					"summaryOnly": { "type": "boolean", "default": false },
-					"maxItems": { "type": "integer", "default": 50 },
-					"compact": { "type": "boolean", "default": true },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 20 }
-				}
-			}
-		},
-		{
-			"name": "polaris_sync_files",
-			"description": "Sync one (`file`) or multiple (`files`) files atomically with Studio (with optional `expectedHash` drift check).",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"file": { "type": "string" },
-					"files": { "type": "array", "items": { "type": "string" } },
-					"direction": { "type": "string", "enum": ["push", "pull", "auto"], "default": "push" },
-					"expectedHash": { "type": "string" },
-					"force": { "type": "boolean", "default": false },
-					"validate": { "type": "boolean", "default": true },
-					"compact": { "type": "boolean", "default": true },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 15 }
-				}
-			}
-		},
-		{
-			"name": "polaris_tree",
-			"description": "Read compact DataModel hierarchy slice (supports path='@selection'). Pass bounds=true for native JSON with pos, size, SpawnLocations, ProximityPrompts, and Lighting.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"path": { "type": "string", "default": "game" },
-					"depth": { "type": "integer", "default": 2 },
-					"classFilter": { "type": "array", "items": { "type": "string" } },
-					"maxNodes": { "type": "integer", "default": 120 },
-					"scriptsOnly": { "type": "boolean", "default": false },
-					"bounds": { "type": "boolean", "default": false },
-					"compact": { "type": "boolean" },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 15 }
-				}
-			}
-		},
-		{
-			"name": "polaris_inspect",
-			"description": "Read properties, bounds, attributes, tags, children or script lines (`aroundLine`±`contextLines`) of one (`path`/`@selection`) or many (`paths`) Studio instances.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"path": { "type": "string" },
-					"paths": { "type": "array", "items": { "type": "string" } },
-					"properties": { "type": "array", "items": { "type": "string" } },
-					"includeChildren": { "type": "boolean", "default": false },
-					"includeSource": { "type": "boolean", "default": false },
-					"startLine": { "type": "integer" },
-					"endLine": { "type": "integer" },
-					"aroundLine": { "type": "integer" },
-					"contextLines": { "type": "integer", "default": 15 },
-					"compact": { "type": "boolean", "default": true },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 15 }
-				}
-			}
-		},
-		{
-			"name": "polaris_logs",
-			"description": "Read deduplicated Studio Output messages (default warn+error, safely truncated to <=1000 chars per line); mode='lastPlaytest' reads persisted server/client Playtest logs even after Playtest stops.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"level": { "type": "string", "enum": ["error", "warn", "all"], "default": "warn" },
-					"limit": { "type": "integer", "default": 30 },
-					"contains": { "type": "string" },
-					"clear": { "type": "boolean", "default": false },
-					"compact": { "type": "boolean", "default": true },
-					"mode": { "type": "string", "enum": ["edit", "server", "client", "lastPlaytest"], "default": "edit" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 10 }
-				}
-			}
-		},
-		{
-			"name": "polaris_search",
-			"description": "Search Studio instances by name, class, tag (O(1) fast-path), or script Source text without writing Luau.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"query": { "type": "string" },
-					"path": { "type": "string", "default": "game" },
-					"classFilter": { "type": "array", "items": { "type": "string" } },
-					"tag": { "type": "string" },
-					"inSource": { "type": "boolean", "default": false },
-					"caseSensitive": { "type": "boolean", "default": false },
-					"maxResults": { "type": "integer", "default": 30 },
-					"compact": { "type": "boolean", "default": true },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 15 }
-				}
-			}
-		},
-		{
-			"name": "polaris_set_props",
-			"description": "Mutate Studio instances with atomic Ctrl+Z undo: single `path` or batch `ops` (`set`, `create` with nested `children`, `delete`, `clone`, `reparent`, `select`, `focus`). Supports ColorSequence, NumberSequence, NumberRange, FontFace, Rect, UDim2, nullable Instance refs.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"path": { "type": "string" },
-					"properties": { "type": "object" },
-					"attributes": { "type": "object" },
-					"tagsAdd": { "type": "array", "items": { "type": "string" } },
-					"tagsRemove": { "type": "array", "items": { "type": "string" } },
-					"ops": { "type": "array", "items": { "type": "object" } },
-					"compact": { "type": "boolean", "default": true },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 15 }
-				}
-			}
-		},
-		{
-			"name": "polaris_project_map",
-			"description": "Return compact disk file <-> Roblox path map for the project (works offline or via daemon).",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"project": { "type": "string" },
-					"scriptsOnly": { "type": "boolean", "default": true },
-					"filter": { "type": "string" },
-					"maxEntries": { "type": "integer", "default": 200 },
-					"compact": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_exec",
-			"description": "Execute Luau in Studio (edit, server, client) with in-Studio timeout cancel and optional dry-run rollback.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["code"],
-				"properties": {
-					"code": { "type": "string" },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"validate": { "type": "boolean", "default": true },
-					"rollback": { "type": "boolean", "default": false },
-					"maxLogs": { "type": "integer", "default": 50 },
-					"maxChars": { "type": "integer", "default": 8000 },
-					"compact": { "type": "boolean", "default": true },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": {
-						"type": "integer",
-						"default": 15,
-						"description": "Timeout in seconds (default 15, max 300; use 60-120 for heavy asset installers)"
-					}
-				}
-			}
-		},
-		{
-			"name": "polaris_check",
-			"description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, require cycles, optional `lintTraps` (supports `-- polaris-ignore <rule>`), and optional `typecheck` via luau-lsp / luau-analyze with `changedOnly` and `baseline` support.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"target": { "type": "string" },
-					"files": { "type": "array", "items": { "type": "string" } },
-					"typecheck": { "type": "boolean", "default": false },
-					"changedOnly": { "type": "boolean", "default": false },
-					"baseRef": { "type": "string" },
-					"baseline": { "type": "string" },
-					"updateBaseline": { "type": "boolean", "default": false },
-					"lintTraps": { "type": "boolean", "default": false },
-					"failOnTraps": { "type": "boolean", "default": false },
-					"sourcemap": { "type": "string" },
-					"useDaemon": { "type": "boolean", "default": true },
-					"compact": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_audit_assets",
-			"description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references. With studio=true runs native Studio SurfaceAppearance/ImageLabel DecalId validation plus preload & Sound.TimeLength > 0.05 checks.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"project": { "type": "string" },
-					"studio": { "type": "boolean", "default": false },
-					"resolveImages": { "type": "boolean", "default": false },
-					"includeReferences": { "type": "boolean", "default": false },
-					"includeOkChecks": { "type": "boolean", "default": false },
-					"maxIssues": { "type": "integer", "default": 50 },
-					"compact": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 30 }
-				}
-			}
-		},
-		{
-			"name": "polaris_resolve_assets",
-			"description": "Fast native Studio validator/resolver (no loadstring): scans live SurfaceAppearance (ColorMap/NormalMap/MetalnessMap/RoughnessMap), ImageLabel/ImageButton, MeshPart.TextureID, or explicit IDs to detect DecalId/AssetType mismatches before Play and resolve DecalId -> ImageId (with optional fix=true).",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"path": { "type": "string" },
-					"ids": { "type": "array", "items": { "type": "string" } },
-					"fromJson": { "type": "string", "description": "JSON file (e.g. upload_images.mjs output) to batch-resolve DecalId -> ImageId" },
-					"write": { "type": "boolean", "default": false, "description": "Write resolved ImageIds back into fromJson in-place" },
-					"fix": { "type": "boolean", "default": false },
-					"checkAll": { "type": "boolean", "default": false },
-					"compact": { "type": "boolean", "default": true },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 30 }
-				}
-			}
-		},
-		{
-			"name": "polaris_consent",
-			"description": "Inspect or answer a pending Studio plugin confirmation prompt.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"decision": { "type": "string", "enum": ["accept", "reject"] },
-					"project": { "type": "string" }
-				}
-			}
-		},
-		{
-			"name": "polaris_pull_instance",
-			"description": "Extract a Studio instance subtree (e.g. game.StarterGui.HUD) to .rbxmx or .rbxm on disk.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["instancePath", "output"],
-				"properties": {
-					"instancePath": { "type": "string" },
-					"output": { "type": "string" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 30 }
-				}
-			}
-		},
-		{
-			"name": "polaris_push_instance",
-			"description": "Inject a single .rbxmx or .rbxm model/UI file into a Studio parent (e.g. game.Workspace.Map or game.StarterGui) with atomic Ctrl+Z undo, even in --scripts-only mode.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["file", "parent"],
-				"properties": {
-					"file": { "type": "string" },
-					"parent": { "type": "string" },
-					"replace": { "type": "boolean", "default": true },
-					"name": { "type": "string" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 30 }
-				}
-			}
-		},
-		{
-			"name": "polaris_save",
-			"description": "Commit Team Create script drafts and trigger Studio save.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"notes": { "type": "string" },
-					"allowShortcut": { "type": "boolean", "default": true },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 20 }
-				}
-			}
-		},
-		{
-			"name": "polaris_smoke_play",
-			"description": "Atomic Smoke Playtest (native plugin probe, zero loadstring): starts Play for N seconds with adaptive heavy-map Client wait, captures Server/Client + SurfaceAppearance/ContentId engine errors, checks player spawn & void fall, plus native UI audit (TextFits, overlaps, Sensor orientation) in 1 call.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"duration": { "type": "number", "default": 3.0 },
-					"voidY": { "type": "number", "default": -50.0 },
-					"bootTimeout": { "type": "integer", "default": 30 },
-					"stopTimeout": { "type": "integer", "default": 8 },
-					"requirePlayer": { "type": "boolean", "default": true },
-					"checkUi": { "type": "boolean", "default": false },
-					"clientProbe": { "type": "string" },
-					"serverProbe": { "type": "string" },
-					"trigger": { "type": "string" },
-					"triggerMode": { "type": "string", "enum": ["client", "server"], "default": "client" },
-					"triggerWait": { "type": "number", "default": 0.5 },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_ship",
-			"description": "1-shot verified ship: runs offline Luau check (+ traps/typecheck), aborts before touching Studio on failure, otherwise pushes with --scripts-only + SHA-256 verification, optional pre-Play DecalId->ImageId asset check, and native smoke-play returning 1 compact PASS/FAIL JSON.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"project": { "type": "string" },
-					"typecheck": { "type": "boolean", "default": false },
-					"changedOnly": { "type": "boolean", "default": false },
-					"baseRef": { "type": "string" },
-					"baseline": { "type": "string" },
-					"lintTraps": { "type": "boolean", "default": true },
-					"failOnTraps": { "type": "boolean", "default": false },
-					"scriptsOnly": { "type": "boolean", "default": true },
-					"verifyScope": { "type": "string", "enum": ["auto", "changed", "all", "none"], "default": "auto" },
-					"smokeDuration": { "type": "number", "default": 3.0 },
-					"bootTimeout": { "type": "integer", "default": 30 },
-					"checkUi": { "type": "boolean", "default": false },
-					"checkAssets": { "type": "boolean", "default": false },
-					"clientProbe": { "type": "string" },
-					"serverProbe": { "type": "string" },
-					"trigger": { "type": "string" },
-					"triggerMode": { "type": "string", "enum": ["client", "server"], "default": "client" },
-					"triggerWait": { "type": "number", "default": 0.5 },
-					"voidY": { "type": "number", "default": -50.0 },
-					"requirePlayer": { "type": "boolean", "default": true },
-					"skipSmoke": { "type": "boolean", "default": false },
-					"timeout": { "type": "integer", "default": 15 },
-					"autoStart": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_snapshot",
-			"description": "Native Roblox Studio snapshot/restore using SerializationService:SerializeInstancesAsync on StarterGui, Lighting, Workspace.Map, ReplicatedStorage.Assets (and extra `include` paths) for full 3D scene rollback.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"action": { "type": "string", "enum": ["create", "restore", "list"], "default": "create" },
-					"name": { "type": "string" },
-					"paths": { "type": "array", "items": { "type": "string" } },
-					"include": { "type": "array", "items": { "type": "string" } },
-					"replace": { "type": "boolean", "default": true },
-					"dir": { "type": "string" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_bind",
-			"description": "Bind a Roblox placeId / gameId (explicit or auto-read from connected Studio) into default.project.json and hot-reload the workspace daemon.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"project": { "type": "string" },
-					"placeId": { "type": "integer" },
-					"gameId": { "type": "integer" },
-					"fromStudio": { "type": "boolean", "default": false },
-					"replace": { "type": "boolean", "default": false }
-				}
-			}
-		},
-		{
-			"name": "polaris_bootstrap",
-			"description": "Bootstrap a local Polaris project directory from a live Roblox Studio place in one atomic call: generates default.project.json (bound to Studio placeId/gameId), polaris.toml (scripts_only=true), pulls all scripts via chunked blob relay (no 100 KB limit), and registers the route on any workspace daemon.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["dir"],
-				"properties": {
-					"dir": { "type": "string" },
-					"name": { "type": "string" },
-					"force": { "type": "boolean", "default": false },
-					"pullScripts": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 90 },
-					"autoStart": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_import_rbxmx",
-			"description": "Import one `.rbxmx`/`.rbxm` file or an entire directory of `.rbxmx`/`.rbxm` files (e.g. KeyframeSequence animations or models) natively into a Studio parent path, auto-creating missing Folder segments.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["source", "parent"],
-				"properties": {
-					"source": { "type": "string", "description": "Path to a `.rbxmx`/`.rbxm` file or directory" },
-					"parent": { "type": "string", "description": "Studio parent path (e.g. ReplicatedStorage.AnimationSources)" },
-					"replace": { "type": "boolean", "default": true },
-					"recursive": { "type": "boolean", "default": false },
-					"createParent": { "type": "boolean", "default": true },
-					"name": { "type": "string" },
-					"project": { "type": "string" },
-					"timeout": { "type": "integer", "default": 30 },
-					"autoStart": { "type": "boolean", "default": true }
-				}
-			}
-		},
-		{
-			"name": "polaris_switch_project",
-			"description": "Start, switch, or multiplex polaris serve safely alongside other Studio windows.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["project"],
-				"properties": {
-					"project": { "type": "string" },
-					"port": { "type": "integer" },
-					"host": { "type": "string" },
-					"scriptsOnly": { "type": "boolean" },
-					"multiplex": { "type": "boolean", "default": false },
-					"stopPrevious": { "type": "boolean", "default": false },
-					"restart": { "type": "boolean", "default": false },
-					"switchPlugin": { "type": "boolean", "default": true },
-					"placeName": { "type": "string" },
-					"fromPort": { "type": "integer" },
-					"force": { "type": "boolean", "default": false },
-					"timeout": { "type": "integer", "default": 8 }
-				}
-			}
-		},
-		{
-			"name": "polaris_set_port",
-			"description": "Remotely switch a Studio plugin to a target port safely in multi-Studio setups.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["port"],
-				"properties": {
-					"port": { "type": "integer" },
-					"host": { "type": "string", "default": "localhost" },
-					"placeId": { "type": "integer" },
-					"gameId": { "type": "integer" },
-					"placeName": { "type": "string" },
-					"fromPort": { "type": "integer" },
-					"force": { "type": "boolean", "default": false },
-					"timeout": { "type": "integer", "default": 5 }
-				}
-			}
-		},
-		{
-			"name": "polaris_install_mesh",
-			"description": "Native mesh installer (zero loadstring): creates a MeshPart via CreateMeshPartAsync and attaches a cloned SurfaceAppearance template (anti-HTTP-429). Supports single or batch placements with automatic task.wait() yielding every 25 instances, atomic Ctrl+Z undo, and real Terrain/map ground raycasting (`snapToGround`, `embedDepth`, `maxSlopeDeg`, `alignToNormal`) so props sit cleanly on their exact bounding-box base.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["meshId"],
-				"properties": {
-					"meshId": { "type": "string" },
-					"parent": { "type": "string", "default": "Workspace" },
-					"name": { "type": "string" },
-					"position": { "type": "array", "items": { "type": "number" } },
-					"rotation": { "type": "array", "items": { "type": "number" } },
-					"size": { "type": "array", "items": { "type": "number" } },
-					"scale": { "type": "number" },
-					"anchored": { "type": "boolean", "default": true },
-					"canCollide": { "type": "boolean", "default": true },
-					"collisionFidelity": { "type": "string", "enum": ["Default", "Box", "Hull", "PreciseConvexDecomposition"] },
-					"renderFidelity": { "type": "string", "enum": ["Automatic", "Precise", "Performance"] },
-					"surfaceAppearanceTemplate": { "type": "string" },
-					"pbr": { "type": "object" },
-					"placements": { "type": "array", "items": { "type": "object" } },
-					"replace": { "type": "boolean", "default": false },
-					"snapToGround": { "type": "boolean", "default": false, "description": "Raycast against Workspace.Terrain & ground parts to seat each mesh by the exact bottom of its world bounding box" },
-					"embedDepth": { "type": "number", "default": 0.0, "description": "Studs to embed the bounding-box base into the ground when snapToGround=true (e.g. 0.4 for trees/rocks)" },
-					"maxSlopeDeg": { "type": "number", "description": "Maximum allowed ground slope in degrees (e.g. 28); steeper placements are skipped and reported" },
-					"alignToNormal": { "type": "boolean", "default": false, "description": "Tilt the mesh UpVector to align with the hit ground surface normal while preserving yaw" },
-					"groundPaths": { "type": "array", "items": { "type": "string" }, "description": "Optional whitelist of ground instance paths to raycast against (default: all collidable Terrain & map parts excluding newly placed meshes)" },
-					"ignorePaths": { "type": "array", "items": { "type": "string" }, "description": "Optional instance paths excluded from ground raycasts" },
-					"ignoreWater": { "type": "boolean", "default": true, "description": "Ignore Terrain water during ground snapping (default true)" },
-					"respectCanCollide": { "type": "boolean", "default": true, "description": "Skip non-collidable trigger volumes during ground raycasts (default true)" },
-					"rayStartY": { "type": "number", "description": "Optional override Y height to cast ground rays downward from" },
-					"rayLength": { "type": "number", "default": 1500, "description": "Maximum downward ray length in studs" },
-					"yieldEvery": { "type": "integer", "default": 25, "description": "Auto-yield with task.wait() every N placements in batches > N to keep Studio responsive" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 30 }
-				}
-			}
-		},
-		{
-			"name": "polaris_raycast_audit",
-			"description": "Native top-down zenithal grid raycast audit (zero loadstring): samples XZ bounds for ground coverage, void holes, elevation min/max/avg, and top hit parts/materials.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"path": { "type": "string" },
-					"minX": { "type": "number" },
-					"maxX": { "type": "number" },
-					"minZ": { "type": "number" },
-					"maxZ": { "type": "number" },
-					"startY": { "type": "number" },
-					"rayLength": { "type": "number" },
-					"step": { "type": "number" },
-					"maxSamples": { "type": "integer", "default": 400 },
-					"filterPath": { "type": "string" },
-					"ignorePaths": { "type": "array", "items": { "type": "string" } },
-					"ignoreWater": { "type": "boolean", "default": false },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 30 }
-				}
-			}
-		},
-		{
-			"name": "polaris_aabb_overlap",
-			"description": "Native spatial AABB overlap audit (zero loadstring): detects intersecting buildings, models, or BaseParts with penetration depth and overlap volume.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"path": { "type": "string" },
-					"mode": { "type": "string", "enum": ["children", "parts"], "default": "children" },
-					"minOverlap": { "type": "number", "default": 0.15 },
-					"maxPairs": { "type": "integer", "default": 50 },
-					"ignoreNames": { "type": "array", "items": { "type": "string" } },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 30 }
-				}
-			}
-		},
-		{
-			"name": "polaris_apply_lighting",
-			"description": "Atomically configure Lighting (Technology=Future, ClockTime, Brightness, Ambient, OutdoorAmbient, ColorShift_Top, ShadowSoftness), Atmosphere, BloomEffect, SunRaysEffect, ColorCorrectionEffect, and Sky from verified cinematic presets or custom overrides with atomic Ctrl+Z undo.",
-			"inputSchema": {
-				"type": "object",
-				"properties": {
-					"preset": {
-						"type": "string",
-						"enum": ["sunny_cartoon", "cozy_golden", "backrooms_fluorescent", "fantasy_mist", "night_neon"],
-						"description": "Verified cinematic lighting preset (can be combined with custom overrides below)"
-					},
-					"lighting": { "type": "object", "description": "Custom Lighting property overrides (technology, clockTime, brightness, ambient, outdoorAmbient, colorShiftTop, colorShiftBottom, shadowSoftness, exposureCompensation, globalShadows, environmentDiffuseScale, environmentSpecularScale, geographicLatitude)" },
-					"atmosphere": { "description": "Custom Atmosphere overrides ({density, offset, color, decay, glare, haze}) or false to remove" },
-					"bloom": { "description": "Custom BloomEffect overrides ({enabled, intensity, size, threshold}) or false to disable" },
-					"sunRays": { "description": "Custom SunRaysEffect overrides ({enabled, intensity, spread}) or false to disable" },
-					"colorCorrection": { "description": "Custom ColorCorrectionEffect overrides ({enabled, brightness, contrast, saturation, tintColor}) or false to disable" },
-					"sky": { "description": "Custom Sky overrides ({celestialBodiesShown, sunAngularSize, moonAngularSize, starCount, skyboxBk/Dn/Ft/Lf/Rt/Up, sunTextureId, moonTextureId}) or false to remove" },
-					"clearExistingEffects": { "type": "boolean", "default": false, "description": "Remove duplicate Atmosphere/Bloom/SunRays/ColorCorrection/Sky instances before applying" },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 15 }
-				}
-			}
-		},
-		{
-			"name": "polaris_terrain_river",
-			"description": "Carve a smooth organic riverbed along a Catmull-Rom spline in Workspace.Terrain, fill it with real Enum.Material.Water (configuring WaterColor, WaterTransparency, WaterWaveSize), seal the bed, and automatically paint sloped banks (Sand/Rock/Cobblestone) in chunked non-blocking passes with atomic Ctrl+Z undo.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["points"],
-				"properties": {
-					"points": {
-						"type": "array",
-						"minItems": 2,
-						"description": "Ordered river waypoints [{x,y,z}, ...] (or [[x,y,z], ...]) where y is rim/surface elevation",
-						"items": { "type": "object" }
-					},
-					"width": { "type": "number", "default": 16, "description": "River channel width in studs (4..200)" },
-					"depth": { "type": "number", "default": 6, "description": "Riverbed carve depth in studs (2..80)" },
-					"bankWidth": { "type": "number", "description": "Painted sloped bank width on each side in studs (default ~45% of width, min 4)" },
-					"bankMaterial": { "type": "string", "default": "Sand", "description": "Enum.Material for river banks (e.g. Sand, Rock, Mud, Cobblestone, Slate, Ground)" },
-					"bedMaterial": { "type": "string", "description": "Optional Enum.Material for underwater riverbed (defaults to bankMaterial)" },
-					"waterSurfaceOffset": { "type": "number", "default": 1.2, "description": "Studs below rim y where the water surface sits" },
-					"waterColor": { "description": "Terrain.WaterColor as '#RRGGBB' or [r,g,b]" },
-					"waterTransparency": { "type": "number", "default": 0.35, "description": "Terrain.WaterTransparency (0..1)" },
-					"waterWaveSize": { "type": "number", "default": 0.12, "description": "Terrain.WaterWaveSize (0..1)" },
-					"waterWaveSpeed": { "type": "number", "default": 10, "description": "Terrain.WaterWaveSpeed (0..100)" },
-					"waterReflectance": { "type": "number", "default": 0.65, "description": "Terrain.WaterReflectance (0..1)" },
-					"snapToTerrain": { "type": "boolean", "default": false, "description": "Auto-sample Workspace.Terrain elevation at each waypoint" },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 60 }
-				}
-			}
-		},
-		{
-			"name": "polaris_terrain_path",
-			"description": "Grade and paint a smooth natural path/road along a Catmull-Rom spline in Workspace.Terrain (Cobblestone/Sand/Rock/Ground) with optional border feathering and automatic terrain contour snapping in chunked non-blocking passes with atomic Ctrl+Z undo.",
-			"inputSchema": {
-				"type": "object",
-				"required": ["points"],
-				"properties": {
-					"points": {
-						"type": "array",
-						"minItems": 2,
-						"description": "Ordered path waypoints [{x,y,z}, ...] (or [[x,y,z], ...])",
-						"items": { "type": "object" }
-					},
-					"width": { "type": "number", "default": 10, "description": "Path width in studs (4..160)" },
-					"depth": { "type": "number", "default": 0, "description": "Optional slight recessed grading depth in studs (0..20)" },
-					"material": { "type": "string", "default": "Cobblestone", "description": "Enum.Material for the path surface (e.g. Cobblestone, Ground, Sand, Slate, Asphalt, Brick)" },
-					"bankMaterial": { "type": "string", "description": "Alias for material / edge material" },
-					"borderMaterial": { "type": "string", "description": "Optional Enum.Material feathered along path edges (e.g. LeafyGrass, Ground, Sand, Rock)" },
-					"borderWidth": { "type": "number", "default": 3, "description": "Outer edge feather width in studs" },
-					"snapToTerrain": { "type": "boolean", "default": true, "description": "Sample existing Terrain height along the spline and smoothly follow hills (false uses explicit waypoint Y)" },
-					"flatten": { "type": "boolean", "default": true, "description": "Smoothly level/grade terrain along the path width and clear overhead bumps" },
-					"clearAbove": { "type": "number", "default": 6, "description": "Vertical headroom in studs cleared of overhanging terrain above the path" },
-					"mode": { "type": "string", "enum": ["edit", "server", "client"], "default": "edit" },
-					"project": { "type": "string" },
-					"autoStart": { "type": "boolean", "default": true },
-					"timeout": { "type": "integer", "default": 60 }
-				}
-			}
-		}
-	])
+	static TOOLS: OnceLock<Value> = OnceLock::new();
+	TOOLS
+		.get_or_init(|| serde_json::from_str(include_str!("mcp_tools.json")).expect("valid mcp_tools.json"))
+		.clone()
 }
 
 #[cfg(test)]
@@ -4460,7 +4631,13 @@ mod tests {
 			assert!(arr.iter().any(|t| t["name"] == expected), "missing tool {expected}");
 		}
 		let install_mesh = arr.iter().find(|t| t["name"] == "polaris_install_mesh").unwrap();
-		for prop in ["snapToGround", "embedDepth", "maxSlopeDeg", "alignToNormal", "yieldEvery"] {
+		for prop in [
+			"snapToGround",
+			"embedDepth",
+			"maxSlopeDeg",
+			"alignToNormal",
+			"yieldEvery",
+		] {
 			assert!(
 				install_mesh["inputSchema"]["properties"].get(prop).is_some(),
 				"missing polaris_install_mesh property {prop}"
@@ -4828,5 +5005,134 @@ mod tests {
 				line.chars().count()
 			);
 		}
+	}
+
+	#[test]
+	fn mcp_char_budget_and_tree_folding_prevent_token_bloat() {
+		// 1. Global byte budget truncates cleanly on line boundary with hint
+		let huge = (0..500)
+			.map(|i| format!("  Part_{i} [Part] @(10.0,20.0,30.0) [4.0,4.0,4.0]"))
+			.collect::<Vec<_>>()
+			.join("\n");
+		assert!(huge.len() > 20_000);
+		let capped = enforce_mcp_char_budget(huge, 2000, "polaris_tree");
+		assert!(capped.len() <= 2000, "len={}", capped.len());
+		assert!(capped.contains("truncated"));
+		assert!(capped.contains("polaris_tree"));
+
+		// 2. Tree folds identical sibling leaves + renders omittedSummary + caps prompts/spawns
+		let mut children = Vec::new();
+		for _ in 0..40 {
+			children.push(json!({ "name": "Tree", "class": "Model", "childCount": 0 }));
+		}
+		children.push(json!({ "name": "Spawn", "class": "SpawnLocation", "childCount": 0 }));
+		let mut prompts = Vec::new();
+		for i in 0..30 {
+			prompts.push(json!({ "path": format!("Workspace.P{i}"), "actionText": "Interact" }));
+		}
+		let tree_raw = json!({
+			"ok": true,
+			"path": "Workspace.Map",
+			"nodeCount": 42,
+			"truncated": false,
+			"tree": {
+				"name": "Map",
+				"class": "Folder",
+				"childCount": 90,
+				"children": children,
+				"omittedChildren": 49,
+				"omittedSummary": { "Part": 35, "MeshPart": 14 }
+			},
+			"proximityPromptsTotal": 30,
+			"proximityPrompts": prompts
+		});
+		let out = compact_tree_response(tree_raw);
+		let text = out.as_str().unwrap();
+		assert!(text.contains("Tree [Model] x40"), "{text}");
+		assert!(text.contains("... +49 more (35 Part, 14 MeshPart)"), "{text}");
+		assert!(text.contains("# ProximityPrompts (30)"), "{text}");
+		assert!(text.contains("... +15 more prompts"), "{text}");
+		assert!(text.len() < 1500, "expected folded tree < 1500B, got {}", text.len());
+
+		// 3. install_mesh 200 instances -> tiny compact summary
+		let instances: Vec<Value> = (0..200)
+			.map(|i| {
+				json!({
+					"name": format!("Pine_{i}"),
+					"path": format!("Workspace.Map.Trees.Pine_{i}"),
+					"position": { "x": i as f64, "y": 4.0, "z": 10.0 },
+					"size": { "x": 6.0, "y": 14.0, "z": 6.0 },
+					"snapped": true,
+					"groundMaterial": "Grass"
+				})
+			})
+			.collect();
+		let mesh_raw = json!({
+			"ok": true,
+			"meshId": "rbxassetid://999",
+			"parent": "Workspace.Map.Trees",
+			"installedCount": 200,
+			"skippedCount": 0,
+			"snapToGround": true,
+			"instances": instances
+		});
+		let mesh_compact = compact_install_mesh_response(mesh_raw);
+		let ms = mesh_compact.as_str().unwrap();
+		assert!(ms.contains("OK install-mesh installed=200 skipped=0"), "{ms}");
+		assert!(ms.contains("... +195 more instances"), "{ms}");
+		assert!(ms.len() < 600, "expected < 600B, got {}", ms.len());
+
+		// 4. ship PASS stays tiny & readable
+		let ship_pass = json!({
+			"ok": true,
+			"verdict": "PASS",
+			"stage": "done",
+			"totalDurationMs": 4200,
+			"check": { "ok": true, "issueCount": 0, "trapCount": 0 },
+			"push": { "ok": true, "additions": 0, "updates": 2, "removals": 0 },
+			"smoke": {
+				"ok": true,
+				"durationSec": 3.0,
+				"bootTimeMs": 1200,
+				"serverConnected": true,
+				"clientConnected": true,
+				"playerSpawned": true,
+				"fellToVoid": false,
+				"serverErrors": [],
+				"clientErrors": [],
+				"assetErrors": [],
+				"warnings": []
+			}
+		});
+		let ship_s = compact_ship_response(ship_pass);
+		assert!(
+			ship_s.as_str().unwrap().starts_with(
+				"PASS ship stage=done (4200ms) | check:err=0,traps=0 | push:+0~2-0 | smoke:ok=true,spawn=true"
+			),
+			"{}",
+			ship_s
+		);
+
+		// 5. diagnose omits healthy remotes list when scope='all' and orphanCount=0
+		let diag = json!({
+			"ok": true,
+			"scope": "all",
+			"placeName": "Demo",
+			"placeId": 123,
+			"remotes": {
+				"total": 12,
+				"orphanCount": 0,
+				"items": [
+					{ "path": "ReplicatedStorage.Remotes.A", "class": "RemoteEvent", "serverRefs": 1, "clientRefs": 1 }
+				]
+			}
+		});
+		let diag_s = compact_diagnose_response(diag);
+		let ds = diag_s.as_str().unwrap();
+		assert!(ds.contains("remotes: total=12 orphans=0"), "{ds}");
+		assert!(
+			!ds.contains("ReplicatedStorage.Remotes.A"),
+			"should hide healthy remotes in scope=all: {ds}"
+		);
 	}
 }

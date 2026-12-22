@@ -1,0 +1,1897 @@
+[
+  {
+    "name": "polaris_status",
+    "description": "Check Studio connection, placeId match, mode, Team Create, consent prompt and Luau errors (auto-detects `games/` workspace with `--scripts-only` by default when autoStart=true, or falls back to live bridge).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "scriptsOnly": {
+          "type": "boolean",
+          "default": true
+        },
+        "session": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_diagnose",
+    "description": "1-shot Studio diagnostic audit (health, syntax/lint, UI QA, perf, remotes, physics, Studio/Playtest errors) in a single compact call. Works even without default.project.json.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "all",
+            "health",
+            "playtest",
+            "ui",
+            "perf",
+            "remotes",
+            "physics"
+          ],
+          "default": "all"
+        },
+        "path": {
+          "type": "string"
+        },
+        "maxIssues": {
+          "type": "integer",
+          "default": 25
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 20
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_batch",
+    "description": "Run 1-10 Studio read queries in 1 round-trip. Each query object needs `kind` (`tree`|`inspect`|`logs`|`search`|`diagnose`) plus its normal fields.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "queries"
+      ],
+      "properties": {
+        "queries": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 20
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_list",
+    "description": "List live Polaris daemons, ports, PIDs and connected Studio sessions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "includeDead": {
+          "type": "boolean",
+          "default": false
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_push",
+    "description": "Push local changes to Studio with loadstring check, SHA-256 verify, Playtest guard, and recent Studio errors.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "scriptsOnly": {
+          "type": "boolean"
+        },
+        "dryRun": {
+          "type": "boolean"
+        },
+        "validate": {
+          "type": "boolean",
+          "default": true
+        },
+        "verifyScope": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "changed",
+            "all",
+            "none"
+          ],
+          "default": "auto"
+        },
+        "force": {
+          "type": "boolean"
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_pull",
+    "description": "Pull changes from Studio back to local disk.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "scriptsOnly": {
+          "type": "boolean"
+        },
+        "dryRun": {
+          "type": "boolean"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 20
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_diff",
+    "description": "Show live disk vs Studio differences plus visual drift/summary for StarterGui (DisplayOrder), Lighting, and SurfaceAppearance.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "scriptsOnly": {
+          "type": "boolean"
+        },
+        "includeVisual": {
+          "type": "boolean",
+          "default": true
+        },
+        "summaryOnly": {
+          "type": "boolean",
+          "default": false
+        },
+        "maxItems": {
+          "type": "integer",
+          "default": 30
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 20
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_sync_files",
+    "description": "Sync one (`file`) or multiple (`files`) files atomically with Studio (with optional `expectedHash` drift check).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "push",
+            "pull",
+            "auto"
+          ],
+          "default": "push"
+        },
+        "expectedHash": {
+          "type": "string"
+        },
+        "force": {
+          "type": "boolean",
+          "default": false
+        },
+        "validate": {
+          "type": "boolean",
+          "default": true
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_tree",
+    "description": "Read compact DataModel hierarchy slice (supports path='@selection') with automatic sibling leaf folding and per-parent child cap. Always compact plain text by default (even with bounds=true); pass compact=false for raw JSON.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "default": "game"
+        },
+        "depth": {
+          "type": "integer",
+          "default": 2
+        },
+        "classFilter": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "maxNodes": {
+          "type": "integer",
+          "default": 60
+        },
+        "maxChildren": {
+          "type": "integer",
+          "default": 24
+        },
+        "scriptsOnly": {
+          "type": "boolean",
+          "default": false
+        },
+        "bounds": {
+          "type": "boolean",
+          "default": false
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_inspect",
+    "description": "Read properties, bounds, attributes, tags, children or script lines (`aroundLine`±`contextLines`) of one (`path`/`@selection`) or many (`paths`) Studio instances.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "properties": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "includeChildren": {
+          "type": "boolean",
+          "default": false
+        },
+        "includeSource": {
+          "type": "boolean",
+          "default": false
+        },
+        "startLine": {
+          "type": "integer"
+        },
+        "endLine": {
+          "type": "integer"
+        },
+        "aroundLine": {
+          "type": "integer"
+        },
+        "contextLines": {
+          "type": "integer",
+          "default": 15
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_logs",
+    "description": "Read deduplicated Studio Output messages (default warn+error, safely truncated to <=1000 chars per line); mode='lastPlaytest' reads persisted server/client Playtest logs even after Playtest stops.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": [
+            "error",
+            "warn",
+            "all"
+          ],
+          "default": "warn"
+        },
+        "limit": {
+          "type": "integer",
+          "default": 25
+        },
+        "contains": {
+          "type": "string"
+        },
+        "clear": {
+          "type": "boolean",
+          "default": false
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client",
+            "lastPlaytest"
+          ],
+          "default": "edit"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 10
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_search",
+    "description": "Search Studio instances by name, class, tag (O(1) fast-path), or script Source text without writing Luau.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "default": "game"
+        },
+        "classFilter": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tag": {
+          "type": "string"
+        },
+        "inSource": {
+          "type": "boolean",
+          "default": false
+        },
+        "caseSensitive": {
+          "type": "boolean",
+          "default": false
+        },
+        "maxResults": {
+          "type": "integer",
+          "default": 30
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_set_props",
+    "description": "Mutate Studio instances with atomic Ctrl+Z undo: single `path` or batch `ops` (`set`, `create` with nested `children`, `delete`, `clone`, `reparent`, `select`, `focus`). Supports ColorSequence, NumberSequence, NumberRange, FontFace, Rect, UDim2, nullable Instance refs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "properties": {
+          "type": "object"
+        },
+        "attributes": {
+          "type": "object"
+        },
+        "tagsAdd": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tagsRemove": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ops": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_project_map",
+    "description": "Return compact disk file <-> Roblox path map for the project (use `filter` on large games).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "scriptsOnly": {
+          "type": "boolean",
+          "default": true
+        },
+        "filter": {
+          "type": "string"
+        },
+        "maxEntries": {
+          "type": "integer",
+          "default": 60
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_exec",
+    "description": "Execute Luau in Studio (edit, server, client) with in-Studio timeout cancel and optional dry-run rollback.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "validate": {
+          "type": "boolean",
+          "default": true
+        },
+        "rollback": {
+          "type": "boolean",
+          "default": false
+        },
+        "maxLogs": {
+          "type": "integer",
+          "default": 25
+        },
+        "maxChars": {
+          "type": "integer",
+          "default": 4000
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15,
+          "description": "Timeout in seconds (default 15, max 300; use 60-120 for heavy asset installers)"
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_check",
+    "description": "Validate Luau syntax, >200 locals, client/server misuse, deprecated APIs, unbounded loops, broken static requires, require cycles, optional `lintTraps` (supports `-- polaris-ignore <rule>`), and optional `typecheck` via luau-lsp / luau-analyze with `changedOnly` and `baseline` support.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "typecheck": {
+          "type": "boolean",
+          "default": false
+        },
+        "changedOnly": {
+          "type": "boolean",
+          "default": false
+        },
+        "baseRef": {
+          "type": "string"
+        },
+        "baseline": {
+          "type": "string"
+        },
+        "updateBaseline": {
+          "type": "boolean",
+          "default": false
+        },
+        "lintTraps": {
+          "type": "boolean",
+          "default": false
+        },
+        "failOnTraps": {
+          "type": "boolean",
+          "default": false
+        },
+        "sourcemap": {
+          "type": "string"
+        },
+        "useDaemon": {
+          "type": "boolean",
+          "default": true
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_audit_assets",
+    "description": "Audit SoundId, MeshId, ColorMap, TextureId, Image and script asset references. With studio=true runs native Studio SurfaceAppearance/ImageLabel DecalId validation plus preload & Sound.TimeLength > 0.05 checks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "studio": {
+          "type": "boolean",
+          "default": false
+        },
+        "resolveImages": {
+          "type": "boolean",
+          "default": false
+        },
+        "includeReferences": {
+          "type": "boolean",
+          "default": false
+        },
+        "includeOkChecks": {
+          "type": "boolean",
+          "default": false
+        },
+        "maxIssues": {
+          "type": "integer",
+          "default": 50
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 30
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_resolve_assets",
+    "description": "Fast native Studio validator/resolver (no loadstring): scans live SurfaceAppearance (ColorMap/NormalMap/MetalnessMap/RoughnessMap), ImageLabel/ImageButton, MeshPart.TextureID, or explicit IDs to detect DecalId/AssetType mismatches before Play and resolve DecalId -> ImageId (with optional fix=true).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fromJson": {
+          "type": "string",
+          "description": "JSON file (e.g. upload_images.mjs output) to batch-resolve DecalId -> ImageId"
+        },
+        "write": {
+          "type": "boolean",
+          "default": false,
+          "description": "Write resolved ImageIds back into fromJson in-place"
+        },
+        "fix": {
+          "type": "boolean",
+          "default": false
+        },
+        "checkAll": {
+          "type": "boolean",
+          "default": false
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 30
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_consent",
+    "description": "Inspect or answer a pending Studio plugin confirmation prompt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "decision": {
+          "type": "string",
+          "enum": [
+            "accept",
+            "reject"
+          ]
+        },
+        "project": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_pull_instance",
+    "description": "Extract a Studio instance subtree (e.g. game.StarterGui.HUD) to .rbxmx or .rbxm on disk.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "instancePath",
+        "output"
+      ],
+      "properties": {
+        "instancePath": {
+          "type": "string"
+        },
+        "output": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 30
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_push_instance",
+    "description": "Inject a single .rbxmx or .rbxm model/UI file into a Studio parent (e.g. game.Workspace.Map or game.StarterGui) with atomic Ctrl+Z undo, even in --scripts-only mode.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "file",
+        "parent"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "replace": {
+          "type": "boolean",
+          "default": true
+        },
+        "name": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 30
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_save",
+    "description": "Commit Team Create script drafts and trigger Studio save.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "notes": {
+          "type": "string"
+        },
+        "allowShortcut": {
+          "type": "boolean",
+          "default": true
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 20
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_smoke_play",
+    "description": "Atomic Smoke Playtest (native plugin probe): Play for N seconds, captures Server/Client + asset errors, spawn/void check, and optional UI audit in 1 compact call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "duration": {
+          "type": "number",
+          "default": 3
+        },
+        "voidY": {
+          "type": "number",
+          "default": -50
+        },
+        "bootTimeout": {
+          "type": "integer",
+          "default": 30
+        },
+        "stopTimeout": {
+          "type": "integer",
+          "default": 8
+        },
+        "requirePlayer": {
+          "type": "boolean",
+          "default": true
+        },
+        "checkUi": {
+          "type": "boolean",
+          "default": false
+        },
+        "clientProbe": {
+          "type": "string"
+        },
+        "serverProbe": {
+          "type": "string"
+        },
+        "trigger": {
+          "type": "string"
+        },
+        "triggerMode": {
+          "type": "string",
+          "enum": [
+            "client",
+            "server"
+          ],
+          "default": "client"
+        },
+        "triggerWait": {
+          "type": "number",
+          "default": 0.5
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_ship",
+    "description": "1-shot verified ship: offline check -> scripts-only SHA-256 push -> optional asset check -> native smoke-play, returning compact PASS/FAIL summary.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "typecheck": {
+          "type": "boolean",
+          "default": false
+        },
+        "changedOnly": {
+          "type": "boolean",
+          "default": false
+        },
+        "baseRef": {
+          "type": "string"
+        },
+        "baseline": {
+          "type": "string"
+        },
+        "lintTraps": {
+          "type": "boolean",
+          "default": true
+        },
+        "failOnTraps": {
+          "type": "boolean",
+          "default": false
+        },
+        "scriptsOnly": {
+          "type": "boolean",
+          "default": true
+        },
+        "verifyScope": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "changed",
+            "all",
+            "none"
+          ],
+          "default": "auto"
+        },
+        "smokeDuration": {
+          "type": "number",
+          "default": 3
+        },
+        "bootTimeout": {
+          "type": "integer",
+          "default": 30
+        },
+        "checkUi": {
+          "type": "boolean",
+          "default": false
+        },
+        "checkAssets": {
+          "type": "boolean",
+          "default": false
+        },
+        "clientProbe": {
+          "type": "string"
+        },
+        "serverProbe": {
+          "type": "string"
+        },
+        "trigger": {
+          "type": "string"
+        },
+        "triggerMode": {
+          "type": "string",
+          "enum": [
+            "client",
+            "server"
+          ],
+          "default": "client"
+        },
+        "triggerWait": {
+          "type": "number",
+          "default": 0.5
+        },
+        "voidY": {
+          "type": "number",
+          "default": -50
+        },
+        "requirePlayer": {
+          "type": "boolean",
+          "default": true
+        },
+        "skipSmoke": {
+          "type": "boolean",
+          "default": false
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_snapshot",
+    "description": "Native Roblox Studio snapshot/restore using SerializationService:SerializeInstancesAsync on StarterGui, Lighting, Workspace.Map, ReplicatedStorage.Assets (and extra `include` paths) for full 3D scene rollback.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "create",
+            "restore",
+            "list"
+          ],
+          "default": "create"
+        },
+        "name": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "replace": {
+          "type": "boolean",
+          "default": true
+        },
+        "dir": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_bind",
+    "description": "Bind a Roblox placeId / gameId (explicit or auto-read from connected Studio) into default.project.json and hot-reload the workspace daemon.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "placeId": {
+          "type": "integer"
+        },
+        "gameId": {
+          "type": "integer"
+        },
+        "fromStudio": {
+          "type": "boolean",
+          "default": false
+        },
+        "replace": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_bootstrap",
+    "description": "Bootstrap a local Polaris project directory from a live Roblox Studio place in one atomic call: generates default.project.json (bound to Studio placeId/gameId), polaris.toml (scripts_only=true), pulls all scripts via chunked blob relay (no 100 KB limit), and registers the route on any workspace daemon.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "dir"
+      ],
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "force": {
+          "type": "boolean",
+          "default": false
+        },
+        "pullScripts": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 90
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_import_rbxmx",
+    "description": "Import one `.rbxmx`/`.rbxm` file or an entire directory of `.rbxmx`/`.rbxm` files (e.g. KeyframeSequence animations or models) natively into a Studio parent path, auto-creating missing Folder segments.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "source",
+        "parent"
+      ],
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "Path to a `.rbxmx`/`.rbxm` file or directory"
+        },
+        "parent": {
+          "type": "string",
+          "description": "Studio parent path (e.g. ReplicatedStorage.AnimationSources)"
+        },
+        "replace": {
+          "type": "boolean",
+          "default": true
+        },
+        "recursive": {
+          "type": "boolean",
+          "default": false
+        },
+        "createParent": {
+          "type": "boolean",
+          "default": true
+        },
+        "name": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 30
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_switch_project",
+    "description": "Start, switch, or multiplex polaris serve safely alongside other Studio windows.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "project"
+      ],
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "host": {
+          "type": "string"
+        },
+        "scriptsOnly": {
+          "type": "boolean"
+        },
+        "multiplex": {
+          "type": "boolean",
+          "default": false
+        },
+        "stopPrevious": {
+          "type": "boolean",
+          "default": false
+        },
+        "restart": {
+          "type": "boolean",
+          "default": false
+        },
+        "switchPlugin": {
+          "type": "boolean",
+          "default": true
+        },
+        "placeName": {
+          "type": "string"
+        },
+        "fromPort": {
+          "type": "integer"
+        },
+        "force": {
+          "type": "boolean",
+          "default": false
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 8
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_set_port",
+    "description": "Remotely switch a Studio plugin to a target port safely in multi-Studio setups.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "port"
+      ],
+      "properties": {
+        "port": {
+          "type": "integer"
+        },
+        "host": {
+          "type": "string",
+          "default": "localhost"
+        },
+        "placeId": {
+          "type": "integer"
+        },
+        "gameId": {
+          "type": "integer"
+        },
+        "placeName": {
+          "type": "string"
+        },
+        "fromPort": {
+          "type": "integer"
+        },
+        "force": {
+          "type": "boolean",
+          "default": false
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 5
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_install_mesh",
+    "description": "Native mesh installer (zero loadstring): creates a MeshPart via CreateMeshPartAsync and attaches a cloned SurfaceAppearance template (anti-HTTP-429). Supports single or batch placements with automatic task.wait() yielding every 25 instances, atomic Ctrl+Z undo, and real Terrain/map ground raycasting (`snapToGround`, `embedDepth`, `maxSlopeDeg`, `alignToNormal`) so props sit cleanly on their exact bounding-box base.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "meshId"
+      ],
+      "properties": {
+        "meshId": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "string",
+          "default": "Workspace"
+        },
+        "name": {
+          "type": "string"
+        },
+        "position": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "rotation": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "size": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "scale": {
+          "type": "number"
+        },
+        "anchored": {
+          "type": "boolean",
+          "default": true
+        },
+        "canCollide": {
+          "type": "boolean",
+          "default": true
+        },
+        "collisionFidelity": {
+          "type": "string",
+          "enum": [
+            "Default",
+            "Box",
+            "Hull",
+            "PreciseConvexDecomposition"
+          ]
+        },
+        "renderFidelity": {
+          "type": "string",
+          "enum": [
+            "Automatic",
+            "Precise",
+            "Performance"
+          ]
+        },
+        "surfaceAppearanceTemplate": {
+          "type": "string"
+        },
+        "pbr": {
+          "type": "object"
+        },
+        "placements": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "replace": {
+          "type": "boolean",
+          "default": false
+        },
+        "snapToGround": {
+          "type": "boolean",
+          "default": false,
+          "description": "Raycast against Workspace.Terrain & ground parts to seat each mesh by the exact bottom of its world bounding box"
+        },
+        "embedDepth": {
+          "type": "number",
+          "default": 0,
+          "description": "Studs to embed the bounding-box base into the ground when snapToGround=true (e.g. 0.4 for trees/rocks)"
+        },
+        "maxSlopeDeg": {
+          "type": "number",
+          "description": "Maximum allowed ground slope in degrees (e.g. 28); steeper placements are skipped and reported"
+        },
+        "alignToNormal": {
+          "type": "boolean",
+          "default": false,
+          "description": "Tilt the mesh UpVector to align with the hit ground surface normal while preserving yaw"
+        },
+        "groundPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional whitelist of ground instance paths to raycast against (default: all collidable Terrain & map parts excluding newly placed meshes)"
+        },
+        "ignorePaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional instance paths excluded from ground raycasts"
+        },
+        "ignoreWater": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ignore Terrain water during ground snapping (default true)"
+        },
+        "respectCanCollide": {
+          "type": "boolean",
+          "default": true,
+          "description": "Skip non-collidable trigger volumes during ground raycasts (default true)"
+        },
+        "rayStartY": {
+          "type": "number",
+          "description": "Optional override Y height to cast ground rays downward from"
+        },
+        "rayLength": {
+          "type": "number",
+          "default": 1500,
+          "description": "Maximum downward ray length in studs"
+        },
+        "yieldEvery": {
+          "type": "integer",
+          "default": 25
+        },
+        "compact": {
+          "type": "boolean",
+          "default": true
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 30
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_raycast_audit",
+    "description": "Native top-down zenithal grid raycast audit (zero loadstring): samples XZ bounds for ground coverage, void holes, elevation min/max/avg, and top hit parts/materials.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "minX": {
+          "type": "number"
+        },
+        "maxX": {
+          "type": "number"
+        },
+        "minZ": {
+          "type": "number"
+        },
+        "maxZ": {
+          "type": "number"
+        },
+        "startY": {
+          "type": "number"
+        },
+        "rayLength": {
+          "type": "number"
+        },
+        "step": {
+          "type": "number"
+        },
+        "maxSamples": {
+          "type": "integer",
+          "default": 400
+        },
+        "filterPath": {
+          "type": "string"
+        },
+        "ignorePaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ignoreWater": {
+          "type": "boolean",
+          "default": false
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 30
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_aabb_overlap",
+    "description": "Native spatial AABB overlap audit (zero loadstring): detects intersecting buildings, models, or BaseParts with penetration depth and overlap volume.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "children",
+            "parts"
+          ],
+          "default": "children"
+        },
+        "minOverlap": {
+          "type": "number",
+          "default": 0.15
+        },
+        "maxPairs": {
+          "type": "integer",
+          "default": 50
+        },
+        "ignoreNames": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 30
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_apply_lighting",
+    "description": "Atomically configure Lighting (Technology=Future, ClockTime, Brightness, Ambient, OutdoorAmbient, ColorShift_Top, ShadowSoftness), Atmosphere, BloomEffect, SunRaysEffect, ColorCorrectionEffect, and Sky from verified cinematic presets or custom overrides with atomic Ctrl+Z undo.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": [
+            "sunny_cartoon",
+            "cozy_golden",
+            "backrooms_fluorescent",
+            "fantasy_mist",
+            "night_neon"
+          ],
+          "description": "Verified cinematic lighting preset (can be combined with custom overrides below)"
+        },
+        "lighting": {
+          "type": "object",
+          "description": "Custom Lighting property overrides (technology, clockTime, brightness, ambient, outdoorAmbient, colorShiftTop, colorShiftBottom, shadowSoftness, exposureCompensation, globalShadows, environmentDiffuseScale, environmentSpecularScale, geographicLatitude)"
+        },
+        "atmosphere": {
+          "description": "Custom Atmosphere overrides ({density, offset, color, decay, glare, haze}) or false to remove"
+        },
+        "bloom": {
+          "description": "Custom BloomEffect overrides ({enabled, intensity, size, threshold}) or false to disable"
+        },
+        "sunRays": {
+          "description": "Custom SunRaysEffect overrides ({enabled, intensity, spread}) or false to disable"
+        },
+        "colorCorrection": {
+          "description": "Custom ColorCorrectionEffect overrides ({enabled, brightness, contrast, saturation, tintColor}) or false to disable"
+        },
+        "sky": {
+          "description": "Custom Sky overrides ({celestialBodiesShown, sunAngularSize, moonAngularSize, starCount, skyboxBk/Dn/Ft/Lf/Rt/Up, sunTextureId, moonTextureId}) or false to remove"
+        },
+        "clearExistingEffects": {
+          "type": "boolean",
+          "default": false,
+          "description": "Remove duplicate Atmosphere/Bloom/SunRays/ColorCorrection/Sky instances before applying"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 15
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_terrain_river",
+    "description": "Carve a smooth organic riverbed along a Catmull-Rom spline in Workspace.Terrain, fill it with real Enum.Material.Water (configuring WaterColor, WaterTransparency, WaterWaveSize), seal the bed, and automatically paint sloped banks (Sand/Rock/Cobblestone) in chunked non-blocking passes with atomic Ctrl+Z undo.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "points"
+      ],
+      "properties": {
+        "points": {
+          "type": "array",
+          "minItems": 2,
+          "description": "Ordered river waypoints [{x,y,z}, ...] (or [[x,y,z], ...]) where y is rim/surface elevation",
+          "items": {
+            "type": "object"
+          }
+        },
+        "width": {
+          "type": "number",
+          "default": 16,
+          "description": "River channel width in studs (4..200)"
+        },
+        "depth": {
+          "type": "number",
+          "default": 6,
+          "description": "Riverbed carve depth in studs (2..80)"
+        },
+        "bankWidth": {
+          "type": "number",
+          "description": "Painted sloped bank width on each side in studs (default ~45% of width, min 4)"
+        },
+        "bankMaterial": {
+          "type": "string",
+          "default": "Sand",
+          "description": "Enum.Material for river banks (e.g. Sand, Rock, Mud, Cobblestone, Slate, Ground)"
+        },
+        "bedMaterial": {
+          "type": "string",
+          "description": "Optional Enum.Material for underwater riverbed (defaults to bankMaterial)"
+        },
+        "waterSurfaceOffset": {
+          "type": "number",
+          "default": 1.2,
+          "description": "Studs below rim y where the water surface sits"
+        },
+        "waterColor": {
+          "description": "Terrain.WaterColor as '#RRGGBB' or [r,g,b]"
+        },
+        "waterTransparency": {
+          "type": "number",
+          "default": 0.35,
+          "description": "Terrain.WaterTransparency (0..1)"
+        },
+        "waterWaveSize": {
+          "type": "number",
+          "default": 0.12,
+          "description": "Terrain.WaterWaveSize (0..1)"
+        },
+        "waterWaveSpeed": {
+          "type": "number",
+          "default": 10,
+          "description": "Terrain.WaterWaveSpeed (0..100)"
+        },
+        "waterReflectance": {
+          "type": "number",
+          "default": 0.65,
+          "description": "Terrain.WaterReflectance (0..1)"
+        },
+        "snapToTerrain": {
+          "type": "boolean",
+          "default": false,
+          "description": "Auto-sample Workspace.Terrain elevation at each waypoint"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 60
+        }
+      }
+    }
+  },
+  {
+    "name": "polaris_terrain_path",
+    "description": "Grade and paint a smooth natural path/road along a Catmull-Rom spline in Workspace.Terrain (Cobblestone/Sand/Rock/Ground) with optional border feathering and automatic terrain contour snapping in chunked non-blocking passes with atomic Ctrl+Z undo.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "points"
+      ],
+      "properties": {
+        "points": {
+          "type": "array",
+          "minItems": 2,
+          "description": "Ordered path waypoints [{x,y,z}, ...] (or [[x,y,z], ...])",
+          "items": {
+            "type": "object"
+          }
+        },
+        "width": {
+          "type": "number",
+          "default": 10,
+          "description": "Path width in studs (4..160)"
+        },
+        "depth": {
+          "type": "number",
+          "default": 0,
+          "description": "Optional slight recessed grading depth in studs (0..20)"
+        },
+        "material": {
+          "type": "string",
+          "default": "Cobblestone",
+          "description": "Enum.Material for the path surface (e.g. Cobblestone, Ground, Sand, Slate, Asphalt, Brick)"
+        },
+        "bankMaterial": {
+          "type": "string",
+          "description": "Alias for material / edge material"
+        },
+        "borderMaterial": {
+          "type": "string",
+          "description": "Optional Enum.Material feathered along path edges (e.g. LeafyGrass, Ground, Sand, Rock)"
+        },
+        "borderWidth": {
+          "type": "number",
+          "default": 3,
+          "description": "Outer edge feather width in studs"
+        },
+        "snapToTerrain": {
+          "type": "boolean",
+          "default": true,
+          "description": "Sample existing Terrain height along the spline and smoothly follow hills (false uses explicit waypoint Y)"
+        },
+        "flatten": {
+          "type": "boolean",
+          "default": true,
+          "description": "Smoothly level/grade terrain along the path width and clear overhead bumps"
+        },
+        "clearAbove": {
+          "type": "number",
+          "default": 6,
+          "description": "Vertical headroom in studs cleared of overhanging terrain above the path"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "edit",
+            "server",
+            "client"
+          ],
+          "default": "edit"
+        },
+        "project": {
+          "type": "string"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": true
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 60
+        }
+      }
+    }
+  }
+]

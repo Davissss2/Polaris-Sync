@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::server::{self, Auth, AuthRequest, Router};
 
 #[post("/unsubscribe")]
-async fn main(
+pub async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<AuthRequest>,
 	router: Data<Arc<Router>>,

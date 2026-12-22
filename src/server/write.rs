@@ -9,7 +9,7 @@ use crate::{
 };
 
 #[post("/write")]
-async fn main(
+pub async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<WriteRequest>,
 	router: Data<Arc<Router>>,

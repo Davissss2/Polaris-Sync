@@ -41,7 +41,7 @@ fn url_decode(input: &str) -> String {
 }
 
 #[get("/details")]
-async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Responder {
+pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Responder {
 	trace!("Received request: details");
 
 	let query = http_request.query_string();

@@ -402,7 +402,8 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 	end
 
 	local maxDepth = math.clamp(tonumber(data.depth) or 2, 0, 6)
-	local maxNodes = math.clamp(tonumber(data.maxNodes) or 120, 1, 500)
+	local maxNodes = math.clamp(tonumber(data.maxNodes) or 60, 1, 250)
+	local maxChildren = math.clamp(tonumber(data.maxChildren) or 24, 4, 100)
 	local classFilter: { string }? = if type(data.classFilter) == "table" and #data.classFilter > 0
 		then data.classFilter
 		else nil
@@ -445,15 +446,46 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 			and matchesClassFilter(inst, classFilter)
 
 		local childNodes: { any } = {}
+		local omittedChildren = 0
+		local omittedByClass: { [string]: number } = {}
 		if depth < maxDepth then
+			local leafFoldMap: { [string]: { [string]: any } } = {}
 			for _, child in kids do
+				-- Fast leaf fold for identical sibling leaves (name + class) when not expanding deeper
+				local isAtMaxDepth = (depth + 1) >= maxDepth
+				if not includeBounds and isAtMaxDepth then
+					local childLeafMatch = (not scriptsOnly or child:IsA("LuaSourceContainer"))
+						and matchesClassFilter(child, classFilter)
+					if childLeafMatch then
+						local key = child.Name .. "\0" .. child.ClassName
+						local existing = leafFoldMap[key]
+						if existing then
+							existing.repeatCount = (existing.repeatCount or 1) + 1
+							continue
+						end
+					end
+				end
+
+				if #childNodes >= maxChildren then
+					if not (classFilter or scriptsOnly) or ((not scriptsOnly or child:IsA("LuaSourceContainer")) and matchesClassFilter(child, classFilter)) then
+						omittedChildren += 1
+						omittedByClass[child.ClassName] = (omittedByClass[child.ClassName] or 0) + 1
+					end
+					continue
+				end
+
 				if visited >= maxNodes then
 					truncated = true
 					break
 				end
+
 				local sub = walk(child, depth + 1)
 				if sub then
 					table.insert(childNodes, sub)
+					if not includeBounds and isAtMaxDepth and sub.children == nil then
+						local key = child.Name .. "\0" .. child.ClassName
+						leafFoldMap[key] = sub
+					end
 				end
 			end
 		end
@@ -474,6 +506,10 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 		if #childNodes > 0 then
 			node.children = childNodes
 		end
+		if omittedChildren > 0 then
+			node.omittedChildren = omittedChildren
+			node.omittedSummary = omittedByClass
+		end
 		return node
 	end
 
@@ -491,6 +527,8 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 		local spatialRoot: Instance = if root:IsDescendantOf(workspace) or root == workspace then root else workspace
 		local spawnLocations: { any } = {}
 		local proximityPrompts: { any } = {}
+		local spawnTotal = 0
+		local promptTotal = 0
 		local descScanned = 0
 
 		for _, desc in spatialRoot:GetDescendants() do
@@ -499,7 +537,8 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 				task.wait()
 			end
 			if desc:IsA("SpawnLocation") then
-				if #spawnLocations < 64 then
+				spawnTotal += 1
+				if #spawnLocations < 16 then
 					table.insert(spawnLocations, {
 						path = desc:GetFullName(),
 						name = desc.Name,
@@ -511,7 +550,8 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 					})
 				end
 			elseif desc:IsA("ProximityPrompt") then
-				if #proximityPrompts < 120 then
+				promptTotal += 1
+				if #proximityPrompts < 25 then
 					local entry: { [string]: any } = {
 						path = desc:GetFullName(),
 						name = desc.Name,
@@ -532,7 +572,9 @@ function StudioQuery.buildTree(data: any): { [string]: any }
 
 		out.bounds = true
 		out.spawnLocations = spawnLocations
+		out.spawnLocationsTotal = spawnTotal
 		out.proximityPrompts = proximityPrompts
+		out.proximityPromptsTotal = promptTotal
 		out.lighting = collectLightingSummary()
 	end
 
@@ -2138,13 +2180,27 @@ local function runNativeUiCheck(): { [string]: any }
 		})
 	end
 
+	local function isExemptFromCoreUISafeInsets(gui: ScreenGui): boolean
+		if string.find(string.lower(gui.Name), "backdrop", 1, true) ~= nil then
+			return true
+		end
+		local okAttr, allowFull = pcall(function()
+			return gui:GetAttribute("AllowFullScreenInsets")
+		end)
+		return okAttr and allowFull == true
+	end
+
 	if playerGui then
 		for _, gui in playerGui:GetChildren() do
 			if gui:IsA("ScreenGui") and gui.Enabled then
 				local okInsets, insets = pcall(function()
 					return gui.ScreenInsets
 				end)
-				if okInsets and insets ~= Enum.ScreenInsets.CoreUISafeInsets then
+				if
+					okInsets
+					and insets ~= Enum.ScreenInsets.CoreUISafeInsets
+					and not isExemptFromCoreUISafeInsets(gui)
+				then
 					screenInsetsCount += 1
 					pushIssue({
 						kind = "screenInsets",

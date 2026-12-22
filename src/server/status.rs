@@ -78,7 +78,7 @@ struct Status {
 /// so `list`, `status`, MCP and editor extensions can tell "server up" from
 /// "Studio actually connected to the matching place".
 #[get("/status")]
-async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Responder {
+pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl Responder {
 	let core = match router.resolve(&http_request, None, None, None) {
 		Ok(core) => core,
 		Err(err) => return HttpResponse::NotFound().body(err),

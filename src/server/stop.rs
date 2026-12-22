@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[post("/stop")]
-async fn main(http_request: HttpRequest, auth: Data<Auth>) -> HttpResponse {
+pub async fn main(http_request: HttpRequest, auth: Data<Auth>) -> HttpResponse {
 	trace!("Received request: stop");
 
 	if let Some(response) = server::unauthorized(&http_request, &auth) {

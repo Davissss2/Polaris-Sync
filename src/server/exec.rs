@@ -77,7 +77,7 @@ fn detect_heavy_sync_hint(code: &str) -> Option<&'static str> {
 }
 
 #[post("/exec")]
-async fn main(
+pub async fn main(
 	http_request: HttpRequest,
 	request: MsgPack<Request>,
 	router: web::Data<Arc<Router>>,

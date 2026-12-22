@@ -213,6 +213,8 @@ pub struct TreeRequest {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub class_filter: Option<Vec<String>>,
 	pub max_nodes: usize,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_children: Option<usize>,
 	pub scripts_only: bool,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub bounds: bool,

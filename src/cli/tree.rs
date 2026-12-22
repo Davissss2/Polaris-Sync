@@ -32,9 +32,13 @@ pub struct Tree {
 	#[arg(short = 'c', long = "class")]
 	class_filter: Vec<String>,
 
-	/// Maximum number of tree nodes to return (1..500)
-	#[arg(long, default_value_t = 120)]
+	/// Maximum number of tree nodes to return (1..250)
+	#[arg(long, default_value_t = 60)]
 	max_nodes: usize,
+
+	/// Maximum direct children expanded per parent node (4..100)
+	#[arg(long, default_value_t = 24)]
+	max_children: usize,
 
 	/// Target DataModel mode: edit, server, or client
 	#[arg(short = 'm', long, default_value = "edit")]
@@ -69,6 +73,7 @@ struct TreePayload {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	class_filter: Option<Vec<String>>,
 	max_nodes: usize,
+	max_children: usize,
 	scripts_only: bool,
 	bounds: bool,
 	mode: String,
@@ -90,7 +95,8 @@ impl Tree {
 			path: self.path,
 			depth: self.depth.clamp(0, 6),
 			class_filter,
-			max_nodes: self.max_nodes.clamp(1, 500),
+			max_nodes: self.max_nodes.clamp(1, 250),
+			max_children: self.max_children.clamp(4, 100),
 			scripts_only: self.scripts_only,
 			bounds: self.bounds,
 			mode: self.mode,
@@ -113,8 +119,8 @@ impl Tree {
 		});
 		let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
 
-		if Cli::json() || self.bounds {
-			println!("{}", serde_json::to_string_pretty(&value)?);
+		if Cli::json() {
+			println!("{}", serde_json::to_string(&value)?);
 			if !ok {
 				std::process::exit(1);
 			}
@@ -122,7 +128,12 @@ impl Tree {
 		}
 
 		if ok {
-			println!("{}", serde_json::to_string_pretty(&value)?);
+			let compact = crate::cli::mcp::compact_tree_response(value);
+			if let Some(text) = compact.as_str() {
+				println!("{text}");
+			} else {
+				println!("{}", serde_json::to_string(&compact)?);
+			}
 		} else {
 			argon_error!("tree failed: {}", value["error"].as_str().unwrap_or("unknown error"));
 			std::process::exit(1);

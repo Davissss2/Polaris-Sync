@@ -59,7 +59,7 @@ impl AuditAssets {
 		)?;
 
 		if Cli::json() {
-			println!("{}", serde_json::to_string_pretty(&report)?);
+			println!("{}", serde_json::to_string(&report)?);
 			if !report.ok {
 				std::process::exit(1);
 			}

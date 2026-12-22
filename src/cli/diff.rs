@@ -70,7 +70,7 @@ impl Diff {
 		let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
 
 		if Cli::json() {
-			println!("{}", serde_json::to_string_pretty(&value)?);
+			println!("{}", serde_json::to_string(&value)?);
 			if !ok {
 				std::process::exit(1);
 			}

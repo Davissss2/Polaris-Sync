@@ -2232,6 +2232,8 @@ struct TreeBody {
 	#[serde(default = "default_max_nodes")]
 	max_nodes: usize,
 	#[serde(default)]
+	max_children: Option<usize>,
+	#[serde(default)]
 	scripts_only: bool,
 	#[serde(default)]
 	bounds: bool,
@@ -2250,7 +2252,7 @@ fn default_tree_depth() -> usize {
 }
 
 fn default_max_nodes() -> usize {
-	120
+	60
 }
 
 #[post("/tree")]
@@ -2295,7 +2297,8 @@ pub async fn studio_tree(
 			path: body.path.clone(),
 			depth: body.depth.clamp(0, 6),
 			class_filter: body.class_filter.clone(),
-			max_nodes: body.max_nodes.clamp(1, 500),
+			max_nodes: body.max_nodes.clamp(1, 250),
+			max_children: body.max_children.map(|v| v.clamp(4, 100)),
 			scripts_only: body.scripts_only,
 			bounds: body.bounds,
 		},
@@ -3494,7 +3497,11 @@ pub async fn studio_batch(
 						.get("classFilter")
 						.and_then(Value::as_array)
 						.map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
-					max_nodes: (q.get("maxNodes").and_then(Value::as_u64).unwrap_or(120) as usize).clamp(1, 500),
+					max_nodes: (q.get("maxNodes").and_then(Value::as_u64).unwrap_or(60) as usize).clamp(1, 250),
+					max_children: q
+						.get("maxChildren")
+						.and_then(Value::as_u64)
+						.map(|v| (v as usize).clamp(4, 100)),
 					scripts_only: q.get("scriptsOnly").and_then(Value::as_bool).unwrap_or(false),
 					bounds: q.get("bounds").and_then(Value::as_bool).unwrap_or(false),
 				},
