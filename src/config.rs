@@ -214,6 +214,15 @@ impl Config {
 		}
 	}
 
+	/// Reads `scripts_only` from `<dir>/polaris.toml` (or `argon.toml`) without
+	/// mutating the global `CONFIG` singleton.
+	pub fn project_scripts_only(dir: &Path) -> Option<bool> {
+		let path = Self::workspace_config_path(dir);
+		let raw = fs::read_to_string(path).ok()?;
+		let parsed: OptConfig = toml::from_str(&raw).ok()?;
+		parsed.scripts_only
+	}
+
 	#[inline]
 	fn load_specific(kind: ConfigKind) {
 		if CONFIG.read().unwrap().kind == kind {

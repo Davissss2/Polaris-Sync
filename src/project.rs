@@ -112,17 +112,18 @@ pub struct Project {
 
 impl Project {
 	pub fn load(project_path: &Path) -> Result<Self> {
-		let project = fs::read_to_string(project_path)?;
+		let clean_path = crate::util::strip_verbatim_prefix(project_path);
+		let project = fs::read_to_string(&clean_path)?;
 		let mut project: Project = serde_json::from_str(&project).with_desc(|| {
 			format!(
 				"Failed to parse project at {}",
-				project_path.display().to_string().bold()
+				clean_path.display().to_string().bold()
 			)
 		})?;
 
-		let workspace_dir = project_path.get_parent();
+		let workspace_dir = clean_path.get_parent();
 
-		project_path.clone_into(&mut project.path);
+		project.path = clean_path.clone();
 		workspace_dir.clone_into(&mut project.workspace_dir);
 
 		Ok(project)

@@ -26,6 +26,10 @@ local function isPackageDescendant(instance: Instance): boolean
 	return false
 end
 
+local function isScriptRelated(instance: Instance): boolean
+	return instance:IsA("LuaSourceContainer") or instance:FindFirstChildWhichIsA("LuaSourceContainer", true) ~= nil
+end
+
 local Processor = {}
 Processor.__index = Processor
 
@@ -315,7 +319,7 @@ function Processor:diff(snapshot: Types.Snapshot?, parent: Types.Ref, clientPrio
 			isDuplicateManagedScript
 			or (
 				(clientPriority or not ((snapshot.meta and snapshot.meta.keepUnknowns) or Config:get("KeepUnknowns")))
-				and (not onlyCode or child:IsA("LuaSourceContainer"))
+				and (not onlyCode or isScriptRelated(child))
 				and Dom.isCreatable(child.ClassName)
 			)
 		then

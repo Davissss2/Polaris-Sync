@@ -1,8 +1,8 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use colored::Colorize;
-use crossbeam_channel::{select, Sender};
+use crossbeam_channel::{bounded, select, Sender};
 use log::{debug, error, info, trace, warn};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
 	io::IsTerminal,
 	sync::{
@@ -12,7 +12,10 @@ use std::{
 	thread::Builder,
 };
 
-use super::{changes::Changes, collect_changes_luau_issues, filter_changes_scripts_only, queue::Queue, tree::Tree};
+use super::{
+	changes::Changes, collect_changes_luau_issues, consent::Consent, filter_changes_scripts_only, queue::Queue,
+	tree::Tree,
+};
 use crate::{
 	argon_error, argon_warn,
 	config::Config,
@@ -20,7 +23,7 @@ use crate::{
 	lock, logger,
 	luau_check::SyntaxIssue,
 	project::{Project, ProjectDetails},
-	server,
+	server, util,
 	vfs::{Vfs, VfsEvent},
 };
 
@@ -32,10 +35,48 @@ pub mod write;
 pub struct WriteRequest {
 	pub changes: Changes,
 	pub client_id: u32,
+	#[serde(default)]
+	pub force: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteReport {
+	pub accepted: bool,
+	pub files_written: usize,
+	pub written_paths: Vec<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub rejected_reason: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub errors: Vec<String>,
+}
+
+impl WriteReport {
+	pub fn merge(&mut self, other: WriteReport) {
+		if other.accepted {
+			self.accepted = true;
+		}
+		if self.rejected_reason.is_none() && other.rejected_reason.is_some() {
+			self.rejected_reason = other.rejected_reason;
+		}
+		for p in other.written_paths {
+			if !self.written_paths.contains(&p) {
+				self.written_paths.push(p);
+			}
+		}
+		self.files_written = self.written_paths.len();
+		self.errors.extend(other.errors);
+	}
+}
+
+struct WriteJob {
+	request: WriteRequest,
+	force: bool,
+	reply: Option<Sender<WriteReport>>,
 }
 
 pub struct Processor {
-	writer: Sender<WriteRequest>,
+	writer: Sender<WriteJob>,
 }
 
 impl Processor {
@@ -45,6 +86,7 @@ impl Processor {
 		tree: Arc<Mutex<Tree>>,
 		vfs: Arc<Vfs>,
 		project: Arc<Mutex<Project>>,
+		consent: Arc<Consent>,
 		scripts_only: Arc<AtomicBool>,
 		validate_luau: Arc<AtomicBool>,
 		validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
@@ -56,6 +98,7 @@ impl Processor {
 			tree,
 			vfs: vfs.clone(),
 			project,
+			consent,
 			scripts_only,
 			validate_luau,
 			validation_errors,
@@ -64,7 +107,7 @@ impl Processor {
 		});
 
 		let handler = handler.clone();
-		let (sender, receiver) = crossbeam_channel::unbounded();
+		let (sender, receiver) = crossbeam_channel::unbounded::<WriteJob>();
 
 		Builder::new()
 			.name("processor".into())
@@ -77,10 +120,14 @@ impl Processor {
 						recv(vfs_receiver) -> event => {
 							handler.on_vfs_event(event?);
 						}
-						recv(client_receiver) -> request => {
+						recv(client_receiver) -> job => {
+							let job = job?;
 							vfs.pause();
-							handler.on_client_event(request?);
+							let report = handler.on_client_event(job.request, job.force);
 							vfs.resume();
+							if let Some(reply) = job.reply {
+								let _ = reply.send(report);
+							}
 						}
 					}
 				}
@@ -91,7 +138,30 @@ impl Processor {
 	}
 
 	pub fn write(&self, request: WriteRequest) {
-		self.writer.send(request).unwrap();
+		let force = request.force;
+		self.writer
+			.send(WriteJob {
+				request,
+				force,
+				reply: None,
+			})
+			.unwrap();
+	}
+
+	/// Applies client syncback changes synchronously on the processor thread and
+	/// returns a verified `WriteReport` with actual files written and any errors.
+	pub fn write_sync(&self, request: WriteRequest, force: bool) -> Result<WriteReport> {
+		let (tx, rx) = bounded(1);
+		let effective_force = force || request.force;
+		self.writer
+			.send(WriteJob {
+				request,
+				force: effective_force,
+				reply: Some(tx),
+			})
+			.map_err(|err| anyhow!("Processor thread unavailable: {err}"))?;
+		rx.recv()
+			.map_err(|err| anyhow!("Processor dropped write reply before completing: {err}"))
 	}
 }
 
@@ -100,6 +170,7 @@ struct Handler {
 	tree: Arc<Mutex<Tree>>,
 	vfs: Arc<Vfs>,
 	project: Arc<Mutex<Project>>,
+	consent: Arc<Consent>,
 	scripts_only: Arc<AtomicBool>,
 	validate_luau: Arc<AtomicBool>,
 	validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
@@ -236,7 +307,7 @@ impl Handler {
 	}
 
 	#[profiling::function]
-	fn on_client_event(&self, request: WriteRequest) {
+	fn on_client_event(&self, request: WriteRequest, force: bool) -> WriteReport {
 		profiling::start_frame!();
 
 		let mut changes = request.changes;
@@ -248,15 +319,20 @@ impl Handler {
 		}
 
 		if changes.is_empty() {
-			return;
+			return WriteReport {
+				accepted: true,
+				..WriteReport::default()
+			};
 		}
 
 		trace!("Received client event: {:?} changes", changes.total());
 
-		if changes.total() > Config::new().changes_threshold {
-			// Never block the sync loop waiting for a human when there is no
-			// terminal attached, the batch is rejected instead
-			let accept = if std::io::stdin().is_terminal() {
+		let threshold = Config::new().changes_threshold;
+		if changes.total() > threshold {
+			let auto_accept = force || self.consent.is_auto_accept() || util::env_yes();
+			let accept = if auto_accept {
+				true
+			} else if std::io::stdin().is_terminal() {
 				logger::prompt(
 					&format!(
 						"You are about to apply {}, {} and {}. Do you want to continue?",
@@ -268,8 +344,9 @@ impl Handler {
 				)
 			} else {
 				argon_warn!(
-					"Rejected {} changes from the client: above changes_threshold and no terminal to confirm",
-					changes.total().to_string().bold()
+					"Rejected {} changes from the client: above changes_threshold ({}) and no terminal to confirm",
+					changes.total().to_string().bold(),
+					threshold
 				);
 
 				false
@@ -286,33 +363,81 @@ impl Handler {
 					Err(err) => warn!("Failed to disconnect client: {err}"),
 				}
 
-				return;
+				return WriteReport {
+					accepted: false,
+					files_written: 0,
+					written_paths: Vec::new(),
+					rejected_reason: Some(format!(
+						"Rejected {} changes from Studio: exceeds changes_threshold ({threshold}) without an interactive terminal or `-y` / explicit pull",
+						changes.total()
+					)),
+					errors: Vec::new(),
+				};
 			}
 		}
 
+		let workspace_dir = lock!(self.project).workspace_dir.clone();
 		let mut tree = lock!(self.tree);
+		let mut tracker = write::WriteTracker::default();
+		let mut errors = Vec::new();
 
-		let result = || -> Result<()> {
-			for snapshot in changes.additions {
-				write::apply_addition(snapshot, &mut tree, &self.vfs)?;
+		for snapshot in changes.additions {
+			let name = snapshot.name.clone();
+			if let Err(err) = write::apply_addition_tracked(snapshot, &mut tree, &self.vfs, &mut tracker) {
+				let msg = format!("Failed to apply addition '{name}': {err}");
+				error!("{msg}");
+				errors.push(msg);
 			}
+		}
 
-			for snapshot in changes.updates {
-				write::apply_update(snapshot, &mut tree, &self.vfs)?;
+		for snapshot in changes.updates {
+			let id = snapshot.id;
+			if let Err(err) = write::apply_update_tracked(snapshot, &mut tree, &self.vfs, &mut tracker) {
+				let msg = format!("Failed to apply update {id:?}: {err}");
+				error!("{msg}");
+				errors.push(msg);
 			}
+		}
 
-			for id in changes.removals {
-				write::apply_removal(id, &mut tree, &self.vfs)?;
+		for id in changes.removals {
+			if let Err(err) = write::apply_removal(id, &mut tree, &self.vfs) {
+				let msg = format!("Failed to apply removal {id:?}: {err}");
+				error!("{msg}");
+				errors.push(msg);
 			}
+		}
 
-			Ok(())
-		}();
+		if errors.is_empty() {
+			trace!("Changes applied successfully");
+		}
 
-		match result {
-			Ok(()) => trace!("Changes applied successfully"),
-			Err(err) => error!("Failed to apply changes: {err}"),
+		// Verify written paths actually exist on disk/VFS
+		let mut verified_paths = Vec::new();
+		for path in &tracker.written_paths {
+			if self.vfs.is_file(path) {
+				let display = path
+					.strip_prefix(&workspace_dir)
+					.unwrap_or(path)
+					.to_string_lossy()
+					.replace('\\', "/");
+				verified_paths.push(display);
+			} else {
+				errors.push(format!("Post-write check failed: file missing on disk: {}", path.display()));
+			}
+		}
+
+		for skipped in tracker.skipped {
+			errors.push(skipped);
 		}
 
 		self.queue.push(server::SyncbackChanges(), Some(0)).ok();
+
+		WriteReport {
+			accepted: true,
+			files_written: verified_paths.len(),
+			written_paths: verified_paths,
+			rejected_reason: None,
+			errors,
+		}
 	}
 }

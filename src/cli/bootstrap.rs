@@ -205,12 +205,10 @@ pub fn build_bootstrap_project_json(
 					"$className": "StarterPlayer",
 					"$ignoreUnknownInstances": true,
 					"StarterPlayerScripts": {
-						"$className": "StarterPlayerScripts",
 						"$ignoreUnknownInstances": true,
 						"$path": "src/StarterPlayer/StarterPlayerScripts"
 					},
 					"StarterCharacterScripts": {
-						"$className": "StarterCharacterScripts",
 						"$ignoreUnknownInstances": true,
 						"$path": "src/StarterPlayer/StarterCharacterScripts"
 					}
@@ -220,7 +218,6 @@ pub fn build_bootstrap_project_json(
 			tree.insert(
 				svc.clone(),
 				json!({
-					"$className": svc,
 					"$ignoreUnknownInstances": true,
 					"$path": format!("src/{svc}")
 				}),
@@ -244,6 +241,8 @@ struct BootstrapWriteResult {
 	project_file: PathBuf,
 	polaris_toml: PathBuf,
 	scripts_pulled: usize,
+	files_written: usize,
+	written_paths: Vec<String>,
 	total_bytes: usize,
 	per_service: BTreeMap<String, usize>,
 }
@@ -256,7 +255,8 @@ fn write_bootstrapped_workspace(
 	scripts: &[ExtractedScript],
 	force: bool,
 ) -> Result<BootstrapWriteResult> {
-	fs::create_dir_all(game_dir).with_context(|| format!("Failed to create {}", game_dir.display()))?;
+	let game_dir = util::strip_verbatim_prefix(game_dir);
+	fs::create_dir_all(&game_dir).with_context(|| format!("Failed to create {}", game_dir.display()))?;
 
 	let project_file = game_dir.join("default.project.json");
 	if project_file.exists() && !force {
@@ -276,18 +276,29 @@ fn write_bootstrapped_workspace(
 	let mut active_services: BTreeSet<String> = BTreeSet::new();
 	let mut per_service_counts: BTreeMap<String, usize> = BTreeMap::new();
 	let mut total_bytes: usize = 0;
+	let mut written_paths: Vec<String> = Vec::new();
 
 	for sc in scripts {
 		active_services.insert(sc.service.clone());
 		*per_service_counts.entry(sc.service.clone()).or_insert(0) += 1;
 
 		let rel = script_relative_path(sc);
-		let dest = src_root.join(rel);
+		let dest = src_root.join(&rel);
 		if let Some(parent) = dest.parent() {
 			fs::create_dir_all(parent)?;
 		}
 		total_bytes += sc.source.len();
 		fs::write(&dest, &sc.source).with_context(|| format!("Failed to write {}", dest.display()))?;
+		if dest.is_file() {
+			let rel_str = dest
+				.strip_prefix(&game_dir)
+				.unwrap_or(&dest)
+				.to_string_lossy()
+				.replace('\\', "/");
+			if !written_paths.contains(&rel_str) {
+				written_paths.push(rel_str);
+			}
+		}
 	}
 
 	let project_json = build_bootstrap_project_json(name, place_id, game_id, &active_services);
@@ -301,10 +312,13 @@ fn write_bootstrapped_workspace(
 		)?;
 	}
 
+	let files_written = written_paths.len();
 	Ok(BootstrapWriteResult {
 		project_file,
 		polaris_toml,
 		scripts_pulled: scripts.len(),
+		files_written,
+		written_paths,
 		total_bytes,
 		per_service: per_service_counts,
 	})
@@ -318,7 +332,7 @@ pub fn run_bootstrap(
 	pull_scripts: bool,
 	timeout_ms: u64,
 ) -> Result<Value> {
-	let game_dir = raw_dir.resolve()?;
+	let game_dir = util::strip_verbatim_prefix(&raw_dir.resolve()?);
 	let project_file_check = game_dir.join("default.project.json");
 	if project_file_check.exists() && !force {
 		bail!(
@@ -490,39 +504,100 @@ return {{
 	let place_id = (extracted.place_id != 0).then_some(extracted.place_id);
 	let game_id = (extracted.game_id != 0).then_some(extracted.game_id);
 
+	let reported_script_count = exec_res
+		.result
+		.get("scriptCount")
+		.and_then(Value::as_u64)
+		.unwrap_or(0) as usize;
+
 	let written = write_bootstrapped_workspace(&game_dir, &project_name, place_id, game_id, &extracted.scripts, force)?;
 	let project_file = written.project_file;
 	let polaris_toml = written.polaris_toml;
 	let scripts_pulled = written.scripts_pulled;
+	let files_written = written.files_written;
+	let written_sample: Vec<String> = written.written_paths.iter().take(50).cloned().collect();
 	let total_bytes = written.total_bytes;
 	let per_service = written.per_service;
 
+	// Post-write verification: never claim ok: true if Studio had scripts but 0 files hit disk
+	if pull_scripts && (reported_script_count > 0 || scripts_pulled > 0) && files_written == 0 {
+		return Ok(json!({
+			"ok": false,
+			"errorCode": "BOOTSTRAP_ZERO_FILES_WRITTEN",
+			"error": format!(
+				"Studio reported {} script(s) (decoded {}), but 0 `.luau` files were written to disk under {}",
+				reported_script_count,
+				scripts_pulled,
+				game_dir.display()
+			),
+			"name": project_name,
+			"directory": game_dir.to_string_lossy(),
+			"projectFile": project_file.to_string_lossy(),
+			"scriptsPulled": scripts_pulled,
+			"filesWritten": 0,
+			"writtenPaths": [],
+		}));
+	}
+
 	// Auto-register the new project on any running multi-project/workspace daemon
+	// (including the active target daemon even when it only had 1 mounted route so far)
 	let mut daemon_registered = false;
-	let project_str = project_file.to_string_lossy().to_string();
+	let mut registered_scripts_only: Option<bool> = None;
+	let project_str = util::strip_verbatim_prefix(&project_file).to_string_lossy().to_string();
+	let mut candidate_targets: Vec<client_util::TargetSession> = Vec::new();
+	let mut seen_addrs: BTreeSet<String> = BTreeSet::new();
+
+	if seen_addrs.insert(target.address.clone()) {
+		candidate_targets.push(target.clone());
+	}
 	if let Ok(all) = sessions::get_all() {
 		for (_sid, sess) in all {
 			let Some(addr) = sess.get_address() else {
 				continue;
 			};
-			if sess.projects.len() > 1 {
-				let t = client_util::TargetSession {
-					address: addr.clone(),
+			if sess.projects.len() > 1 && seen_addrs.insert(addr.clone()) {
+				candidate_targets.push(client_util::TargetSession {
+					address: addr,
 					project_header: None,
 					session_id: None,
 					pid: Some(sess.pid),
-				};
-				if client_util::with_headers_timeout(
-					client
-						.post(format!("{addr}/routes/register"))
-						.json(&json!({ "project": project_str })),
-					&t,
-					2000,
-				)
-				.send()
-				.is_ok_and(|r| r.status().is_success())
-				{
-					daemon_registered = true;
+				});
+			}
+		}
+	}
+
+	for t in candidate_targets {
+		// Check whether this daemon is a workspace/multi-project daemon before registering
+		let is_workspace_or_multi = client_util::with_headers_timeout(
+			client.get(format!("{}/status", t.address)),
+			&t,
+			2000,
+		)
+		.send()
+		.ok()
+		.and_then(|r| r.json::<Value>().ok())
+		.is_some_and(|st| {
+			st.get("multiProject").and_then(Value::as_bool).unwrap_or(false)
+				|| st.get("workspaceDir").and_then(Value::as_str).is_some()
+		});
+
+		if !is_workspace_or_multi {
+			continue;
+		}
+
+		if let Ok(resp) = client_util::with_headers_timeout(
+			client
+				.post(format!("{}/routes/register", t.address))
+				.json(&json!({ "project": project_str, "scriptsOnly": true })),
+			&t,
+			3000,
+		)
+		.send()
+		{
+			if resp.status().is_success() {
+				daemon_registered = true;
+				if let Ok(info) = resp.json::<Value>() {
+					registered_scripts_only = info.get("scriptsOnly").and_then(Value::as_bool);
 				}
 			}
 		}
@@ -537,9 +612,12 @@ return {{
 		"placeId": place_id,
 		"gameId": game_id,
 		"scriptsPulled": scripts_pulled,
+		"filesWritten": files_written,
+		"writtenPaths": written_sample,
 		"totalBytes": total_bytes,
 		"services": per_service,
 		"daemonRegistered": daemon_registered,
+		"scriptsOnly": registered_scripts_only.unwrap_or(true),
 	}))
 }
 

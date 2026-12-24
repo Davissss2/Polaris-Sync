@@ -425,7 +425,8 @@ impl Serve {
 			if !project.is_place() {
 				bail!("Cannot serve non-place project: {}", resolved.to_string().bold());
 			}
-			let core = Core::new_with_options(project, true, scripts_only, validate_luau)?;
+			let proj_scripts_only = scripts_only || Config::project_scripts_only(&project.workspace_dir).unwrap_or(false);
+			let core = Core::new_with_options(project, true, proj_scripts_only, validate_luau)?;
 			if auto_accept {
 				core.consent().set_auto_accept(true);
 			}
@@ -467,7 +468,8 @@ impl Serve {
 		});
 
 		let token = resolve_token(self.secure)?;
-		let server = Server::new_multi(cores, &host, port, token);
+		let server =
+			Server::new_multi_with_defaults(cores, &host, port, token, scripts_only, validate_luau, auto_accept);
 
 		if !self.no_switch_plugin {
 			if let Ok(target) = crate::plugin_target::write_target(&host, port, Vec::new(), None) {
@@ -529,7 +531,9 @@ impl Serve {
 		for proj_path in discovered {
 			match Project::load(&proj_path) {
 				Ok(project) if project.is_place() => {
-					match Core::new_with_options(project, true, scripts_only, validate_luau) {
+					let proj_scripts_only =
+						scripts_only || Config::project_scripts_only(&project.workspace_dir).unwrap_or(false);
+					match Core::new_with_options(project, true, proj_scripts_only, validate_luau) {
 						Ok(core) => {
 							if auto_accept {
 								core.consent().set_auto_accept(true);
@@ -600,7 +604,16 @@ impl Serve {
 			})
 			.collect();
 
-		let server = Server::new_workspace(cores, ws_dir.clone(), &host, port, token);
+		let server = Server::new_workspace_with_defaults(
+			cores,
+			ws_dir.clone(),
+			&host,
+			port,
+			token,
+			scripts_only,
+			validate_luau,
+			auto_accept,
+		);
 
 		if !self.no_switch_plugin {
 			if let Ok(target) = crate::plugin_target::write_target(&host, port, Vec::new(), None) {

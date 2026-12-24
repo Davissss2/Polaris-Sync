@@ -681,7 +681,7 @@ function Core:__startSyncLoop()
 	end)
 end
 
-function Core:__serializeDiffChanges(changes: Types.Changes)
+function Core:__serializeDiffChanges(changes: Types.Changes, onlyCode: boolean?)
 	local additions = {}
 	for _, snap in changes.additions do
 		local parent = self.tree:getInstance(snap.parent)
@@ -714,15 +714,38 @@ function Core:__serializeDiffChanges(changes: Types.Changes)
 	end
 
 	local removals = {}
-	for _, obj in changes.removals do
-		local inst = if typeof(obj) == "Instance" then obj else self.tree:getInstance(obj)
+	local function pushRemoval(inst: Instance)
+		if string.sub(inst.Name, 1, 17) == "__PolarisPlaytest" then
+			return
+		end
 		table.insert(removals, {
 			kind = "remove",
-			name = if inst then inst.Name else "?",
-			className = if inst then inst.ClassName else "?",
-			path = if inst then inst:GetFullName() else "?",
+			name = inst.Name,
+			className = inst.ClassName,
+			path = inst:GetFullName(),
 			properties = {},
 		})
+	end
+
+	for _, obj in changes.removals do
+		local inst = if typeof(obj) == "Instance" then obj else self.tree:getInstance(obj)
+		if inst and onlyCode and not inst:IsA("LuaSourceContainer") then
+			for _, desc in ipairs(inst:GetDescendants()) do
+				if desc:IsA("LuaSourceContainer") then
+					pushRemoval(desc)
+				end
+			end
+		elseif inst then
+			pushRemoval(inst)
+		else
+			table.insert(removals, {
+				kind = "remove",
+				name = "?",
+				className = "?",
+				path = "?",
+				properties = {},
+			})
+		end
 	end
 
 	return additions, updates, removals
@@ -913,11 +936,12 @@ function Core:__handleDiffRequest(data: Types.DiffRequest)
 		local ok, err = pcall(function()
 			local snapshot = self.client:getSnapshot():expect()
 			self.processor:reconcile(snapshot)
+			local onlyCode = self.processor.read:isOnlyCode()
 			local changes = Changes.new()
 			for _, child in snapshot.children do
-				changes:join(self.processor:diff(child, snapshot.id, false))
+				changes:join(self.processor:diff(child, snapshot.id, onlyCode))
 			end
-			local additions, updates, removals = self:__serializeDiffChanges(changes)
+			local additions, updates, removals = self:__serializeDiffChanges(changes, onlyCode)
 			local visualState = nil
 			if data.includeVisual ~= false then
 				local vOk, vState = pcall(function()
@@ -929,6 +953,7 @@ function Core:__handleDiffRequest(data: Types.DiffRequest)
 			end
 			self.client:sendRpcResult(data.requestId, {
 				ok = true,
+				studioDiffV2 = true,
 				additions = additions,
 				updates = updates,
 				removals = removals,
@@ -968,7 +993,7 @@ function Core:__handlePullRequest(data: Types.PullRequest)
 			local removalsCount = #reversed.removals
 
 			if not isDryRun and reversed:total() > 0 then
-				self.client:write(reversed):expect()
+				self.client:write(reversed, true):expect()
 			end
 
 			self.client:sendRpcResult(data.requestId, {

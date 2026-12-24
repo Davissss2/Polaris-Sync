@@ -8,7 +8,11 @@ use rbx_dom_weak::types::Variant;
 use rbx_reflection::{ClassTag, ReflectionDatabase};
 use roblox_install::RobloxStudio;
 use serde::Serialize;
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+	env, fs,
+	path::{Path, PathBuf},
+	process::Command,
+};
 use uuid::Uuid;
 
 use crate::{ext::ResultExt, Properties};
@@ -253,6 +257,22 @@ pub fn env_backtrace() -> bool {
 pub fn env_yes() -> bool {
 	let yes = env::var("RUST_YES").unwrap_or("0".into());
 	yes == "1"
+}
+
+/// Removes Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) so paths stay
+/// clean in JSON responses, VFS matching, and relative `$path` joins.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+	#[cfg(target_os = "windows")]
+	{
+		let raw = path.to_string_lossy();
+		if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+			return PathBuf::from(format!(r"\\{unc}"));
+		}
+		if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+			return PathBuf::from(stripped);
+		}
+	}
+	path.to_path_buf()
 }
 
 /// Returns line of code count from snapshot's properties

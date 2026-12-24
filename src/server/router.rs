@@ -14,9 +14,11 @@ use std::{
 };
 
 use crate::{
+	config::Config,
 	core::Core,
 	project::{self, Project},
 	server::{self, Auth},
+	util,
 };
 
 #[derive(Clone)]
@@ -48,6 +50,7 @@ pub struct Router {
 	workspace_dir: RwLock<Option<PathBuf>>,
 	default_scripts_only: RwLock<bool>,
 	default_validate_luau: RwLock<bool>,
+	default_auto_accept: RwLock<bool>,
 	expected_playtest: RwLock<Option<(String, Instant)>>,
 }
 
@@ -55,9 +58,11 @@ pub struct Router {
 /// (e.g. `games/*/default.project.json`, falling back to `games/*/*.project.json`,
 /// or a direct `<dir>/default.project.json`).
 pub fn discover_workspace_projects(workspace_dir: &Path) -> Result<Vec<PathBuf>, String> {
-	let root = workspace_dir
-		.canonicalize()
-		.unwrap_or_else(|_| workspace_dir.to_path_buf());
+	let root = util::strip_verbatim_prefix(
+		&workspace_dir
+			.canonicalize()
+			.unwrap_or_else(|_| workspace_dir.to_path_buf()),
+	);
 	if !root.is_dir() {
 		return Err(format!("Workspace directory does not exist: {}", root.display()));
 	}
@@ -111,10 +116,11 @@ pub fn discover_workspace_projects(workspace_dir: &Path) -> Result<Vec<PathBuf>,
 
 impl Router {
 	pub fn single(core: Arc<Core>) -> Self {
-		let project_path = core.project().path.clone();
+		let project_path = util::strip_verbatim_prefix(&core.project().path);
 		let key = route_key(&project_path);
 		let scripts_only = core.scripts_only();
 		let validate_luau = core.validate_luau();
+		let auto_accept = core.consent().is_auto_accept() || util::env_yes();
 
 		Self {
 			routes: RwLock::new(vec![RouteEntry {
@@ -126,6 +132,7 @@ impl Router {
 			workspace_dir: RwLock::new(None),
 			default_scripts_only: RwLock::new(scripts_only),
 			default_validate_luau: RwLock::new(validate_luau),
+			default_auto_accept: RwLock::new(auto_accept),
 			expected_playtest: RwLock::new(None),
 		}
 	}
@@ -133,10 +140,11 @@ impl Router {
 	pub fn multi(cores: Vec<Arc<Core>>) -> Self {
 		let scripts_only = cores.first().is_some_and(|c| c.scripts_only());
 		let validate_luau = cores.first().is_none_or(|c| c.validate_luau());
+		let auto_accept = cores.first().is_some_and(|c| c.consent().is_auto_accept()) || util::env_yes();
 		let entries = cores
 			.into_iter()
 			.map(|core| {
-				let project_path = core.project().path.clone();
+				let project_path = util::strip_verbatim_prefix(&core.project().path);
 				let key = route_key(&project_path);
 				RouteEntry {
 					key,
@@ -152,13 +160,41 @@ impl Router {
 			workspace_dir: RwLock::new(None),
 			default_scripts_only: RwLock::new(scripts_only),
 			default_validate_luau: RwLock::new(validate_luau),
+			default_auto_accept: RwLock::new(auto_accept),
 			expected_playtest: RwLock::new(None),
 		}
 	}
 
 	pub fn with_workspace_dir(self, dir: PathBuf) -> Self {
-		*self.workspace_dir.write().unwrap() = Some(dir);
+		*self.workspace_dir.write().unwrap() = Some(util::strip_verbatim_prefix(&dir));
 		self
+	}
+
+	pub fn with_default_scripts_only(self, enabled: bool) -> Self {
+		*self.default_scripts_only.write().unwrap() = enabled;
+		self
+	}
+
+	pub fn with_default_validate_luau(self, enabled: bool) -> Self {
+		*self.default_validate_luau.write().unwrap() = enabled;
+		self
+	}
+
+	pub fn with_default_auto_accept(self, enabled: bool) -> Self {
+		*self.default_auto_accept.write().unwrap() = enabled;
+		self
+	}
+
+	pub fn default_scripts_only(&self) -> bool {
+		*self.default_scripts_only.read().unwrap()
+	}
+
+	pub fn default_validate_luau(&self) -> bool {
+		*self.default_validate_luau.read().unwrap()
+	}
+
+	pub fn default_auto_accept(&self) -> bool {
+		*self.default_auto_accept.read().unwrap()
 	}
 
 	pub fn workspace_dir(&self) -> Option<PathBuf> {
@@ -502,6 +538,13 @@ impl Router {
 			.core
 			.reload_project_binding()
 			.map_err(|e| format!("Failed to reload project binding: {e}"))?;
+		let ws_dir = entry.core.project().workspace_dir.clone();
+		let daemon_scripts_only = self.default_scripts_only();
+		if let Some(proj_scripts_only) = Config::project_scripts_only(&ws_dir) {
+			entry.core.set_scripts_only(daemon_scripts_only || proj_scripts_only);
+		} else if daemon_scripts_only {
+			entry.core.set_scripts_only(true);
+		}
 		Ok(route_info(&entry.key, &entry.core))
 	}
 
@@ -512,8 +555,9 @@ impl Router {
 			return Ok(self.list_routes());
 		};
 		let discovered = discover_workspace_projects(&ws_dir)?;
-		let scripts_only = *self.default_scripts_only.read().unwrap();
-		let validate_luau = *self.default_validate_luau.read().unwrap();
+		let daemon_scripts_only = self.default_scripts_only();
+		let validate_luau = self.default_validate_luau();
+		let auto_accept = self.default_auto_accept() || util::env_yes();
 
 		for path in discovered {
 			let key = route_key(&path);
@@ -523,11 +567,21 @@ impl Router {
 			};
 			if let Some(core) = existing {
 				let _ = core.reload_project_binding();
+				let proj_dir = core.project().workspace_dir.clone();
+				if daemon_scripts_only || Config::project_scripts_only(&proj_dir).unwrap_or(false) {
+					core.set_scripts_only(true);
+				}
 				continue;
 			}
 			if let Ok(proj) = Project::load(&path) {
 				if proj.is_place() {
-					if let Ok(core) = Core::new_with_options(proj, true, scripts_only, validate_luau) {
+					let effective_scripts_only = daemon_scripts_only
+						|| Config::project_scripts_only(&proj.workspace_dir).unwrap_or(false)
+						|| Config::new().scripts_only;
+					if let Ok(core) = Core::new_with_options(proj, true, effective_scripts_only, validate_luau) {
+						if auto_accept {
+							core.consent().set_auto_accept(true);
+						}
 						self.add_route(Arc::new(core));
 					}
 				}
@@ -565,14 +619,14 @@ fn matches_place_name(entry: &RouteEntry, norm_place: &str) -> bool {
 }
 
 fn route_key(path: &Path) -> String {
-	path.canonicalize()
-		.unwrap_or_else(|_| path.to_path_buf())
+	util::strip_verbatim_prefix(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
 		.to_string_lossy()
 		.to_lowercase()
 }
 
 fn matches_hint(entry: &RouteEntry, hint: &str) -> bool {
-	let norm_hint = hint.trim().to_lowercase();
+	let cleaned_hint = util::strip_verbatim_prefix(Path::new(hint.trim()));
+	let norm_hint = cleaned_hint.to_string_lossy().to_lowercase();
 	if entry.key == norm_hint {
 		return true;
 	}
@@ -589,22 +643,25 @@ fn matches_hint(entry: &RouteEntry, hint: &str) -> bool {
 			return true;
 		}
 	}
-	if entry
-		.project_path
+	if util::strip_verbatim_prefix(&entry.project_path)
 		.to_string_lossy()
 		.to_lowercase()
 		.ends_with(&norm_hint)
 	{
 		return true;
 	}
-	if let Ok(canon) = Path::new(hint).canonicalize() {
-		let canon_str = canon.to_string_lossy().to_lowercase();
+	if let Ok(canon) = Path::new(hint.trim()).canonicalize() {
+		let canon_str = util::strip_verbatim_prefix(&canon).to_string_lossy().to_lowercase();
 		if canon_str == entry.key {
 			return true;
 		}
 		if let Some(parent) = entry.project_path.parent() {
 			if let Ok(parent_canon) = parent.canonicalize() {
-				if parent_canon.to_string_lossy().to_lowercase() == canon_str {
+				if util::strip_verbatim_prefix(&parent_canon)
+					.to_string_lossy()
+					.to_lowercase()
+					== canon_str
+				{
 					return true;
 				}
 			}
@@ -654,7 +711,7 @@ fn route_info(key: &str, core: &Arc<Core>) -> RouteInfo {
 	RouteInfo {
 		key: key.to_owned(),
 		name: project.name.clone(),
-		project: project.path.to_string_lossy().to_string(),
+		project: util::strip_verbatim_prefix(&project.path).to_string_lossy().to_string(),
 		game_id: project.game_id,
 		place_ids: project.place_ids.clone(),
 		clients: core.queue().clients(),
@@ -702,15 +759,21 @@ pub async fn register_route(
 		return HttpResponse::BadRequest().body("Cannot serve non-place project");
 	}
 
-	let core = match body.scripts_only {
-		Some(scripts_only) => {
-			Core::new_with_options(project, true, scripts_only, crate::config::Config::new().validate_luau)
-		}
-		None => Core::new(project, true),
-	};
+	let daemon_scripts_only = router.default_scripts_only();
+	let project_scripts_only = Config::project_scripts_only(&project.workspace_dir).unwrap_or(false);
+	let effective_scripts_only = body
+		.scripts_only
+		.unwrap_or_else(|| daemon_scripts_only || project_scripts_only || Config::new().scripts_only);
+	let validate_luau = router.default_validate_luau();
+	let auto_accept = router.default_auto_accept() || util::env_yes();
+
+	let core = Core::new_with_options(project, true, effective_scripts_only, validate_luau);
 
 	match core {
 		Ok(core) => {
+			if auto_accept {
+				core.consent().set_auto_accept(true);
+			}
 			let info = router.add_route(Arc::new(core));
 			HttpResponse::Ok().json(info)
 		}

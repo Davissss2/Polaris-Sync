@@ -35,10 +35,10 @@ use crate::{
 	luau_check::{self, SyntaxIssue},
 	server::{
 		self, AabbOverlapRequest, ApplyLightingRequest, Auth, CompileCheckRequest, DiagnoseRequest, DiffRequest,
-		GetLogsRequest, InspectFileRequest, InspectInstanceRequest, InstallMeshRequest, PullInstanceRequest,
-		PullRequest, PushInstanceRequest, RaycastAuditRequest, ResolveAssetsRequest, Router, SavePlaceRequest,
-		SearchRequest, SetPropsRequest, SmokeProbeRequest, SyncAckRequest, SyncChanges, TerrainSplineRequest,
-		TreeRequest, VerifySyncRequest,
+		ExecuteCode, GetLogsRequest, InspectFileRequest, InspectInstanceRequest, InstallMeshRequest,
+		PullInstanceRequest, PullRequest, PushInstanceRequest, RaycastAuditRequest, ResolveAssetsRequest, Router,
+		SavePlaceRequest, SearchRequest, SetPropsRequest, SmokeProbeRequest, SyncAckRequest, SyncChanges,
+		TerrainSplineRequest, TreeRequest, VerifySyncRequest,
 	},
 	util,
 };
@@ -907,6 +907,109 @@ pub fn compute_visual_drift_and_summary(prev: Option<&Value>, curr: &Value) -> (
 	(drift, summary)
 }
 
+async fn collect_studio_only_scripts_fallback(
+	core: &Arc<crate::core::Core>,
+	timeout: Duration,
+) -> Option<Vec<Value>> {
+	let (exec_id, rx) = core.rpc().register();
+	if core.try_begin_exec("edit", &exec_id).is_err() {
+		core.rpc().cancel(&exec_id);
+		return None;
+	}
+
+	let scan_luau = r#"
+local SERVICES = {
+	"ReplicatedFirst", "ReplicatedStorage", "ServerScriptService",
+	"ServerStorage", "StarterGui", "StarterPack", "StarterPlayer",
+	"Workspace", "Lighting", "SoundService",
+}
+local found = {}
+for _, svcName in ipairs(SERVICES) do
+	local okSvc, svc = pcall(function() return game:GetService(svcName) end)
+	if okSvc and svc then
+		local function walk(parent, prefix)
+			for _, child in ipairs(parent:GetChildren()) do
+				if string.sub(child.Name, 1, 17) == "__PolarisPlaytest" then
+					continue
+				end
+				local fullPath = prefix .. "." .. child.Name
+				if child:IsA("LuaSourceContainer") then
+					table.insert(found, {
+						kind = "remove",
+						name = child.Name,
+						className = child.ClassName,
+						path = fullPath,
+						properties = {},
+					})
+				end
+				if #child:GetChildren() > 0 then
+					walk(child, fullPath)
+				end
+			end
+		end
+		walk(svc, svcName)
+	end
+end
+return found
+"#;
+
+	let timeout_ms = timeout.as_millis().min(10_000) as u64;
+	if core
+		.queue()
+		.push_to_role(
+			ExecuteCode {
+				code: scan_luau.to_owned(),
+				request_id: Some(exec_id.clone()),
+				mode: Some(String::from("edit")),
+				rollback: false,
+				timeout_ms: Some(timeout_ms),
+			},
+			"edit",
+		)
+		.is_err()
+	{
+		core.end_exec("edit", &exec_id);
+		core.rpc().cancel(&exec_id);
+		return None;
+	}
+
+	let rpc = core.rpc();
+	let id_clone = exec_id.clone();
+	let wait_res = web::block(move || rpc.wait_json(&id_clone, rx, Duration::from_millis(timeout_ms + 1000))).await;
+	core.end_exec("edit", &exec_id);
+
+	let Ok(Ok(exec_val)) = wait_res else {
+		return None;
+	};
+	if exec_val.get("ok").and_then(Value::as_bool) != Some(true) {
+		return None;
+	}
+	let studio_scripts = exec_val.get("result").and_then(Value::as_array)?;
+
+	let local_map = core.collect_project_map(true, None, 10_000, false);
+	let local_paths: std::collections::HashSet<String> = local_map
+		.get("entries")
+		.and_then(Value::as_array)
+		.map(|arr| {
+			arr.iter()
+				.filter_map(|e| e.get("robloxPath").and_then(Value::as_str).map(str::to_owned))
+				.collect()
+		})
+		.unwrap_or_default();
+
+	let missing: Vec<Value> = studio_scripts
+		.iter()
+		.filter(|item| {
+			item.get("path")
+				.and_then(Value::as_str)
+				.is_some_and(|p| !local_paths.contains(p))
+		})
+		.cloned()
+		.collect();
+
+	Some(missing)
+}
+
 #[post("/diff")]
 pub async fn diff(
 	http_request: HttpRequest,
@@ -971,6 +1074,30 @@ pub async fn diff(
 
 	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
 		Ok(Ok(mut value)) => {
+			let studio_diff_v2 = value
+				.as_object_mut()
+				.and_then(|o| o.remove("studioDiffV2"))
+				.and_then(|v| v.as_bool())
+				.unwrap_or(false);
+
+			// Older Studio plugins passed `clientPriority = false` to `Processor:diff`,
+			// causing `$ignoreUnknownInstances: true` to hide Studio-only scripts when
+			// local disk is empty. Fall back to a read-only script inventory diff.
+			let removals_empty = value
+				.get("removals")
+				.and_then(Value::as_array)
+				.is_none_or(Vec::is_empty);
+			if scripts_only && !studio_diff_v2 && removals_empty && value.get("ok").and_then(Value::as_bool) == Some(true)
+			{
+				if let Some(missing) = collect_studio_only_scripts_fallback(&core, timeout).await {
+					if !missing.is_empty() {
+						if let Some(obj) = value.as_object_mut() {
+							obj.insert(String::from("removals"), Value::Array(missing));
+						}
+					}
+				}
+			}
+
 			if include_visual {
 				if let Some(curr_visual) = value.as_object_mut().and_then(|o| o.remove("visualState")) {
 					if !curr_visual.is_null() {
@@ -1047,6 +1174,11 @@ pub async fn pull(
 	}
 
 	let scripts_only = body.scripts_only.unwrap_or_else(|| core.scripts_only());
+	let _pull_guard = if !body.dry_run {
+		Some(core.begin_pull_session())
+	} else {
+		None
+	};
 	let (request_id, rx) = core.rpc().register();
 
 	if let Err(err) = core.queue().push_to_role(
@@ -1069,7 +1201,72 @@ pub async fn pull(
 	let id_clone = request_id.clone();
 
 	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
-		Ok(Ok(value)) => HttpResponse::Ok().json(value),
+		Ok(Ok(mut value)) => {
+			if body.dry_run {
+				if let Some(obj) = value.as_object_mut() {
+					obj.insert(String::from("filesWritten"), serde_json::json!(0));
+					obj.insert(String::from("writtenPaths"), serde_json::json!([]));
+				}
+				return HttpResponse::Ok().json(value);
+			}
+
+			let report = core.take_pull_write_report();
+			let workspace_dir = core.project().workspace_dir.clone();
+			let mut verified_paths: Vec<String> = Vec::new();
+			for rel in &report.written_paths {
+				let candidate = {
+					let p = PathBuf::from(rel);
+					if p.is_absolute() {
+						p
+					} else {
+						workspace_dir.join(&p)
+					}
+				};
+				if candidate.is_file() || core.vfs().is_file(&candidate) {
+					verified_paths.push(rel.clone());
+				}
+			}
+			let files_written = verified_paths.len();
+			let sample_paths: Vec<String> = verified_paths.iter().take(50).cloned().collect();
+
+			let reported_ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+			let additions = value.get("additions").and_then(Value::as_u64).unwrap_or(0);
+			let updates = value.get("updates").and_then(Value::as_u64).unwrap_or(0);
+
+			if let Some(obj) = value.as_object_mut() {
+				obj.insert(String::from("filesWritten"), serde_json::json!(files_written));
+				obj.insert(String::from("writtenPaths"), serde_json::json!(sample_paths));
+				if !report.errors.is_empty() {
+					obj.insert(String::from("writeErrors"), serde_json::json!(report.errors));
+				}
+
+				if let Some(ref reason) = report.rejected_reason {
+					obj.insert(String::from("ok"), serde_json::json!(false));
+					obj.insert(String::from("errorCode"), serde_json::json!("PULL_WRITE_REJECTED"));
+					obj.insert(String::from("error"), serde_json::json!(reason));
+				} else if reported_ok && (additions > 0 || updates > 0) && files_written == 0 {
+					let detail = if report.errors.is_empty() {
+						format!(
+							"Studio reported +{additions} ~{updates} changes to pull, but 0 files were written to disk under {}. Check default.project.json $path mappings and daemon write logs.",
+							util::strip_verbatim_prefix(&workspace_dir).display()
+						)
+					} else {
+						format!(
+							"Studio reported +{additions} ~{updates} changes to pull, but 0 files were written to disk: {}",
+							report.errors.join("; ")
+						)
+					};
+					obj.insert(String::from("ok"), serde_json::json!(false));
+					obj.insert(
+						String::from("errorCode"),
+						serde_json::json!("PULL_ZERO_FILES_WRITTEN"),
+					);
+					obj.insert(String::from("error"), serde_json::json!(detail));
+				}
+			}
+
+			HttpResponse::Ok().json(value)
+		}
 		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
 			"ok": false,
 			"error": err.to_string(),

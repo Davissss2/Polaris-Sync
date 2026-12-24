@@ -22,7 +22,7 @@ use self::{
 	changes::Changes,
 	consent::Consent,
 	meta::{Meta, SourceEntry},
-	processor::{read, Processor},
+	processor::{read, Processor, WriteReport},
 	queue::Queue,
 	rpc::RpcBroker,
 	tree::Tree,
@@ -123,7 +123,21 @@ pub struct Core {
 	active_execs: Mutex<HashMap<String, (String, Instant)>>,
 	/// Timestamp of the last exec timeout per mode (cleared when any `/exec/result` arrives)
 	last_exec_timeout: Mutex<HashMap<String, Instant>>,
+	/// Whether an explicit `/pull` request is actively accepting Studio -> disk writes
+	active_pull: AtomicBool,
+	/// Accumulated verified write report for the active `/pull` request
+	pull_write_report: Mutex<WriteReport>,
 	vfs: Arc<Vfs>,
+}
+
+pub struct PullSessionGuard<'a> {
+	core: &'a Core,
+}
+
+impl Drop for PullSessionGuard<'_> {
+	fn drop(&mut self) {
+		self.core.active_pull.store(false, Ordering::SeqCst);
+	}
 }
 
 impl Core {
@@ -172,6 +186,7 @@ impl Core {
 			tree.clone(),
 			vfs.clone(),
 			project.clone(),
+			consent.clone(),
 			scripts_only.clone(),
 			validate_luau.clone(),
 			validation_errors.clone(),
@@ -201,6 +216,8 @@ impl Core {
 			last_visual_state: Mutex::new(None),
 			active_execs: Mutex::new(HashMap::new()),
 			last_exec_timeout: Mutex::new(HashMap::new()),
+			active_pull: AtomicBool::new(false),
+			pull_write_report: Mutex::new(WriteReport::default()),
 			vfs,
 		})
 	}
@@ -225,6 +242,7 @@ impl Core {
 			tree.clone(),
 			vfs.clone(),
 			project.clone(),
+			consent.clone(),
 			scripts_only.clone(),
 			validate_luau.clone(),
 			validation_errors.clone(),
@@ -252,8 +270,28 @@ impl Core {
 			last_visual_state: Mutex::new(None),
 			active_execs: Mutex::new(HashMap::new()),
 			last_exec_timeout: Mutex::new(HashMap::new()),
+			active_pull: AtomicBool::new(false),
+			pull_write_report: Mutex::new(WriteReport::default()),
 			vfs,
 		})
+	}
+
+	pub fn begin_pull_session(&self) -> PullSessionGuard<'_> {
+		*lock!(self.pull_write_report) = WriteReport::default();
+		self.active_pull.store(true, Ordering::SeqCst);
+		PullSessionGuard { core: self }
+	}
+
+	pub fn is_pull_active(&self) -> bool {
+		self.active_pull.load(Ordering::SeqCst)
+	}
+
+	pub fn record_pull_write(&self, report: WriteReport) {
+		lock!(self.pull_write_report).merge(report);
+	}
+
+	pub fn take_pull_write_report(&self) -> WriteReport {
+		std::mem::take(&mut *lock!(self.pull_write_report))
 	}
 
 	pub fn live_only(&self) -> bool {
@@ -1300,9 +1338,15 @@ impl Core {
 
 				let nested = walk(child.children(), tree, scripts_only);
 
+				let is_project_mount = matches!(
+					meta.source.get(),
+					meta::SourceKind::Project(_, _, node, _) if node.path.is_some()
+				);
+
 				if scripts_only
 					&& !util::is_script(&child.class)
 					&& !util::is_service(&child.class)
+					&& !is_project_mount
 					&& nested.is_empty()
 				{
 					continue;
@@ -1639,18 +1683,31 @@ fn detect_require_cycles(
 	}
 }
 
-fn snapshot_contains_script(snapshot: &Snapshot) -> bool {
-	if util::is_script(&snapshot.class) {
-		return true;
+fn prune_snapshot_scripts_only(mut snapshot: Snapshot) -> Option<Snapshot> {
+	let is_self_script = util::is_script(&snapshot.class);
+	snapshot.children = snapshot
+		.children
+		.into_iter()
+		.filter_map(prune_snapshot_scripts_only)
+		.collect();
+	if is_self_script || !snapshot.children.is_empty() {
+		Some(snapshot)
+	} else {
+		None
 	}
-	snapshot.children.iter().any(snapshot_contains_script)
 }
 
 pub fn filter_changes_scripts_only(changes: Changes, tree: &Tree) -> Changes {
 	let mut filtered = Changes::new();
 
-	for added in changes.additions {
-		if util::is_script(&added.class) || added.children.iter().any(snapshot_contains_script) {
+	for mut added in changes.additions {
+		let is_self_script = util::is_script(&added.class);
+		added.children = added
+			.children
+			.into_iter()
+			.filter_map(prune_snapshot_scripts_only)
+			.collect();
+		if is_self_script || !added.children.is_empty() {
 			filtered.additions.push(added);
 		}
 	}

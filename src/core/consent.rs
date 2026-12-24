@@ -38,6 +38,10 @@ impl Consent {
 		self.auto_accept.store(enabled, Ordering::Relaxed);
 	}
 
+	pub fn is_auto_accept(&self) -> bool {
+		self.auto_accept.load(Ordering::Relaxed)
+	}
+
 	/// Registers a prompt the plugin is waiting on. The interface shows one at
 	/// a time, so a new one replaces whatever was there
 	pub fn announce(&self, mut pending: Pending) {

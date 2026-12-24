@@ -527,6 +527,28 @@ impl Server {
 		}
 	}
 
+	pub fn new_multi_with_defaults(
+		cores: Vec<Arc<Core>>,
+		host: &str,
+		port: u16,
+		token: Option<String>,
+		scripts_only: bool,
+		validate_luau: bool,
+		auto_accept: bool,
+	) -> Self {
+		Self {
+			router: Arc::new(
+				Router::multi(cores)
+					.with_default_scripts_only(scripts_only)
+					.with_default_validate_luau(validate_luau)
+					.with_default_auto_accept(auto_accept),
+			),
+			host: host.to_owned(),
+			port,
+			token,
+		}
+	}
+
 	pub fn new_workspace(
 		cores: Vec<Arc<Core>>,
 		workspace_dir: std::path::PathBuf,
@@ -536,6 +558,30 @@ impl Server {
 	) -> Self {
 		Self {
 			router: Arc::new(Router::multi(cores).with_workspace_dir(workspace_dir)),
+			host: host.to_owned(),
+			port,
+			token,
+		}
+	}
+
+	pub fn new_workspace_with_defaults(
+		cores: Vec<Arc<Core>>,
+		workspace_dir: std::path::PathBuf,
+		host: &str,
+		port: u16,
+		token: Option<String>,
+		scripts_only: bool,
+		validate_luau: bool,
+		auto_accept: bool,
+	) -> Self {
+		Self {
+			router: Arc::new(
+				Router::multi(cores)
+					.with_workspace_dir(workspace_dir)
+					.with_default_scripts_only(scripts_only)
+					.with_default_validate_luau(validate_luau)
+					.with_default_auto_accept(auto_accept),
+			),
 			host: host.to_owned(),
 			port,
 			token,

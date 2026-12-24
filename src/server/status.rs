@@ -2,7 +2,7 @@ use actix_web::{get, web::Data, HttpRequest, HttpResponse, Responder};
 use serde::Serialize;
 use std::sync::Arc;
 
-use crate::{core::consent::Pending, luau_check::SyntaxIssue, server::Router};
+use crate::{core::consent::Pending, luau_check::SyntaxIssue, server::Router, util};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +69,8 @@ struct Status {
 	client_relay_ready: bool,
 	multi_project: bool,
 	route_count: usize,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	workspace_dir: Option<String>,
 	/// All connected Studio sessions across every mounted route in `--workspace` / `--multi` mode
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	workspace_clients: Vec<WorkspaceClientInfo>,
@@ -111,19 +113,25 @@ pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl 
 		let p = core.project();
 		(
 			p.name.clone(),
-			p.path.to_string_lossy().to_string(),
+			util::strip_verbatim_prefix(&p.path).to_string_lossy().to_string(),
 			p.game_id,
 			p.place_ids.clone(),
 		)
 	};
 
 	let route_count = router.list_routes().len();
-	let multi_project = route_count > 1;
+	let workspace_dir = router
+		.workspace_dir()
+		.map(|d| util::strip_verbatim_prefix(&d).to_string_lossy().to_string());
+	let multi_project = route_count > 1 || workspace_dir.is_some();
 	let (active_project, active_project_path) = if !clients.is_empty() {
 		(Some(project_name.clone()), Some(project_path.clone()))
 	} else if let Some(connected) = router.connected_core() {
 		let p = connected.project();
-		(Some(p.name.clone()), Some(p.path.to_string_lossy().to_string()))
+		(
+			Some(p.name.clone()),
+			Some(util::strip_verbatim_prefix(&p.path).to_string_lossy().to_string()),
+		)
 	} else if !multi_project {
 		(Some(project_name.clone()), Some(project_path.clone()))
 	} else {
@@ -147,7 +155,7 @@ pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl 
 				let p = route_core.project();
 				Some(WorkspaceClientInfo {
 					project: p.name.clone(),
-					project_path: p.path.to_string_lossy().to_string(),
+					project_path: util::strip_verbatim_prefix(&p.path).to_string_lossy().to_string(),
 					clients: rclients,
 					client_roles: rroles,
 					place_id: route_core.place(),
@@ -186,6 +194,7 @@ pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl 
 		client_relay_ready,
 		multi_project,
 		route_count,
+		workspace_dir,
 		workspace_clients,
 	})
 }

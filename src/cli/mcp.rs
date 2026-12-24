@@ -2191,12 +2191,27 @@ fn compact_pull_response(val: Value) -> Value {
 	let a = val.get("additions").and_then(Value::as_u64).unwrap_or(0);
 	let u = val.get("updates").and_then(Value::as_u64).unwrap_or(0);
 	let r = val.get("removals").and_then(Value::as_u64).unwrap_or(0);
+	let fw = val.get("filesWritten").and_then(Value::as_u64).unwrap_or(0);
 	let dry = if val.get("dryRun").and_then(Value::as_bool).unwrap_or(false) {
 		" dryRun"
 	} else {
 		""
 	};
-	Value::String(format!("OK pull +{a} ~{u} -{r}{dry}"))
+	let sample = val
+		.get("writtenPaths")
+		.and_then(Value::as_array)
+		.map(|arr| {
+			arr.iter()
+				.take(5)
+				.filter_map(Value::as_str)
+				.collect::<Vec<_>>()
+				.join(", ")
+		})
+		.filter(|s| !s.is_empty());
+	match sample {
+		Some(s) => Value::String(format!("OK pull +{a} ~{u} -{r} filesWritten={fw}{dry} [{s}]")),
+		None => Value::String(format!("OK pull +{a} ~{u} -{r} filesWritten={fw}{dry}")),
+	}
 }
 
 fn compact_save_response(val: Value) -> Value {

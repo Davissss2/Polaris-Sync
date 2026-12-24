@@ -43,7 +43,12 @@ pub fn new_snapshot_node(
 	vfs: &Vfs,
 ) -> Result<Snapshot> {
 	if node.class_name.is_some() && node.path.is_some() {
-		bail!("Failed to load project: $className and $path cannot be set at the same time");
+		if let Some(path_node) = &node.path {
+			let resolved = util::strip_verbatim_prefix(&path.with_file_name(path_node.path()).clean());
+			if vfs.is_file(&resolved) {
+				bail!("Failed to load project: $className and $path cannot be set at the same time on a file path");
+			}
+		}
 	}
 
 	let class = if let Some(class_name) = &node.class_name {
@@ -112,7 +117,7 @@ pub fn new_snapshot_node(
 		.with_meta(meta);
 
 	if let Some(path_node) = node.path {
-		let path = path.with_file_name(path_node.path()).clean();
+		let path = util::strip_verbatim_prefix(&path.with_file_name(path_node.path()).clean());
 
 		if vfs.exists(&path) {
 			vfs.watch(&path, vfs.is_dir(&path))?;

@@ -1,5 +1,5 @@
 use actix_msgpack::MsgPack;
-use actix_web::{post, web::Data, HttpRequest, HttpResponse};
+use actix_web::{post, web, web::Data, HttpRequest, HttpResponse};
 use log::trace;
 use std::sync::Arc;
 
@@ -31,7 +31,53 @@ pub async fn main(
 		return HttpResponse::Unauthorized().body("Not subscribed");
 	}
 
-	core.processor().write(request);
+	let pull_active = core.is_pull_active();
+	let force = request.force || pull_active;
+	let processor = core.processor();
 
-	HttpResponse::Ok().body("Written changes successfully")
+	let report = match web::block(move || processor.write_sync(request, force)).await {
+		Ok(Ok(report)) => report,
+		Ok(Err(err)) => {
+			return HttpResponse::InternalServerError().json(serde_json::json!({
+				"ok": false,
+				"error": err.to_string(),
+			}));
+		}
+		Err(err) => {
+			return HttpResponse::InternalServerError().json(serde_json::json!({
+				"ok": false,
+				"error": err.to_string(),
+			}));
+		}
+	};
+
+	if pull_active {
+		core.record_pull_write(report.clone());
+	}
+
+	if !report.accepted {
+		return HttpResponse::Conflict().json(serde_json::json!({
+			"ok": false,
+			"error": report.rejected_reason.unwrap_or_else(|| String::from("Write batch rejected")),
+			"filesWritten": report.files_written,
+			"writtenPaths": report.written_paths,
+		}));
+	}
+
+	if !report.errors.is_empty() && report.files_written == 0 {
+		return HttpResponse::InternalServerError().json(serde_json::json!({
+			"ok": false,
+			"error": report.errors.join("; "),
+			"filesWritten": 0,
+			"writtenPaths": [],
+			"errors": report.errors,
+		}));
+	}
+
+	HttpResponse::Ok().json(serde_json::json!({
+		"ok": true,
+		"filesWritten": report.files_written,
+		"writtenPaths": report.written_paths,
+		"errors": report.errors,
+	}))
 }

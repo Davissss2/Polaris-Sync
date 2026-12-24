@@ -81,11 +81,12 @@ impl Pull {
 			let additions = value["additions"].as_u64().unwrap_or(0);
 			let updates = value["updates"].as_u64().unwrap_or(0);
 			let removals = value["removals"].as_u64().unwrap_or(0);
+			let files_written = value["filesWritten"].as_u64().unwrap_or(0);
 
 			if self.dry_run {
 				argon_info!("Dry-run pull from Studio: +{additions} ~{updates} -{removals}");
 			} else {
-				argon_info!("Pulled from Studio: +{additions} ~{updates} -{removals}");
+				argon_info!("Pulled from Studio: +{additions} ~{updates} -{removals} ({files_written} files written)");
 			}
 		} else {
 			argon_error!("Pull failed: {}", value["error"].as_str().unwrap_or("unknown error"));

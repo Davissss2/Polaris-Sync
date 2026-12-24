@@ -17,10 +17,37 @@ use crate::{
 		data::{self, write_original_name},
 		dir, Middleware,
 	},
-	project::{Project, ProjectNode},
+	project::{Project, ProjectNode, ProjectPath},
+	util,
 	vfs::Vfs,
 	Properties,
 };
+
+#[derive(Debug, Default, Clone)]
+pub struct WriteTracker {
+	pub written_paths: Vec<PathBuf>,
+	pub skipped: Vec<String>,
+}
+
+impl WriteTracker {
+	pub fn record_written(&mut self, path: &Path) {
+		let clean = util::strip_verbatim_prefix(path);
+		if !self.written_paths.iter().any(|p| p == &clean) {
+			self.written_paths.push(clean);
+		}
+	}
+
+	pub fn record_skipped(&mut self, reason: String) {
+		self.skipped.push(reason);
+	}
+}
+
+fn snapshot_has_script(snapshot: &Snapshot) -> bool {
+	if util::is_script(&snapshot.class) {
+		return true;
+	}
+	snapshot.children.iter().any(snapshot_has_script)
+}
 
 macro_rules! filter_warn {
 	($id:expr) => {
@@ -36,6 +63,16 @@ macro_rules! filter_warn {
 }
 
 pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Result<()> {
+	let mut tracker = WriteTracker::default();
+	apply_addition_tracked(snapshot, tree, vfs, &mut tracker)
+}
+
+pub fn apply_addition_tracked(
+	snapshot: AddedSnapshot,
+	tree: &mut Tree,
+	vfs: &Vfs,
+	tracker: &mut WriteTracker,
+) -> Result<()> {
 	trace!("Adding {:?} with parent {:?}", snapshot.id, snapshot.parent);
 
 	if !tree.exists(snapshot.parent) {
@@ -43,6 +80,10 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			"Attempted to add instance: {:?} whose parent doesn't exist: {:?}",
 			snapshot.id, snapshot.parent
 		);
+		tracker.record_skipped(format!(
+			"Parent {:?} does not exist in local project tree for instance '{}' ({:?})",
+			snapshot.parent, snapshot.name, snapshot.id
+		));
 		return Ok(());
 	}
 
@@ -73,6 +114,7 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 		snapshot: &mut Snapshot,
 		parent_meta: &Meta,
 		vfs: &Vfs,
+		tracker: &mut WriteTracker,
 	) -> Result<Option<Meta>> {
 		let mut meta = snapshot.meta.clone().with_context(&parent_meta.context);
 		let filter = parent_meta.context.syncback_filter();
@@ -111,6 +153,12 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 					return Ok(None);
 				}
 
+				if let Some(parent_dir) = file_path.parent() {
+					if !vfs.exists(parent_dir) {
+						dir::write_dir(parent_dir, vfs)?;
+					}
+				}
+
 				meta.set_source(Source::file(&file_path));
 			}
 
@@ -120,6 +168,7 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			}
 
 			let properties = middleware.write(properties, &file_path, vfs)?;
+			tracker.record_written(&file_path);
 			let data_path = locate_instance_data(has_children, path, snapshot, parent_meta)?;
 
 			if filter.matches_path(&data_path) {
@@ -162,6 +211,7 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 		parent_meta: &mut Meta,
 		tree: &mut Tree,
 		vfs: &Vfs,
+		tracker: &mut WriteTracker,
 	) -> Result<Source> {
 		let config = Config::new();
 
@@ -233,19 +283,19 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 		let mut path = parent_path.join(&snapshot.name);
 
 		if snapshot.children.is_empty() {
-			if let Some(meta) = write_instance(false, &mut path, &mut snapshot, parent_meta, vfs)? {
+			if let Some(meta) = write_instance(false, &mut path, &mut snapshot, parent_meta, vfs, tracker)? {
 				let snapshot = snapshot.with_meta(meta);
 
 				tree.insert_instance_with_ref(snapshot, parent_id);
 			}
-		} else if let Some(mut meta) = write_instance(true, &mut path, &mut snapshot, parent_meta, vfs)? {
+		} else if let Some(mut meta) = write_instance(true, &mut path, &mut snapshot, parent_meta, vfs, tracker)? {
 			let snapshot = snapshot.with_meta(meta.clone());
 
 			tree.insert_instance_with_ref(snapshot.clone(), parent_id);
 
 			for mut child in snapshot.children {
 				child.properties = validate_properties(child.properties.clone(), meta.context.syncback_filter());
-				add_non_project_instances(snapshot.id, &path, child, &mut meta, tree, vfs)?;
+				add_non_project_instances(snapshot.id, &path, child, &mut meta, tree, vfs, tracker)?;
 			}
 		}
 
@@ -271,6 +321,7 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			node.keep_unknowns = Some(true);
 		}
 
+		let child_id = snapshot.id;
 		let node_path = node_path.join(&snapshot.name);
 		let source = Source::project(&snapshot.name, path, node.clone(), node_path.clone());
 		let meta = snapshot
@@ -286,7 +337,7 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 
 		for mut child in snapshot.children {
 			child.properties = validate_properties(child.properties, filter);
-			add_project_instances(parent_id, path, node_path.clone(), child, &mut node, parent_meta, tree);
+			add_project_instances(child_id, path, node_path.clone(), child, &mut node, parent_meta, tree);
 		}
 
 		parent_node.tree.insert(snapshot.name, node);
@@ -294,33 +345,112 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 
 	match parent_meta.source.get().clone() {
 		SourceKind::Path(path) => {
-			let parent_source = add_non_project_instances(parent_id, &path, snapshot, &mut parent_meta, tree, vfs)?;
+			let clean_path = util::strip_verbatim_prefix(&path);
+			let parent_source =
+				add_non_project_instances(parent_id, &clean_path, snapshot, &mut parent_meta, tree, vfs, tracker)?;
 
 			parent_meta.set_source(parent_source);
 			tree.update_meta(parent_id, parent_meta);
 		}
 		SourceKind::Project(name, path, node, node_path) => {
+			let clean_project_path = util::strip_verbatim_prefix(&path);
 			if let Some(custom_path) = &node.path {
-				let custom_path = path.with_file_name(custom_path.path()).clean();
+				let custom_path = util::strip_verbatim_prefix(&clean_project_path.with_file_name(custom_path.path()).clean());
+				if !vfs.exists(&custom_path) {
+					dir::write_dir(&custom_path, vfs)?;
+				}
 
-				let parent_source =
-					add_non_project_instances(parent_id, &custom_path, snapshot, &mut parent_meta, tree, vfs)?;
+				let parent_source = add_non_project_instances(
+					parent_id,
+					&custom_path,
+					snapshot,
+					&mut parent_meta,
+					tree,
+					vfs,
+					tracker,
+				)?;
 
-				let parent_source = Source::project(&name, &path, *node, node_path.clone())
+				let parent_source = Source::project(&name, &clean_project_path, *node, node_path.clone())
 					.with_relevant(parent_source.relevant().to_owned());
 
 				parent_meta.set_source(parent_source);
 				tree.update_meta(parent_id, parent_meta);
+			} else if snapshot_has_script(&snapshot) {
+				// Parent service/node in default.project.json has no `$path` of its own
+				// (e.g. only nested subfolders like `ReplicatedStorage.Modules` have `$path`).
+				// Write scripts as real `.luau` files under `src/<node_path...>/` and bind
+				// the new child node with `$path` in `default.project.json` instead of
+				// inlining Luau source into JSON.
+				let mut project = Project::load(&clean_project_path)?;
+				let mut base_dir = project.workspace_dir.join("src");
+				for seg in node_path.iter() {
+					base_dir.push(seg);
+				}
+				base_dir = util::strip_verbatim_prefix(&base_dir.clean());
+				if !vfs.exists(&base_dir) {
+					dir::write_dir(&base_dir, vfs)?;
+				}
+
+				let child_id = snapshot.id;
+				let child_name = snapshot.name.clone();
+				let _ = add_non_project_instances(
+					parent_id,
+					&base_dir,
+					snapshot,
+					&mut parent_meta,
+					tree,
+					vfs,
+					tracker,
+				)?;
+
+				if let Some(child_meta) = tree.get_meta(child_id).cloned() {
+					if let Some(written_root) = child_meta.source.get().path() {
+						let clean_root = util::strip_verbatim_prefix(written_root);
+						let rel_path = clean_root
+							.strip_prefix(&project.workspace_dir)
+							.unwrap_or(&clean_root)
+							.to_string_lossy()
+							.replace('\\', "/");
+						let child_node = ProjectNode {
+							path: Some(ProjectPath::Required(PathBuf::from(&rel_path))),
+							..ProjectNode::default()
+						};
+						if let Some(parent_node) = project.find_node_by_path(&node_path) {
+							parent_node.tree.entry(child_name.clone()).or_insert_with(|| child_node.clone());
+							project.save(&clean_project_path)?;
+
+							let child_node_path = node_path.join(&child_name);
+							let updated_source = Source::project(
+								&child_name,
+								&clean_project_path,
+								child_node,
+								child_node_path,
+							)
+							.with_relevant(child_meta.source.relevant().to_owned());
+							let mut updated_meta = child_meta;
+							updated_meta.set_source(updated_source);
+							tree.update_meta(child_id, updated_meta);
+						}
+					}
+				}
 			} else {
-				let mut project = Project::load(&path)?;
+				let mut project = Project::load(&clean_project_path)?;
 
 				let node = project
 					.find_node_by_path(&node_path)
 					.context(format!("Failed to find project node with path {node_path:?}"))?;
 
-				add_project_instances(parent_id, &path, node_path.clone(), snapshot, node, &parent_meta, tree);
+				add_project_instances(
+					parent_id,
+					&clean_project_path,
+					node_path.clone(),
+					snapshot,
+					node,
+					&parent_meta,
+					tree,
+				);
 
-				project.save(&path)?;
+				project.save(&clean_project_path)?;
 			}
 		}
 		SourceKind::None => panic!(
@@ -333,6 +463,16 @@ pub fn apply_addition(snapshot: AddedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 }
 
 pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Result<()> {
+	let mut tracker = WriteTracker::default();
+	apply_update_tracked(snapshot, tree, vfs, &mut tracker)
+}
+
+pub fn apply_update_tracked(
+	snapshot: UpdatedSnapshot,
+	tree: &mut Tree,
+	vfs: &Vfs,
+	tracker: &mut WriteTracker,
+) -> Result<()> {
 	trace!("Updating {:?}", snapshot.id);
 
 	if let Some(instance) = tree.get_instance(snapshot.id) {
@@ -383,6 +523,7 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 		instance: &mut Instance,
 		meta: &mut Meta,
 		vfs: &Vfs,
+		tracker: &mut WriteTracker,
 	) -> Result<()> {
 		let filter = meta.context.syncback_filter();
 
@@ -435,7 +576,13 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			};
 
 			if let Some(file_path) = file_path {
+				if let Some(parent_dir) = file_path.parent() {
+					if !vfs.exists(parent_dir) {
+						dir::write_dir(parent_dir, vfs)?;
+					}
+				}
 				let properties = middleware.write(properties.clone(), &file_path, vfs)?;
+				tracker.record_written(&file_path);
 
 				if let Some(data_path) = locate_instance_data(&instance.name, path, meta, vfs) {
 					if filter.matches_path(&data_path) {
@@ -532,7 +679,7 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 			}
 
 			if let Some(properties) = snapshot.properties {
-				update_non_project_properties(&path, properties, instance, &mut meta, vfs)?;
+				update_non_project_properties(&path, properties, instance, &mut meta, vfs, tracker)?;
 			}
 
 			tree.update_meta(snapshot.id, meta);
@@ -552,9 +699,9 @@ pub fn apply_update(snapshot: UpdatedSnapshot, tree: &mut Tree, vfs: &Vfs) -> Re
 
 			if let Some(properties) = snapshot.properties {
 				if let Some(custom_path) = node.path {
-					let custom_path = path.with_file_name(custom_path.path()).clean();
+					let custom_path = util::strip_verbatim_prefix(&path.with_file_name(custom_path.path()).clean());
 
-					update_non_project_properties(&custom_path, properties, instance, &mut meta, vfs)?;
+					update_non_project_properties(&custom_path, properties, instance, &mut meta, vfs, tracker)?;
 
 					let node = project
 						.find_node_by_path(&node_path)

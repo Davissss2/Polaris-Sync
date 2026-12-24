@@ -142,7 +142,7 @@ function Client:read(): Promise.TypedPromise<Types.Message>
 	end)
 end
 
-function Client:write(changes: Types.Changes): Promise.Promise
+function Client:write(changes: Types.Changes, force: boolean?): Promise.Promise
 	Log.trace("Client request: write")
 
 	local url = self:getUrl("write")
@@ -150,6 +150,7 @@ function Client:write(changes: Types.Changes): Promise.Promise
 	return Http.post(url, {
 		clientId = self.clientId,
 		changes = changes,
+		force = force == true,
 	})
 end
 
