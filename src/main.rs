@@ -1,15 +1,28 @@
 use env_logger::WriteStyle;
 use log::{debug, error, info, warn};
+#[cfg(feature = "profile")]
 use puffin_http::Server;
+#[cfg(feature = "profile")]
+use std::mem::ManuallyDrop;
 use std::{
 	env,
 	io::{self, IsTerminal},
-	mem::ManuallyDrop,
 	process::ExitCode,
 };
 
-use polaris::{argon_error, cli::Cli, config::Config, crash_handler, installer, logger};
+#[allow(unused_imports)]
+use polaris::{
+	argon_error, argon_info, argon_warn, audit, client_util, config, constants, core, crash_handler, ext, glob,
+	installer, integration, lock, logger, luau_check, middleware, plugin_target, program, project, resolution, server,
+	sessions, studio, templates, util, vfs, workspace, Properties,
+};
 
+mod cli;
+
+use cli::Cli;
+use config::Config;
+
+#[cfg(feature = "profile")]
 const PROFILER_ADDRESS: &str = "localhost:8888";
 
 fn main() -> ExitCode {
@@ -55,19 +68,28 @@ fn main() -> ExitCode {
 		Err(err) => warn!("Failed to verify Polaris installation: {err}"),
 	}
 
+	// Non-blocking background self-updater (at most once per 12h for installed binaries,
+	// SHA-256 verified against SHA256SUMS.txt, opt-out via POLARIS_NO_AUTO_UPDATE=1 or `polaris update --auto off`)
+	cli::update::maybe_trigger_auto_update(cli.is_update_command(), cli.is_mcp_command(), Cli::json());
+
 	if cfg!(debug_assertions) && cli.profile() {
-		match Server::new(PROFILER_ADDRESS) {
-			Ok(server) => {
-				let _ = ManuallyDrop::new(server);
+		#[cfg(feature = "profile")]
+		{
+			match Server::new(PROFILER_ADDRESS) {
+				Ok(server) => {
+					let _ = ManuallyDrop::new(server);
 
-				info!("Profiler started at {PROFILER_ADDRESS}");
+					info!("Profiler started at {PROFILER_ADDRESS}");
+				}
+				Err(err) => {
+					error!("Failed to start profiler: {err}");
+				}
 			}
-			Err(err) => {
-				error!("Failed to start profiler: {err}");
-			}
+
+			puffin::set_scopes_on(true);
 		}
-
-		puffin::set_scopes_on(true);
+		#[cfg(not(feature = "profile"))]
+		warn!("--profile requires building Polaris with `--features profile`");
 	}
 
 	match cli.main() {

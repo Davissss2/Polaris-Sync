@@ -312,24 +312,6 @@ fn compile_check_and_verify_sync_messages_serialize_with_expected_keys() {
 }
 
 #[test]
-fn cli_parses_serve_stop_and_push_mode() {
-	use clap::Parser;
-	use polaris::cli::Cli;
-
-	assert!(Cli::try_parse_from(["polaris", "serve"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "serve", "."]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "serve", "default.project.json", "--port", "8003"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "serve", "stop"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "serve", "stop", "--port", "8003"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "serve", "stop", "--all"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "push", "--mode", "edit"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "push", "--mode", "server"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "switch-port", "8003"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "set-port", "8003", "--host", "localhost", "--wait", "2"]).is_ok());
-	assert!(Cli::try_parse_from(["polaris", "serve", "--port", "8003", "--no-switch-plugin"]).is_ok());
-}
-
-#[test]
 fn switch_server_message_and_queue_delivery() {
 	let queue = Queue::new();
 	queue.subscribe_with_role(10, "EditStudio", "edit").unwrap();

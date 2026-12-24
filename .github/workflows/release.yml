@@ -58,7 +58,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --profile dist --target ${{ matrix.target }}
 
       - name: Package
         shell: bash
@@ -68,10 +68,10 @@ jobs:
           cd dist
 
           if [ "${{ matrix.host }}" = "windows" ]; then
-            cp "../target/${{ matrix.target }}/release/polaris.exe" .
+            cp "../target/${{ matrix.target }}/dist/polaris.exe" .
             7z a "../polaris-${{ github.ref_name }}-${{ matrix.label }}.zip" polaris.exe
           else
-            cp "../target/${{ matrix.target }}/release/polaris" .
+            cp "../target/${{ matrix.target }}/dist/polaris" .
             zip -j "../polaris-${{ github.ref_name }}-${{ matrix.label }}.zip" polaris
           fi
 
@@ -136,12 +136,23 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -eu
+          shopt -s nullglob
+          cd dist
+          files=( *.zip *.rbxm )
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.zip
             dist/*.rbxm
+            dist/SHA256SUMS.txt
           generate_release_notes: true
           draft: false
           prerelease: false

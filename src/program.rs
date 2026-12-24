@@ -427,13 +427,10 @@ mod tests {
 
 	#[test]
 	fn strips_windows_verbatim_prefix_and_quotes_args() {
+		assert_eq!(strip_windows_verbatim(r"\\?\C:\Users\dev\games"), r"C:\Users\dev\games");
 		assert_eq!(
-			strip_windows_verbatim(r"\\?\C:\Users\David\games"),
-			r"C:\Users\David\games"
-		);
-		assert_eq!(
-			quote_windows_arg(r"\\?\C:\Users\David\My Games\polaris.exe"),
-			r#""C:\Users\David\My Games\polaris.exe""#
+			quote_windows_arg(r"\\?\C:\Users\dev\My Games\polaris.exe"),
+			r#""C:\Users\dev\My Games\polaris.exe""#
 		);
 		assert_eq!(quote_windows_arg("--scripts-only"), "--scripts-only");
 	}

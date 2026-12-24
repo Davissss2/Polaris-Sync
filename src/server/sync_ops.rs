@@ -864,7 +864,7 @@ fn diff_keyed_arrays(
 	}
 }
 
-pub(crate) fn compute_visual_drift_and_summary(prev: Option<&Value>, curr: &Value) -> (Vec<Value>, Value) {
+pub fn compute_visual_drift_and_summary(prev: Option<&Value>, curr: &Value) -> (Vec<Value>, Value) {
 	let mut drift: Vec<Value> = Vec::new();
 	if let Some(prev_val) = prev {
 		if let (Some(p_light), Some(c_light)) = (

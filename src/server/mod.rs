@@ -28,7 +28,7 @@ mod status;
 mod stop;
 mod subscribe;
 mod switch;
-pub(crate) mod sync_ops;
+pub mod sync_ops;
 mod unsubscribe;
 mod write;
 

@@ -1,7 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, ValueEnum};
 use colored::Colorize;
-use open;
 use std::{env, fs::File, path::PathBuf};
 
 use crate::{

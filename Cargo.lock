@@ -556,6 +556,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "serde",
  "syn 2.0.119",
 ]
 
@@ -2102,6 +2103,7 @@ dependencies = [
  "optfield",
  "panic-message",
  "path-clean",
+ "polaris-luau-check",
  "profiling 0.1.0",
  "puffin",
  "puffin_http",
@@ -2123,6 +2125,13 @@ dependencies = [
  "whoami",
  "winsafe",
  "yaml2lua",
+]
+
+[[package]]
+name = "polaris-luau-check"
+version = "0.1.9"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -2178,6 +2187,8 @@ name = "profiling"
 version = "0.1.0"
 dependencies = [
  "profiling-procmacros 0.1.0",
+ "puffin",
+ "puffin_http",
 ]
 
 [[package]]

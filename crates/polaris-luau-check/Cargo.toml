@@ -1,0 +1,9 @@
+[package]
+name = "polaris-luau-check"
+version = "0.1.9"
+edition = "2021"
+license = "Apache-2.0"
+description = "Offline Luau syntax, static trap, and lint checker for Polaris"
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }

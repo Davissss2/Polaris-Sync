@@ -16,7 +16,7 @@ mod bind;
 mod bootstrap;
 mod build;
 mod check;
-pub(crate) mod client_util;
+pub(crate) use polaris::client_util;
 mod config;
 mod consent;
 mod debug;
@@ -47,6 +47,7 @@ mod switch_port;
 mod sync_file;
 mod toolchain;
 mod tree;
+pub mod update;
 mod workspace;
 
 lazy_static! {
@@ -166,6 +167,14 @@ impl Cli {
 		}
 	}
 
+	pub fn is_update_command(&self) -> bool {
+		matches!(self.command, Commands::Update(_))
+	}
+
+	pub fn is_mcp_command(&self) -> bool {
+		matches!(self.command, Commands::Mcp(_))
+	}
+
 	pub fn main(self) -> Result<()> {
 		match self.command {
 			Commands::Init(command) => command.main(),
@@ -199,6 +208,7 @@ impl Cli {
 			Commands::Workspace(command) => command.main(),
 			Commands::Config(command) => command.main(),
 			Commands::Doc(command) => command.main(),
+			Commands::Update(command) => command.main(),
 			Commands::Bind(command) => command.main(),
 			Commands::Bootstrap(command) => command.main(),
 			Commands::Toolchain(command) => command.main(),
@@ -248,4 +258,31 @@ pub enum Commands {
 	Workspace(workspace::Workspace),
 	Config(config::Config),
 	Doc(doc::Doc),
+	Update(update::Update),
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn cli_parses_serve_stop_and_push_mode() {
+		assert!(Cli::try_parse_from(["polaris", "serve"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "serve", "."]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "serve", "default.project.json", "--port", "8003"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "serve", "stop"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "serve", "stop", "--port", "8003"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "serve", "stop", "--all"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "push", "--mode", "edit"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "push", "--mode", "server"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "switch-port", "8003"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "set-port", "8003", "--host", "localhost", "--wait", "2"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "serve", "--port", "8003", "--no-switch-plugin"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "update"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "update", "--check", "--json"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "update", "--auto", "off"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "update", "--auto", "notify"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "update", "--version", "v0.2.0", "--no-plugin"]).is_ok());
+		assert!(Cli::try_parse_from(["polaris", "self-update", "--check"]).is_ok());
+	}
 }

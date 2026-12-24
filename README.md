@@ -44,7 +44,7 @@ DataModel tree and the local server the Studio plugin talks to.
 | **Two-way sync** | Scripts, instances and properties flow both ways with conflict-safe filtering and a debounced writer. |
 | **Built for agents** | Every command is non-interactive with `--yes`, and `--json` (or `POLARIS_JSON=1`) prints machine-readable output on stdout while logs stay on stderr. |
 | **Multi-project** | Serve several places at the same time; each one gets its own session and port, and `polaris list` shows them all. |
-| **No telemetry, no auto-update** | Nothing phones home. No silent downloads from a third-party repository. |
+| **No telemetry, verified updates** | Zero analytics. Installed binaries check for SHA-256 verified updates in the background at most once per 12h (`polaris update --auto off` or `POLARIS_NO_AUTO_UPDATE=1` to disable). |
 | **Your files, your rules** | Delete a service entry and it is gone. Add one back with `polaris workspace expand`. |
 
 ## Polaris vs Argon
@@ -66,10 +66,10 @@ the defaults, the feedback and the things you can drive from a script.
 | Reflection lookups | database built at load, descriptor allocated per property | database built on first use, descriptors cached per class and property |
 | Model files | property update panics the server | the change is dropped with a warning (source; next release) |
 
-On the command line Polaris adds `list`, `info` and `workspace`, the `--json`
-and `--yes` global flags, and a `Token` handshake the plugin can speak. Argon
-still has `update`, which this fork does not ship: upgrades are an explicit
-download, never a silent one.
+On the command line Polaris adds `list`, `info`, `workspace`, and SHA-256
+verified `update` (with opt-out 12h background auto-updates via
+`polaris update --auto on|notify|off` or `POLARIS_NO_AUTO_UPDATE=1`), the
+`--json` and `--yes` global flags, and a `Token` handshake the plugin can speak.
 
 The interface is Polaris' own too. Icons are drawn at runtime from code, the
 palette and wordmark come from the project logo, and no Argon asset is loaded,
@@ -202,6 +202,7 @@ polaris workspace expand
 | `polaris stop` | Stop one session, or all of them with `--all` |
 | `polaris config` | Read, set, export or reset global and workspace settings |
 | `polaris plugin` | Install the Studio plugin from the latest release (or a local `.rbxm`) |
+| `polaris update` | Check or apply SHA-256 verified GitHub releases (`--check`, `--version <tag>`, `--force`, `--no-plugin`, `--auto on\|notify\|off`) |
 | `polaris doc` | Open the project page in your browser |
 
 Global flags: `--yes` (no prompts), `--json` (machine output), `-v/-q`

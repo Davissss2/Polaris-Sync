@@ -1,8 +1,9 @@
-#[cfg(test)]
+#[cfg(all(test, feature = "profile-with-puffin"))]
 mod tests {
 	use std::{thread::sleep, time::Duration};
 
 	#[test]
+	#[ignore = "manual infinite local puffin HTTP server"]
 	fn it_works() {
 		let _server = puffin_http::Server::new("localhost:8888").unwrap();
 		puffin::set_scopes_on(true);

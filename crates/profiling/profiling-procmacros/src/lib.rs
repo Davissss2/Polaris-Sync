@@ -1,9 +1,11 @@
 use proc_macro::TokenStream;
-use quote::{quote, ToTokens};
-use syn::{parse, parse_macro_input, Item, LitStr};
 
+#[cfg(feature = "profile-with-puffin")]
 #[proc_macro_attribute]
 pub fn function(attr: TokenStream, item: TokenStream) -> TokenStream {
+	use quote::{quote, ToTokens};
+	use syn::{parse, parse_macro_input, Item, LitStr};
+
 	let mut item = parse_macro_input!(item as Item);
 
 	let item_fn = match &mut item {
@@ -22,4 +24,10 @@ pub fn function(attr: TokenStream, item: TokenStream) -> TokenStream {
 		.insert(0, parse(puffin_macro.into()).unwrap());
 
 	item.into_token_stream().into()
+}
+
+#[cfg(not(feature = "profile-with-puffin"))]
+#[proc_macro_attribute]
+pub fn function(_attr: TokenStream, item: TokenStream) -> TokenStream {
+	item
 }

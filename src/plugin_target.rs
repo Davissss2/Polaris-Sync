@@ -30,7 +30,7 @@ use std::{
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{cli::client_util, server, sessions, util};
+use crate::{client_util, server, sessions, util};
 
 /// Directives remain advertised on `GET /details` for 2 minutes so freshly
 /// opened or polling Studio plugins pick them up without reviving stale
