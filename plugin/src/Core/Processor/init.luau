@@ -286,6 +286,17 @@ function Processor:diff(snapshot: Types.Snapshot?, parent: Types.Ref, clientPrio
 	end
 
 	-- Diff instance children, find removed ones
+	local managedScriptNames: { [string]: boolean } = {}
+	for _, snapChild in snapshot.children do
+		if
+			snapChild.class == "Script"
+			or snapChild.class == "LocalScript"
+			or snapChild.class == "ModuleScript"
+		then
+			managedScriptNames[snapChild.name] = true
+		end
+	end
+
 	for _, child in instance:GetChildren() do
 		local childId = self.tree:getId(child)
 		local childSnapshot = if childId
@@ -294,12 +305,19 @@ function Processor:diff(snapshot: Types.Snapshot?, parent: Types.Ref, clientPrio
 			end)
 			else nil
 
+		local isDuplicateManagedScript = not clientPriority
+			and child:IsA("LuaSourceContainer")
+			and managedScriptNames[child.Name] == true
+
 		if childSnapshot then
 			changes:join(self:diff(childSnapshot, snapshot.id, clientPriority))
 		elseif
-			(clientPriority or not ((snapshot.meta and snapshot.meta.keepUnknowns) or Config:get("KeepUnknowns")))
-			and (not onlyCode or child:IsA("LuaSourceContainer"))
-			and Dom.isCreatable(child.ClassName)
+			isDuplicateManagedScript
+			or (
+				(clientPriority or not ((snapshot.meta and snapshot.meta.keepUnknowns) or Config:get("KeepUnknowns")))
+				and (not onlyCode or child:IsA("LuaSourceContainer"))
+				and Dom.isCreatable(child.ClassName)
+			)
 		then
 			changes:remove(child)
 		end

@@ -149,11 +149,76 @@ pub fn new_snapshot_node(
 	}
 
 	for (node_name, node) in node.tree {
+		let has_explicit_path = node.path.is_some();
 		let node_path = node_path.join(&node_name);
 		let child = new_snapshot_node(&node_name, path, node, node_path, context, vfs)?;
 
-		snapshot.add_child(child);
+		snapshot.upsert_child(child, has_explicit_path);
 	}
 
 	Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::core::{processor::read, tree::Tree};
+	use std::fs;
+
+	#[test]
+	fn project_explicit_subfolder_reconciles_without_duplicates() {
+		let unique = format!(
+			"polaris_test_dedup_{}_{}",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		);
+		let dir = std::env::temp_dir().join(unique);
+		let ui_dir = dir.join("src").join("client").join("UI");
+		fs::create_dir_all(&ui_dir).unwrap();
+
+		for i in 1..=10 {
+			fs::write(ui_dir.join(format!("Mod{i}.luau")), format!("return {i}\n")).unwrap();
+		}
+
+		let project_path = dir.join("default.project.json");
+		fs::write(
+			&project_path,
+			r#"{
+				"name": "TestGame",
+				"tree": {
+					"$className": "DataModel",
+					"StarterPlayer": {
+						"$className": "StarterPlayer",
+						"StarterPlayerScripts": {
+							"$path": "src/client",
+							"UI": {
+								"$path": "src/client/UI"
+							}
+						}
+					}
+				}
+			}"#,
+		)
+		.unwrap();
+
+		let vfs = Vfs::new(false);
+		let snap = read_project(&project_path, &vfs).unwrap();
+
+		let sp = snap.children.iter().find(|c| c.name == "StarterPlayer").unwrap();
+		let sps = sp.children.iter().find(|c| c.name == "StarterPlayerScripts").unwrap();
+		let ui_folders: Vec<_> = sps.children.iter().filter(|c| c.name == "UI").collect();
+		assert_eq!(ui_folders.len(), 1, "UI folder must not be duplicated");
+		assert_eq!(ui_folders[0].children.len(), 10, "All 10 UI modules must exist once");
+
+		// Simulate idempotent rescan after push
+		let mut tree = Tree::new(snap);
+		let root_id = tree.root_ref();
+		let changes = read::process_changes(root_id, &mut tree, &vfs).unwrap();
+		assert!(changes.is_empty(), "Idempotent rescan must produce zero changes");
+
+		let _ = fs::remove_dir_all(&dir);
+	}
 }

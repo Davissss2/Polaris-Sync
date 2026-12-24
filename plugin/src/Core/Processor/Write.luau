@@ -61,14 +61,28 @@ local function shouldReloadMesh(mesh: MeshPart, properties: Types.Properties?): 
 	return false
 end
 
-local function findChild(parent: Instance, name: string, class: string): Instance?
-	for _, child in parent:GetChildren() do
-		if child.Name == name and child.ClassName == class then
-			return child
-		end
+local function isScriptClass(className: string): boolean
+	return className == "Script" or className == "LocalScript" or className == "ModuleScript"
+end
+
+local function isFolderOrScriptClass(className: string): boolean
+	return isScriptClass(className) or className == "Folder"
+end
+
+local function isAliveInstance(inst: Instance?): boolean
+	return inst ~= nil and (inst == game or inst.Parent ~= nil)
+end
+
+local function collectSnapshotIds(snapshot: any, target: { [string]: boolean })
+	if snapshot.id then
+		target[buffer.tostring(snapshot.id)] = true
 	end
 
-	return nil
+	if snapshot.children then
+		for _, child in snapshot.children do
+			collectSnapshotIds(child, target)
+		end
+	end
 end
 
 local function warnNotCreatable(class: string)
@@ -91,11 +105,95 @@ function WriteProcessor.new(tree, client)
 	}, WriteProcessor)
 end
 
+function WriteProcessor:findExistingChild(parent: Instance, snapshot: Types.AddedSnapshot): Instance?
+	local existingById = self.tree:getInstance(snapshot.id)
+	if existingById and not isAliveInstance(existingById) then
+		self.tree:removeById(snapshot.id)
+		existingById = nil
+	end
+
+	if existingById and existingById.Parent == parent and existingById.ClassName == snapshot.class then
+		return existingById
+	end
+
+	local trackedFallback: Instance? = nil
+	for _, child in parent:GetChildren() do
+		if child.Name == snapshot.name and child.ClassName == snapshot.class then
+			if not self.tree:getId(child) then
+				return child
+			elseif isFolderOrScriptClass(snapshot.class) and not trackedFallback then
+				trackedFallback = child
+			end
+		end
+	end
+
+	return trackedFallback
+end
+
+function WriteProcessor:deduplicateSiblings(parent: Instance, keep: Instance, name: string, className: string)
+	if not isFolderOrScriptClass(className) then
+		return
+	end
+
+	if isScriptClass(className) then
+		for _, sibling in parent:GetChildren() do
+			if sibling ~= keep and sibling.Name == name and sibling:IsA("LuaSourceContainer") then
+				Log.warn("Removing duplicate sibling script:", sibling:GetFullName())
+				self.tree:removeByInstance(sibling)
+				sibling.Parent = nil
+			end
+		end
+	elseif className == "Folder" then
+		for _, sibling in parent:GetChildren() do
+			if sibling ~= keep and sibling.Name == name and sibling.ClassName == "Folder" then
+				for _, nested in sibling:GetChildren() do
+					if not nested:IsA("LuaSourceContainer") and keep:FindFirstChild(nested.Name) == nil then
+						nested.Parent = keep
+					end
+				end
+
+				Log.warn("Removing duplicate sibling folder:", sibling:GetFullName())
+				self.tree:removeByInstance(sibling)
+				sibling.Parent = nil
+			end
+		end
+	end
+end
+
+function WriteProcessor:deduplicateAncestorFolders(startFolder: Instance?)
+	local folder = startFolder
+	while folder and folder ~= game and folder.Parent and folder.Parent ~= game do
+		if folder.ClassName == "Folder" then
+			self:deduplicateSiblings(folder.Parent, folder, folder.Name, "Folder")
+		end
+		folder = folder.Parent
+	end
+end
+
 function WriteProcessor:applyChanges(changes: Types.Changes, initial: boolean?)
 	Log.trace("Applying changes..")
 
+	local addedIds: { [string]: boolean } = {}
+	for _, snapshot in changes.additions do
+		collectSnapshotIds(snapshot, addedIds)
+	end
+
+	local preRemovals = {}
+	local postRemovals = {}
+	for _, object in changes.removals do
+		if typeof(object) ~= "Instance" and addedIds[buffer.tostring(object)] then
+			table.insert(postRemovals, object)
+		else
+			table.insert(preRemovals, object)
+		end
+	end
+
 	local label = if initial then "Polaris: Initial Sync" else "Polaris: Sync"
 	local ok, err = recording.run(label, function()
+		for _, object in preRemovals do
+			self:applyRemoval(object, initial)
+		end
+
 		for _, snapshot in changes.additions do
 			self:applyAddition(snapshot, initial)
 		end
@@ -104,7 +202,7 @@ function WriteProcessor:applyChanges(changes: Types.Changes, initial: boolean?)
 			self:applyUpdate(snapshot, initial)
 		end
 
-		for _, object in changes.removals do
+		for _, object in postRemovals do
 			self:applyRemoval(object, initial)
 		end
 	end, false)
@@ -122,13 +220,17 @@ function WriteProcessor:applyAddition(
 	Log.trace("Applying addition of", snapshot)
 
 	local parent = self.tree:getInstance(snapshot.parent)
+	if parent and not isAliveInstance(parent) then
+		self.tree:removeById(snapshot.parent)
+		parent = nil
+	end
 
 	if not parent then
 		if Config:get("LiveHydrate") then
 			local addedSnapshot = self.client:getSnapshot(snapshot.parent):expect()
 
 			if addedSnapshot then
-				parent = self:applyAddition(addedSnapshot, initial, true)
+				parent = self:applyAddition(addedSnapshot, initial)
 				skipExisting = true
 
 				Log.info("Live hydrated parent:", parent)
@@ -144,41 +246,75 @@ function WriteProcessor:applyAddition(
 	end
 
 	if skipExisting then
-		local instance = findChild(parent, snapshot.name, snapshot.class)
-
-		if instance then
-			return instance
+		local alreadyHydrated = self.tree:getInstance(snapshot.id)
+		if
+			isAliveInstance(alreadyHydrated)
+			and alreadyHydrated.Parent == parent
+			and alreadyHydrated.ClassName == snapshot.class
+		then
+			return alreadyHydrated
 		end
 	end
 
-	local instance
+	local instance = self:findExistingChild(parent, snapshot)
 	local isService = false
 
-	if Dom.isCreatable(snapshot.class) then
-		instance = Instance.new(snapshot.class)
-
-		if snapshot.meta.meshSource then
-			instance = loadMesh(snapshot.meta.meshSource)
-
-			if not instance then
-				return
+	if instance then
+		if parent == game and not Dom.isCreatable(snapshot.class) then
+			isService = true
+		elseif
+			snapshot.meta
+			and snapshot.meta.meshSource
+			and instance:IsA("MeshPart")
+			and shouldReloadMesh(instance, snapshot.properties)
+		then
+			if not self.tree:getId(instance) then
+				instance.Parent = nil
+			end
+			instance = nil
+		else
+			local prevId = self.tree:getId(instance)
+			if prevId and not equals(prevId, snapshot.id) then
+				self.tree:removeByInstance(instance)
 			end
 		end
-	elseif parent == game then
-		local service = game:FindFirstChildOfClass(snapshot.class)
+	end
 
-		if service then
-			instance = service
-			isService = true
+	if not instance then
+		if Dom.isCreatable(snapshot.class) then
+			instance = Instance.new(snapshot.class)
+
+			if snapshot.meta.meshSource then
+				instance = loadMesh(snapshot.meta.meshSource)
+
+				if not instance then
+					return
+				end
+			end
+		elseif parent == game then
+			local service = game:FindFirstChildOfClass(snapshot.class)
+
+			if service then
+				instance = service
+				isService = true
+			else
+				local err = Error.new(Error.HydrationFailed, snapshot)
+				Log.warn(err)
+
+				return
+			end
 		else
-			local err = Error.new(Error.HydrationFailed, snapshot)
-			Log.warn(err)
-
+			warnNotCreatable(snapshot.class)
 			return
 		end
-	else
-		warnNotCreatable(snapshot.class)
-		return
+	end
+
+	-- Remove duplicate sibling scripts/folders before writing script source/properties
+	if not isService then
+		self:deduplicateSiblings(parent, instance, snapshot.name, snapshot.class)
+		if isScriptClass(snapshot.class) then
+			self:deduplicateAncestorFolders(parent)
+		end
 	end
 
 	instance.Name = snapshot.name
@@ -201,7 +337,7 @@ function WriteProcessor:applyAddition(
 		end
 	end
 
-	if not isService then
+	if not isService and instance.Parent ~= parent then
 		instance.Parent = parent
 	end
 
@@ -219,6 +355,10 @@ function WriteProcessor:applyUpdate(snapshot: Types.UpdatedSnapshot, initial: bo
 	Log.trace("Applying update of", snapshot)
 
 	local instance = self.tree:getInstance(snapshot.id)
+	if instance and not isAliveInstance(instance) then
+		self.tree:removeById(snapshot.id)
+		instance = nil
+	end
 
 	if not instance then
 		if Config:get("LiveHydrate") then
@@ -312,6 +452,14 @@ function WriteProcessor:applyUpdate(snapshot: Types.UpdatedSnapshot, initial: bo
 
 	if snapshot.name then
 		instance.Name = snapshot.name
+	end
+
+	-- Ensure no duplicate sibling scripts/folders survive before writing script properties
+	if instance.Parent and isFolderOrScriptClass(instance.ClassName) then
+		self:deduplicateSiblings(instance.Parent, instance, instance.Name, instance.ClassName)
+		if instance:IsA("LuaSourceContainer") then
+			self:deduplicateAncestorFolders(instance.Parent)
+		end
 	end
 
 	if snapshot.properties then

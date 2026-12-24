@@ -129,6 +129,48 @@ impl Snapshot {
 		self.children.push(child);
 	}
 
+	/// Inserts or reconciles a child snapshot by name so explicit project tree
+	/// nodes never coexist as duplicate siblings alongside `$path` directory scans.
+	pub fn upsert_child(&mut self, child: Snapshot, replace_existing: bool) {
+		if let Some(pos) = self.children.iter().position(|existing| existing.name == child.name) {
+			if replace_existing {
+				self.children[pos] = child;
+			} else {
+				let existing = &mut self.children[pos];
+				if child.class != "Folder" || existing.class == "Folder" {
+					existing.class = child.class;
+				}
+				existing.extend_properties(child.properties);
+				existing.meta.keep_unknowns = existing.meta.keep_unknowns && child.meta.keep_unknowns;
+				existing
+					.meta
+					.source
+					.extend_relevant(child.meta.source.relevant().to_owned());
+				for grand_child in child.children {
+					existing.upsert_child(grand_child, false);
+				}
+			}
+
+			// Drop any further duplicate siblings with the same name
+			let target_name = self.children[pos].name.clone();
+			let mut kept = false;
+			self.children.retain(|c| {
+				if c.name == target_name {
+					if !kept {
+						kept = true;
+						true
+					} else {
+						false
+					}
+				} else {
+					true
+				}
+			});
+		} else {
+			self.children.push(child);
+		}
+	}
+
 	// Joining snapshot fields
 
 	pub fn extend_properties(&mut self, properties: Properties) {

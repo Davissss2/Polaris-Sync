@@ -1433,6 +1433,32 @@ function Core:__getCachedScript(inst: Instance, sourceVal: string, file: string,
 	return cached, didHeavyWork
 end
 
+local function countDuplicateScriptOrFolderSiblings(inst: Instance): number
+	local dupCount = 0
+	local parent = inst.Parent
+	if parent then
+		for _, child in parent:GetChildren() do
+			if child ~= inst and child.Name == inst.Name and child:IsA("LuaSourceContainer") then
+				dupCount += 1
+			end
+		end
+	end
+
+	local ancestor = parent
+	while ancestor and ancestor ~= game and ancestor.Parent and ancestor.Parent ~= game do
+		if ancestor.ClassName == "Folder" then
+			for _, sibling in ancestor.Parent:GetChildren() do
+				if sibling ~= ancestor and sibling.Name == ancestor.Name and sibling.ClassName == "Folder" then
+					dupCount += 1
+				end
+			end
+		end
+		ancestor = ancestor.Parent
+	end
+
+	return dupCount
+end
+
 -- Verifies live SHA-256 of synced scripts in Studio against disk hashes (using
 -- per-instance Source-invalidated caching + periodic yielding to keep Studio responsive).
 function Core:__handleVerifySyncRequest(data: Types.VerifySyncRequest)
@@ -1448,6 +1474,10 @@ function Core:__handleVerifySyncRequest(data: Types.VerifySyncRequest)
 		for _, entry in scripts do
 			checked += 1
 			local inst = self.tree:getInstance(entry.id)
+			if inst and inst ~= game and inst.Parent == nil then
+				self.tree:removeById(entry.id)
+				inst = nil
+			end
 			if not inst and entry.path and entry.path ~= "" then
 				inst = resolveInstancePath(entry.path)
 			end
@@ -1482,6 +1512,7 @@ function Core:__handleVerifySyncRequest(data: Types.VerifySyncRequest)
 			end
 
 			local studioHash = cached.hash
+			local dupCount = countDuplicateScriptOrFolderSiblings(inst)
 			if studioHash ~= entry.diskHash then
 				table.insert(mismatched, {
 					file = entry.file,
@@ -1489,6 +1520,15 @@ function Core:__handleVerifySyncRequest(data: Types.VerifySyncRequest)
 					reason = "hash_mismatch",
 					diskHash = entry.diskHash,
 					studioHash = studioHash,
+				})
+			elseif dupCount > 0 then
+				table.insert(mismatched, {
+					file = entry.file,
+					path = entry.path,
+					reason = "duplicate_sibling",
+					diskHash = entry.diskHash,
+					studioHash = studioHash,
+					duplicateCount = dupCount,
 				})
 			end
 

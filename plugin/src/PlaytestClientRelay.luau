@@ -260,13 +260,23 @@ local function runNativeUiCheck()
 		})
 	end
 
+	local function isExemptFromCoreUISafeInsets(gui)
+		if string.find(string.lower(gui.Name), "backdrop", 1, true) ~= nil then
+			return true
+		end
+		local okAttr, allowFull = pcall(function()
+			return gui:GetAttribute("AllowFullScreenInsets")
+		end)
+		return okAttr and allowFull == true
+	end
+
 	if playerGui then
 		for _, gui in ipairs(playerGui:GetChildren()) do
 			if gui:IsA("ScreenGui") and gui.Enabled then
 				local okInsets, insets = pcall(function()
 					return gui.ScreenInsets
 				end)
-				if okInsets and insets ~= Enum.ScreenInsets.CoreUISafeInsets then
+				if okInsets and insets ~= Enum.ScreenInsets.CoreUISafeInsets and not isExemptFromCoreUISafeInsets(gui) then
 					screenInsetsCount += 1
 					pushIssue({
 						kind = "screenInsets",
