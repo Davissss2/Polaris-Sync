@@ -78,6 +78,9 @@ export type Project = {
 	connectedClient: string?,
 	redirectOnly: boolean?,
 	pluginTarget: PluginTarget?,
+	initialSyncMode: string?,
+	hasBaseline: boolean?,
+	requiresInitialPull: boolean?,
 }
 
 export type DiscoveredServer = {

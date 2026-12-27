@@ -1099,7 +1099,7 @@ fn cap_diff_response(mut val: Value, summary_only: bool, max_items: usize) -> Va
 			obj.remove("updates");
 			obj.remove("removals");
 		} else {
-			for key in ["additions", "updates", "removals"] {
+			for key in ["additions", "updates", "removals", "changes"] {
 				if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
 					if arr.len() > max_items {
 						arr.truncate(max_items);
@@ -1715,6 +1715,16 @@ fn compact_push_response(val: Value) -> Value {
 			));
 		}
 	}
+	if let Some(drifted) = val.get("driftedScripts").and_then(Value::as_array) {
+		for d in drifted {
+			lines.push(format!(
+				"drift: {} [{}] ({})",
+				d.get("file").and_then(Value::as_str).unwrap_or("?"),
+				d.get("instancePath").and_then(Value::as_str).unwrap_or("?"),
+				d.get("reason").and_then(Value::as_str).unwrap_or("remote drift")
+			));
+		}
+	}
 	if let Some(mism) = val.get("mismatched").and_then(Value::as_array) {
 		for m in mism {
 			lines.push(format!(
@@ -2297,6 +2307,16 @@ fn compact_diagnose_response(val: Value) -> Value {
 		}
 	}
 
+	if let Some(drifted) = val.get("driftedScripts").and_then(Value::as_array) {
+		for d in drifted.iter().take(10) {
+			lines.push(format!(
+				"  DRIFT {} [{}] ({})",
+				d.get("file").and_then(Value::as_str).unwrap_or("?"),
+				d.get("instancePath").and_then(Value::as_str).unwrap_or("?"),
+				d.get("reason").and_then(Value::as_str).unwrap_or("remote drift")
+			));
+		}
+	}
 	if let Some(chk) = val.get("check") {
 		let syn = chk.get("syntaxCount").and_then(Value::as_u64).unwrap_or(0);
 		let lint = chk.get("lintCount").and_then(Value::as_u64).unwrap_or(0);
@@ -2661,6 +2681,16 @@ fn compact_ship_response(val: Value) -> Value {
 			if let Some(s) = r.as_str() {
 				lines.push(format!("FAIL: {s}"));
 			}
+		}
+	}
+	if let Some(drifted) = val.get("driftedScripts").and_then(Value::as_array) {
+		for d in drifted.iter().take(10) {
+			lines.push(format!(
+				"  DRIFT {} [{}] ({})",
+				d.get("file").and_then(Value::as_str).unwrap_or("?"),
+				d.get("instancePath").and_then(Value::as_str).unwrap_or("?"),
+				d.get("reason").and_then(Value::as_str).unwrap_or("remote drift")
+			));
 		}
 	}
 	if let Some(chk) = val.get("check") {
@@ -3296,12 +3326,14 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
 			let mode = opt_str(args, "mode").unwrap_or_else(|| String::from("edit"));
 			let verify_scope = opt_str(args, "verifyScope").unwrap_or_else(|| String::from("auto"));
-			let raw = push::run_push_with_scope(
+			let raw = push::run_push_with_drift(
 				&target,
 				opt_bool(args, "scriptsOnly"),
 				opt_bool(args, "validate").unwrap_or(true),
 				opt_bool(args, "dryRun").unwrap_or(false),
 				opt_bool(args, "force").unwrap_or(false),
+				opt_bool(args, "failOnRemoteDrift").unwrap_or(true),
+				opt_bool(args, "forceOverwrite").unwrap_or(false),
 				&mode,
 				&verify_scope,
 				opt_timeout_ms(args, 15),
@@ -4103,6 +4135,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				lint_traps: opt_bool(args, "lintTraps").unwrap_or(true),
 				fail_on_traps: opt_bool(args, "failOnTraps").unwrap_or(false),
 				scripts_only: opt_bool(args, "scriptsOnly").unwrap_or(true),
+				fail_on_remote_drift: opt_bool(args, "failOnRemoteDrift").unwrap_or(true),
+				force_overwrite: opt_bool(args, "forceOverwrite").unwrap_or(false),
 				verify_scope: opt_str(args, "verifyScope").unwrap_or_else(|| String::from("auto")),
 				push_timeout_ms: opt_timeout_ms(args, 15),
 				smoke_duration: args

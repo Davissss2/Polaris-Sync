@@ -324,6 +324,16 @@ pub struct ProjectDetails {
 	connected_client: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	plugin_target: Option<PluginTarget>,
+	/// Server-enforced initial sync policy on Studio connect:
+	/// `"studio-first"` (default), `"none"`, or `"disk-first"`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	initial_sync_mode: Option<String>,
+	/// Whether `.polaris/sync-baseline.json` exists for this project.
+	#[serde(default)]
+	has_baseline: bool,
+	/// True when `--scripts-only` has no recorded baseline yet and requires an explicit initial `pull`.
+	#[serde(default)]
+	requires_initial_pull: bool,
 }
 
 /// Compares what a project says it belongs to with what the editor reports.
@@ -379,11 +389,22 @@ impl ProjectDetails {
 			occupied: false,
 			connected_client: None,
 			plugin_target: None,
+			initial_sync_mode: Some(String::from("studio-first")),
+			has_baseline: false,
+			requires_initial_pull: false,
 		}
 	}
 
 	pub fn with_scripts_only(mut self, scripts_only: bool) -> Self {
 		self.scripts_only = scripts_only;
+		self
+	}
+
+	pub fn with_initial_sync(mut self, mode: impl Into<String>, has_baseline: bool) -> Self {
+		let mode_str = mode.into();
+		self.requires_initial_pull = self.scripts_only && !has_baseline && mode_str != "disk-first";
+		self.initial_sync_mode = Some(mode_str);
+		self.has_baseline = has_baseline;
 		self
 	}
 

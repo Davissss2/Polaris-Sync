@@ -38,6 +38,7 @@ use crate::{
 	vfs::Vfs,
 };
 
+pub mod baseline;
 pub mod changes;
 pub mod consent;
 pub mod hash;
@@ -127,6 +128,12 @@ pub struct Core {
 	active_pull: AtomicBool,
 	/// Accumulated verified write report for the active `/pull` request
 	pull_write_report: Mutex<WriteReport>,
+	/// Initial sync policy enforced on Studio connect (`studio-first`, `none`, or `disk-first`)
+	initial_sync_mode: Arc<Mutex<String>>,
+	/// Mutex serializing `.polaris/sync-baseline.json` reads/writes for this project
+	baseline_lock: Arc<Mutex<()>>,
+	/// Most recent watcher drift block(s) when Studio SHA != baseline SHA
+	watcher_drift_blocks: Arc<Mutex<Vec<baseline::DriftedScript>>>,
 	vfs: Arc<Vfs>,
 }
 
@@ -181,17 +188,24 @@ impl Core {
 		let project = Arc::new(Mutex::new(project));
 		let place = Arc::new(Mutex::new(None));
 		let game_id = Arc::new(Mutex::new(None));
+		let initial_sync_mode = Arc::new(Mutex::new(String::from("studio-first")));
+		let baseline_lock = Arc::new(Mutex::new(()));
+		let watcher_drift_blocks = Arc::new(Mutex::new(Vec::new()));
 		let processor = Arc::new(Processor::new(
 			queue.clone(),
 			tree.clone(),
 			vfs.clone(),
 			project.clone(),
 			consent.clone(),
+			rpc.clone(),
 			scripts_only.clone(),
 			validate_luau.clone(),
 			validation_errors.clone(),
 			place.clone(),
 			game_id.clone(),
+			initial_sync_mode.clone(),
+			baseline_lock.clone(),
+			watcher_drift_blocks.clone(),
 		));
 
 		trace!("Core initialized successfully!");
@@ -218,6 +232,9 @@ impl Core {
 			last_exec_timeout: Mutex::new(HashMap::new()),
 			active_pull: AtomicBool::new(false),
 			pull_write_report: Mutex::new(WriteReport::default()),
+			initial_sync_mode,
+			baseline_lock,
+			watcher_drift_blocks,
 			vfs,
 		})
 	}
@@ -237,17 +254,24 @@ impl Core {
 		let project = Arc::new(Mutex::new(project));
 		let place = Arc::new(Mutex::new(None));
 		let game_id = Arc::new(Mutex::new(None));
+		let initial_sync_mode = Arc::new(Mutex::new(String::from("studio-first")));
+		let baseline_lock = Arc::new(Mutex::new(()));
+		let watcher_drift_blocks = Arc::new(Mutex::new(Vec::new()));
 		let processor = Arc::new(Processor::new(
 			queue.clone(),
 			tree.clone(),
 			vfs.clone(),
 			project.clone(),
 			consent.clone(),
+			rpc.clone(),
 			scripts_only.clone(),
 			validate_luau.clone(),
 			validation_errors.clone(),
 			place.clone(),
 			game_id.clone(),
+			initial_sync_mode.clone(),
+			baseline_lock.clone(),
+			watcher_drift_blocks.clone(),
 		));
 
 		Ok(Core {
@@ -272,6 +296,9 @@ impl Core {
 			last_exec_timeout: Mutex::new(HashMap::new()),
 			active_pull: AtomicBool::new(false),
 			pull_write_report: Mutex::new(WriteReport::default()),
+			initial_sync_mode,
+			baseline_lock,
+			watcher_drift_blocks,
 			vfs,
 		})
 	}
@@ -296,6 +323,95 @@ impl Core {
 
 	pub fn live_only(&self) -> bool {
 		self.live_only
+	}
+
+	pub fn initial_sync_mode(&self) -> String {
+		lock!(self.initial_sync_mode).clone()
+	}
+
+	pub fn set_initial_sync_mode(&self, mode: impl Into<String>) {
+		*lock!(self.initial_sync_mode) = mode.into();
+	}
+
+	pub fn has_baseline(&self) -> bool {
+		if self.live_only {
+			return false;
+		}
+		let workspace_dir = self.project().workspace_dir.clone();
+		let _guard = lock!(self.baseline_lock);
+		baseline::exists(&workspace_dir)
+	}
+
+	pub fn load_baseline(&self) -> Option<baseline::SyncBaseline> {
+		if self.live_only {
+			return None;
+		}
+		let workspace_dir = self.project().workspace_dir.clone();
+		let _guard = lock!(self.baseline_lock);
+		baseline::load(&workspace_dir)
+	}
+
+	pub fn watcher_drift_blocks(&self) -> Vec<baseline::DriftedScript> {
+		lock!(self.watcher_drift_blocks).clone()
+	}
+
+	pub fn clear_watcher_drift_blocks(&self) {
+		lock!(self.watcher_drift_blocks).clear();
+	}
+
+	/// Snapshots every tracked script in the current `Tree` into
+	/// `<workspace_dir>/.polaris/sync-baseline.json`.
+	pub fn record_baseline_from_tree(&self, source: &str) -> Result<usize> {
+		if self.live_only {
+			return Ok(0);
+		}
+		let entries = self.collect_script_hashes();
+		let workspace_dir = self.project().workspace_dir.clone();
+		let place_id = self.place();
+		let mut b = baseline::SyncBaseline::new(source, place_id);
+		for entry in &entries {
+			b.upsert(&entry.file, Some(&entry.path), &entry.disk_hash);
+		}
+		let count = b.scripts.len();
+		{
+			let _guard = lock!(self.baseline_lock);
+			baseline::save(&workspace_dir, &b)?;
+		}
+		self.clear_watcher_drift_blocks();
+		Ok(count)
+	}
+
+	/// Incrementally updates specific entries in `.polaris/sync-baseline.json`
+	/// without clobbering untouched scripts' recorded baselines.
+	pub fn update_baseline_entries(
+		&self,
+		source: &str,
+		upserts: &[(String, Option<String>, String)],
+		removed_files: &[String],
+	) -> Result<()> {
+		if self.live_only || (upserts.is_empty() && removed_files.is_empty()) {
+			return Ok(());
+		}
+		let workspace_dir = self.project().workspace_dir.clone();
+		let place_id = self.place();
+		let _guard = lock!(self.baseline_lock);
+		let mut b = baseline::load(&workspace_dir).unwrap_or_else(|| baseline::SyncBaseline::new(source, place_id));
+		b.touch(source, place_id);
+		for (file, inst_path, sha) in upserts {
+			b.upsert(file, inst_path.as_deref(), sha);
+		}
+		for file in removed_files {
+			b.remove_file(file);
+		}
+		baseline::save(&workspace_dir, &b)
+	}
+
+	/// Collects all tracked script entries keyed by their `Ref`.
+	pub fn collect_script_entries_by_ref(&self) -> HashMap<Ref, crate::server::VerifySyncEntry> {
+		self.collect_script_hashes()
+			.into_iter()
+			.map(|entry| (entry.id, entry))
+			.collect()
 	}
 
 	/// Hard guard enforced before pushing/auto-syncing to Studio.
@@ -1298,10 +1414,17 @@ impl Core {
 	/// Builds `UpdatedSnapshot`s from disk/tree for a set of drifted script Refs
 	/// so `polaris_push` can reconcile Studio scripts whose SHA-256 mismatched disk.
 	pub fn build_script_reconcile_changes(&self, ids: &[Ref]) -> Changes {
+		self.build_script_reconcile_changes_detailed(ids, &[])
+	}
+
+	/// Builds both `UpdatedSnapshot`s (for `hash_mismatch` scripts) and
+	/// `AddedSnapshot`s (for `missing_in_studio` scripts) from disk/tree.
+	pub fn build_script_reconcile_changes_detailed(&self, update_ids: &[Ref], add_ids: &[Ref]) -> Changes {
 		let tree = self.tree();
+		let scripts_only = self.scripts_only();
 		let mut changes = Changes::new();
 
-		for &id in ids {
+		for &id in update_ids {
 			let Some(inst) = tree.get_instance(id) else {
 				continue;
 			};
@@ -1319,6 +1442,26 @@ impl Core {
 					meta: None,
 				});
 			}
+		}
+
+		for &id in add_ids {
+			let Some(inst) = tree.get_instance(id) else {
+				continue;
+			};
+			if !util::is_script(&inst.class) {
+				continue;
+			}
+			let mut meta = tree.get_meta(id).cloned().unwrap_or_default();
+			if scripts_only {
+				meta.keep_unknowns = true;
+			}
+			let snap = Snapshot::new()
+				.with_id(inst.referent())
+				.with_name(&inst.name)
+				.with_class(&inst.class)
+				.with_properties(inst.properties.clone())
+				.with_meta(meta);
+			changes.add(snap, inst.parent());
 		}
 
 		changes

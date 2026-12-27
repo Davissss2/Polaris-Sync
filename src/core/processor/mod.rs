@@ -2,28 +2,44 @@ use anyhow::{anyhow, Result};
 use colored::Colorize;
 use crossbeam_channel::{bounded, select, Sender};
 use log::{debug, error, info, trace, warn};
+use rbx_dom_weak::{
+	types::{Ref, Variant},
+	ustr,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
+	collections::HashMap,
 	io::IsTerminal,
+	path::Path,
 	sync::{
 		atomic::{AtomicBool, Ordering},
 		Arc, Mutex,
 	},
 	thread::Builder,
+	time::Duration,
 };
 
 use super::{
-	changes::Changes, collect_changes_luau_issues, consent::Consent, filter_changes_scripts_only, queue::Queue,
+	baseline::{self, DriftedScript},
+	changes::Changes,
+	collect_changes_luau_issues,
+	consent::Consent,
+	filter_changes_scripts_only, hash,
+	queue::Queue,
+	rpc::RpcBroker,
+	snapshot::Snapshot,
 	tree::Tree,
 };
 use crate::{
 	argon_error, argon_warn,
 	config::Config,
-	constants::BLACKLISTED_PATHS,
+	constants::is_blacklisted_path,
 	lock, logger,
 	luau_check::SyntaxIssue,
 	project::{Project, ProjectDetails},
-	server, util,
+	server::{self, VerifySyncEntry, VerifySyncRequest},
+	util,
 	vfs::{Vfs, VfsEvent},
 };
 
@@ -87,11 +103,15 @@ impl Processor {
 		vfs: Arc<Vfs>,
 		project: Arc<Mutex<Project>>,
 		consent: Arc<Consent>,
+		rpc: Arc<RpcBroker>,
 		scripts_only: Arc<AtomicBool>,
 		validate_luau: Arc<AtomicBool>,
 		validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
 		place: Arc<Mutex<Option<u64>>>,
 		game_id: Arc<Mutex<Option<u64>>>,
+		initial_sync_mode: Arc<Mutex<String>>,
+		baseline_lock: Arc<Mutex<()>>,
+		watcher_drift_blocks: Arc<Mutex<Vec<DriftedScript>>>,
 	) -> Self {
 		let handler = Arc::new(Handler {
 			queue,
@@ -99,11 +119,15 @@ impl Processor {
 			vfs: vfs.clone(),
 			project,
 			consent,
+			rpc,
 			scripts_only,
 			validate_luau,
 			validation_errors,
 			place,
 			game_id,
+			initial_sync_mode,
+			baseline_lock,
+			watcher_drift_blocks,
 		});
 
 		let handler = handler.clone();
@@ -171,11 +195,196 @@ struct Handler {
 	vfs: Arc<Vfs>,
 	project: Arc<Mutex<Project>>,
 	consent: Arc<Consent>,
+	rpc: Arc<RpcBroker>,
 	scripts_only: Arc<AtomicBool>,
 	validate_luau: Arc<AtomicBool>,
 	validation_errors: Arc<Mutex<Vec<SyntaxIssue>>>,
 	place: Arc<Mutex<Option<u64>>>,
 	game_id: Arc<Mutex<Option<u64>>>,
+	initial_sync_mode: Arc<Mutex<String>>,
+	baseline_lock: Arc<Mutex<()>>,
+	watcher_drift_blocks: Arc<Mutex<Vec<DriftedScript>>>,
+}
+
+fn instance_full_path(tree: &Tree, id: Ref) -> String {
+	let mut segments = Vec::new();
+	let mut cur = id;
+	let root = tree.root_ref();
+	while cur != root && cur.is_some() {
+		let Some(inst) = tree.get_instance(cur) else {
+			break;
+		};
+		segments.push(inst.name.clone());
+		cur = inst.parent();
+	}
+	segments.reverse();
+	segments.join(".")
+}
+
+fn collect_subtree_scripts(
+	tree: &Tree,
+	id: Ref,
+	workspace_dir: &Path,
+	out: &mut HashMap<Ref, (String, String)>,
+) {
+	let Some(inst) = tree.get_instance(id) else {
+		return;
+	};
+	if util::is_script(&inst.class) {
+		let inst_path = instance_full_path(tree, id);
+		let file = tree
+			.get_meta(id)
+			.and_then(|m| {
+				m.source.paths().first().map(|p| {
+					baseline::normalize_script_path(&p.strip_prefix(workspace_dir).unwrap_or(p).to_string_lossy())
+				})
+			})
+			.unwrap_or_else(|| inst_path.clone());
+		out.insert(id, (file, inst_path));
+	}
+	for &child in inst.children() {
+		collect_subtree_scripts(tree, child, workspace_dir, out);
+	}
+}
+
+fn collect_touched_scripts(
+	changes: &Changes,
+	tree: &Tree,
+	workspace_dir: &Path,
+	pre_scripts: &HashMap<Ref, (String, String)>,
+) -> Vec<(VerifySyncEntry, bool)> {
+	let mut out: Vec<(VerifySyncEntry, bool)> = Vec::new();
+	let mut seen = std::collections::HashSet::new();
+
+	fn walk_added_snap(
+		snap: &Snapshot,
+		parent_path: &str,
+		workspace_dir: &Path,
+		seen: &mut std::collections::HashSet<Ref>,
+		out: &mut Vec<(VerifySyncEntry, bool)>,
+	) {
+		let inst_path = if parent_path.is_empty() {
+			snap.name.clone()
+		} else {
+			format!("{parent_path}.{}", snap.name)
+		};
+		if util::is_script(&snap.class) && seen.insert(snap.id) {
+			if let Some(Variant::String(source)) = snap.properties.get(&ustr("Source")) {
+				let file = snap
+					.meta
+					.source
+					.paths()
+					.first()
+					.map(|p| {
+						baseline::normalize_script_path(&p.strip_prefix(workspace_dir).unwrap_or(p).to_string_lossy())
+					})
+					.unwrap_or_else(|| inst_path.clone());
+				out.push((
+					VerifySyncEntry {
+						id: snap.id,
+						file,
+						path: inst_path.clone(),
+						disk_hash: hash::sha256_source(source),
+					},
+					false,
+				));
+			}
+		}
+		for child in &snap.children {
+			walk_added_snap(child, &inst_path, workspace_dir, seen, out);
+		}
+	}
+
+	for added in &changes.additions {
+		let parent_path = instance_full_path(tree, added.parent);
+		let inst_path = if parent_path.is_empty() {
+			added.name.clone()
+		} else {
+			format!("{parent_path}.{}", added.name)
+		};
+		if util::is_script(&added.class) && seen.insert(added.id) {
+			if let Some(Variant::String(source)) = added.properties.get(&ustr("Source")) {
+				let file = added
+					.meta
+					.source
+					.paths()
+					.first()
+					.map(|p| {
+						baseline::normalize_script_path(&p.strip_prefix(workspace_dir).unwrap_or(p).to_string_lossy())
+					})
+					.unwrap_or_else(|| inst_path.clone());
+				out.push((
+					VerifySyncEntry {
+						id: added.id,
+						file,
+						path: inst_path.clone(),
+						disk_hash: hash::sha256_source(source),
+					},
+					false,
+				));
+			}
+		}
+		for child in &added.children {
+			walk_added_snap(child, &inst_path, workspace_dir, &mut seen, &mut out);
+		}
+	}
+
+	for updated in &changes.updates {
+		if !seen.insert(updated.id) {
+			continue;
+		}
+		let Some(inst) = tree.get_instance(updated.id) else {
+			continue;
+		};
+		if !util::is_script(&inst.class) {
+			continue;
+		}
+		let source = updated
+			.properties
+			.as_ref()
+			.and_then(|p| p.get(&ustr("Source")))
+			.or_else(|| inst.properties.get(&ustr("Source")));
+		if let Some(Variant::String(source)) = source {
+			let inst_path = instance_full_path(tree, updated.id);
+			let file = tree
+				.get_meta(updated.id)
+				.and_then(|m| {
+					m.source.paths().first().map(|p| {
+						baseline::normalize_script_path(&p.strip_prefix(workspace_dir).unwrap_or(p).to_string_lossy())
+					})
+				})
+				.unwrap_or_else(|| inst_path.clone());
+			out.push((
+				VerifySyncEntry {
+					id: updated.id,
+					file,
+					path: inst_path,
+					disk_hash: hash::sha256_source(source),
+				},
+				false,
+			));
+		}
+	}
+
+	for &removed_id in &changes.removals {
+		if !seen.insert(removed_id) {
+			continue;
+		}
+		if let Some((file, inst_path)) = pre_scripts.get(&removed_id) {
+			out.push((
+				VerifySyncEntry {
+					id: removed_id,
+					file: file.clone(),
+					path: inst_path.clone(),
+					// Empty sentinel guarantees VerifySyncRequest reports Studio's live hash if still present
+					disk_hash: String::new(),
+				},
+				true,
+			));
+		}
+	}
+
+	out
 }
 
 impl Handler {
@@ -185,14 +394,16 @@ impl Handler {
 
 		trace!("Received VFS event: {event:?}");
 
-		let mut tree = lock!(self.tree);
 		let path = event.path();
+		if is_blacklisted_path(path) {
+			trace!("Processing of {path:?} aborted: blacklisted");
+			return;
+		}
 
-		let mut changes = {
-			if BLACKLISTED_PATHS.iter().any(|blacklisted| path.ends_with(blacklisted)) {
-				trace!("Processing of {path:?} aborted: blacklisted");
-				return;
-			}
+		let workspace_dir = lock!(self.project).workspace_dir.clone();
+
+		let (changes, touched_scripts) = {
+			let mut tree = lock!(self.tree);
 
 			let ids = {
 				let mut current_path = path;
@@ -212,6 +423,11 @@ impl Handler {
 				}
 			};
 
+			let mut pre_scripts = HashMap::new();
+			for &id in &ids {
+				collect_subtree_scripts(&tree, id, &workspace_dir, &mut pre_scripts);
+			}
+
 			let mut changes = Changes::new();
 
 			for id in ids {
@@ -220,15 +436,11 @@ impl Handler {
 				}
 			}
 
-			changes
-		};
+			if self.scripts_only.load(Ordering::Relaxed) {
+				changes = filter_changes_scripts_only(changes, &tree);
+			}
 
-		if self.scripts_only.load(Ordering::Relaxed) {
-			changes = filter_changes_scripts_only(changes, &tree);
-		}
-
-		if !changes.is_empty() {
-			if self.validate_luau.load(Ordering::Relaxed) {
+			if !changes.is_empty() && self.validate_luau.load(Ordering::Relaxed) {
 				let mut issues = Vec::new();
 				collect_changes_luau_issues(&changes, &tree, &mut issues);
 
@@ -250,6 +462,16 @@ impl Handler {
 				}
 			}
 
+			let touched_scripts = if !changes.is_empty() {
+				collect_touched_scripts(&changes, &tree, &workspace_dir, &pre_scripts)
+			} else {
+				Vec::new()
+			};
+
+			(changes, touched_scripts)
+		};
+
+		if !changes.is_empty() {
 			// Hard anti-cross-push guard: never auto-sync disk edits to an unbound published Studio place
 			{
 				let place = *lock!(self.place);
@@ -260,12 +482,136 @@ impl Handler {
 				}
 			}
 
+			// Remote Studio drift guard for file-watcher edits:
+			// Verify `Studio SHA == baseline SHA` before overwriting any script in Studio.
+			let has_edit_client = self.queue.has_client_with_role("edit");
+			if !touched_scripts.is_empty() && has_edit_client {
+				if self.queue.is_in_playtest() {
+					argon_warn!(
+						"[IN_PLAY_MODE] Watcher auto-sync skipped while Studio is in Playtest; run `polaris push` after stopping Playtest."
+					);
+					return;
+				}
+
+				let verify_entries: Vec<VerifySyncEntry> =
+					touched_scripts.iter().map(|(entry, _)| entry.clone()).collect();
+				let (req_id, rx) = self.rpc.register();
+				if let Err(err) = self.queue.push_to_role(
+					VerifySyncRequest {
+						request_id: req_id.clone(),
+						scripts: verify_entries,
+						validate: false,
+					},
+					"edit",
+				) {
+					self.rpc.cancel(&req_id);
+					argon_warn!("[REMOTE_STUDIO_DRIFT] Watcher auto-sync blocked: failed to verify Studio SHA ({err})");
+					return;
+				}
+
+				let reply = match self.rpc.wait_json(&req_id, rx, Duration::from_secs(5)) {
+					Ok(val) => val,
+					Err(err) => {
+						argon_warn!(
+							"[REMOTE_STUDIO_DRIFT] Watcher auto-sync blocked: Studio did not confirm SHA within timeout ({err}). Run `polaris diff` or `polaris pull`."
+						);
+						return;
+					}
+				};
+
+				let mismatched = reply
+					.get("mismatched")
+					.and_then(Value::as_array)
+					.cloned()
+					.unwrap_or_default();
+
+				let baseline_opt = {
+					let _guard = lock!(self.baseline_lock);
+					baseline::load(&workspace_dir)
+				};
+
+				let mut drifted = Vec::new();
+				for (entry, is_removal) in &touched_scripts {
+					let found_mismatch = mismatched.iter().find(|m| {
+						let m_path = m.get("path").and_then(Value::as_str).unwrap_or("");
+						let m_file = m.get("file").and_then(Value::as_str).unwrap_or("");
+						baseline::normalize_instance_path(m_path) == baseline::normalize_instance_path(&entry.path)
+							|| baseline::normalize_script_path(m_file) == baseline::normalize_script_path(&entry.file)
+					});
+
+					let (disk_sha, studio_sha): (Option<&str>, Option<&str>) = if *is_removal {
+						let studio = found_mismatch
+							.filter(|m| m.get("reason").and_then(Value::as_str) == Some("hash_mismatch"))
+							.and_then(|m| m.get("studioHash").and_then(Value::as_str));
+						(None, studio)
+					} else {
+						let studio = match found_mismatch {
+							None => Some(entry.disk_hash.as_str()),
+							Some(m) => match m.get("reason").and_then(Value::as_str) {
+								Some("hash_mismatch") => m.get("studioHash").and_then(Value::as_str),
+								Some("missing_in_studio") => None,
+								_ => Some(entry.disk_hash.as_str()),
+							},
+						};
+						(Some(entry.disk_hash.as_str()), studio)
+					};
+
+					let base_sha = baseline_opt
+						.as_ref()
+						.and_then(|b| b.get_sha_by_file_or_instance(Some(&entry.file), &entry.path));
+
+					if let Some(d) = baseline::check_script_drift(
+						&entry.file,
+						&entry.path,
+						disk_sha,
+						studio_sha,
+						base_sha,
+					) {
+						drifted.push(d);
+					}
+				}
+
+				if !drifted.is_empty() {
+					for d in &drifted {
+						argon_warn!(
+							"[REMOTE_STUDIO_DRIFT] Watcher blocked overwrite of {} ({}): Studio SHA ({}) != baseline SHA ({}). Run `polaris pull` or `polaris push --force-overwrite`.",
+							d.file,
+							d.reason,
+							d.studio_sha.as_deref().unwrap_or("none"),
+							d.baseline_sha.as_deref().unwrap_or("none"),
+						);
+					}
+					*lock!(self.watcher_drift_blocks) = drifted;
+					return;
+				}
+			}
+
 			trace!("Synced {} changes", changes.total());
 
 			let result = self.queue.push(server::SyncChanges(changes), None);
 
 			match result {
-				Ok(()) => trace!("Added changes to the queue"),
+				Ok(()) => {
+					trace!("Added changes to the queue");
+					if !touched_scripts.is_empty() && has_edit_client {
+						let place_id = *lock!(self.place);
+						let _guard = lock!(self.baseline_lock);
+						let mut b = baseline::load(&workspace_dir)
+							.unwrap_or_else(|| baseline::SyncBaseline::new("watcher", place_id));
+						b.touch("watcher", place_id);
+						for (entry, is_removal) in &touched_scripts {
+							if *is_removal {
+								b.remove_file(&entry.file);
+							} else {
+								b.upsert(&entry.file, Some(&entry.path), &entry.disk_hash);
+							}
+						}
+						if let Err(err) = baseline::save(&workspace_dir, &b) {
+							warn!("Failed to update sync baseline after watcher push: {err}");
+						}
+						lock!(self.watcher_drift_blocks).clear();
+					}
+				}
 				Err(err) => {
 					error!("Failed to add changes to the queue: {err}");
 				}
@@ -280,14 +626,24 @@ impl Handler {
 			if let VfsEvent::Write(_) = event {
 				debug!("Project file was modified. Reloading project..");
 
+				let tree = lock!(self.tree);
 				let scripts_only = self.scripts_only.load(Ordering::Relaxed);
-				let old_details = ProjectDetails::from_project(&project, &tree).with_scripts_only(scripts_only);
+				let initial_mode = lock!(self.initial_sync_mode).clone();
+				let has_baseline = {
+					let _guard = lock!(self.baseline_lock);
+					baseline::exists(&project.workspace_dir)
+				};
+				let old_details = ProjectDetails::from_project(&project, &tree)
+					.with_scripts_only(scripts_only)
+					.with_initial_sync(initial_mode.clone(), has_baseline);
 
 				match project.reload() {
 					Ok(project) => {
 						info!("Project reloaded");
 
-						let details = ProjectDetails::from_project(project, &tree).with_scripts_only(scripts_only);
+						let details = ProjectDetails::from_project(project, &tree)
+							.with_scripts_only(scripts_only)
+							.with_initial_sync(initial_mode, has_baseline);
 
 						if details == old_details {
 							return;
@@ -411,18 +767,49 @@ impl Handler {
 			trace!("Changes applied successfully");
 		}
 
-		// Verify written paths actually exist on disk/VFS
+		// Verify written paths actually exist on disk/VFS and collect baseline upserts
 		let mut verified_paths = Vec::new();
+		let mut baseline_upserts: Vec<(String, Option<String>, String)> = Vec::new();
 		for path in &tracker.written_paths {
 			if self.vfs.is_file(path) {
-				let display = path
-					.strip_prefix(&workspace_dir)
-					.unwrap_or(path)
-					.to_string_lossy()
-					.replace('\\', "/");
+				let display = baseline::normalize_script_path(
+					&path.strip_prefix(&workspace_dir).unwrap_or(path).to_string_lossy(),
+				);
+				if let Some(ids) = tree.get_ids(path).or_else(|| tree.get_ids_normalized(path)) {
+					if let Some(&id) = ids.first() {
+						if let Some(inst) = tree.get_instance(id) {
+							if util::is_script(&inst.class) {
+								if let Some(Variant::String(source)) = inst.properties.get(&ustr("Source")) {
+									let inst_path = instance_full_path(&tree, id);
+									baseline_upserts.push((
+										display.clone(),
+										Some(inst_path),
+										hash::sha256_source(source),
+									));
+								}
+							}
+						}
+					}
+				}
 				verified_paths.push(display);
 			} else {
 				errors.push(format!("Post-write check failed: file missing on disk: {}", path.display()));
+			}
+		}
+
+		drop(tree);
+
+		if !baseline_upserts.is_empty() {
+			let place_id = *lock!(self.place);
+			let _guard = lock!(self.baseline_lock);
+			let mut b = baseline::load(&workspace_dir)
+				.unwrap_or_else(|| baseline::SyncBaseline::new("syncback", place_id));
+			b.touch("syncback", place_id);
+			for (file, inst_path, sha) in &baseline_upserts {
+				b.upsert(file, inst_path.as_deref(), sha);
+			}
+			if let Err(err) = baseline::save(&workspace_dir, &b) {
+				warn!("Failed to update sync baseline after Studio write: {err}");
 			}
 		}
 

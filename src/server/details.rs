@@ -68,8 +68,11 @@ pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl 
 	let occupied = !active_editors.is_empty();
 	let connected_client = active_editors.first().map(|(_, name)| name.clone());
 
+	let has_baseline = core.has_baseline();
+	let initial_sync_mode = core.initial_sync_mode();
 	let details = ProjectDetails::from_project(&core.project(), &core.tree())
 		.with_scripts_only(core.scripts_only())
+		.with_initial_sync(initial_sync_mode, has_baseline)
 		.with_live_only(core.live_only())
 		.with_occupancy(occupied, connected_client)
 		.with_plugin_target(plugin_target::read_active_for(

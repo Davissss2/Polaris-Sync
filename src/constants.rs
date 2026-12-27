@@ -5,7 +5,16 @@ use crate::{core::meta::SyncRule, middleware::Middleware};
 // Paths that should be ignored before they are even processed
 // useful to save ton of computing time, however users won't
 // be able to set them in `sync_rules` or project `$path`
-pub const BLACKLISTED_PATHS: [&str; 1] = [".DS_Store"];
+pub const BLACKLISTED_PATHS: [&str; 2] = [".DS_Store", ".polaris"];
+
+/// Returns true if `path` matches a blacklisted entry or lies inside `.polaris/`.
+pub fn is_blacklisted_path(path: &std::path::Path) -> bool {
+	if BLACKLISTED_PATHS.iter().any(|blacklisted| path.ends_with(blacklisted)) {
+		return true;
+	}
+	path.components()
+		.any(|comp| comp.as_os_str() == ".polaris" || comp.as_os_str() == ".DS_Store")
+}
 
 // Current version of the project templates, this constant
 // should be manually bumped when there are any changes

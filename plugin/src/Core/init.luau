@@ -184,6 +184,22 @@ function Core:run(): Promise.Promise
 		self.processor.read.scriptsOnly = project.scriptsOnly == true
 		self.watcher:setScriptsOnly(isScriptsOnly)
 
+		-- Guard against overwriting Studio with stale local scripts on initial connect:
+		-- Under default `studio-first` (or `--scripts-only` without baseline), never
+		-- allow automatic disk->Studio push (`Server`) during handshake.
+		local serverInitialMode = project.initialSyncMode or "studio-first"
+		if project.requiresInitialPull == true or (isScriptsOnly and project.hasBaseline == false and serverInitialMode ~= "disk-first") then
+			if initialSyncPriority == "Server" then
+				Log.warn("Initial disk->Studio sync blocked in --scripts-only without baseline; run `polaris pull` first.")
+			end
+			initialSyncPriority = "None"
+		elseif serverInitialMode == "none" then
+			initialSyncPriority = "None"
+		elseif serverInitialMode ~= "disk-first" and initialSyncPriority == "Server" then
+			Log.warn("Initial disk->Studio sync suppressed by studio-first protection (pass `--initial-sync disk-first` to override).")
+			initialSyncPriority = "None"
+		end
+
 		self:__verifyProject(project, true):expect()
 
 		Log.trace("Subscribing to the server queue..")
@@ -682,6 +698,20 @@ function Core:__startSyncLoop()
 end
 
 function Core:__serializeDiffChanges(changes: Types.Changes, onlyCode: boolean?)
+	local Dom = require(Polaris.Lib.Dom)
+
+	local function readStudioSha(inst: Instance?, label: string): string?
+		if not inst or not inst:IsA("LuaSourceContainer") then
+			return nil
+		end
+		local readOk, sourceVal = Dom.readProperty(inst, "Source")
+		if not readOk or type(sourceVal) ~= "string" then
+			return nil
+		end
+		local cached = self:__getCachedScript(inst, sourceVal, label, false)
+		return cached and cached.hash or nil
+	end
+
 	local additions = {}
 	for _, snap in changes.additions do
 		local parent = self.tree:getInstance(snap.parent)
@@ -704,13 +734,19 @@ function Core:__serializeDiffChanges(changes: Types.Changes, onlyCode: boolean?)
 				table.insert(props, propName)
 			end
 		end
-		table.insert(updates, {
+		local fullPath = if inst then inst:GetFullName() else "?"
+		local entry: { [string]: any } = {
 			kind = "update",
 			name = snap.name or (inst and inst.Name or "?"),
 			className = snap.class or (inst and inst.ClassName or "?"),
-			path = if inst then inst:GetFullName() else "?",
+			path = fullPath,
 			properties = props,
-		})
+		}
+		local studioSha = readStudioSha(inst, fullPath)
+		if studioSha then
+			entry.studioSha = studioSha
+		end
+		table.insert(updates, entry)
 	end
 
 	local removals = {}
@@ -718,13 +754,19 @@ function Core:__serializeDiffChanges(changes: Types.Changes, onlyCode: boolean?)
 		if string.sub(inst.Name, 1, 17) == "__PolarisPlaytest" then
 			return
 		end
-		table.insert(removals, {
+		local fullPath = inst:GetFullName()
+		local entry: { [string]: any } = {
 			kind = "remove",
 			name = inst.Name,
 			className = inst.ClassName,
-			path = inst:GetFullName(),
+			path = fullPath,
 			properties = {},
-		})
+		}
+		local studioSha = readStudioSha(inst, fullPath)
+		if studioSha then
+			entry.studioSha = studioSha
+		end
+		table.insert(removals, entry)
 	end
 
 	for _, obj in changes.removals do

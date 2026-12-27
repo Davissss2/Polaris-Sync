@@ -41,7 +41,8 @@ type Config = {
 }
 
 local DEFAULTS = {
-	InitialSyncPriority = "Server",
+	-- Never auto-overwrite Studio with local disk on initial connect (Studio-first / explicit pull)
+	InitialSyncPriority = "None",
 	Host = "localhost",
 	Port = 8000,
 	Token = "",

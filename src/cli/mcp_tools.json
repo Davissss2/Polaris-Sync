@@ -188,6 +188,14 @@
         "force": {
           "type": "boolean"
         },
+        "failOnRemoteDrift": {
+          "type": "boolean",
+          "default": true
+        },
+        "forceOverwrite": {
+          "type": "boolean",
+          "default": false
+        },
         "compact": {
           "type": "boolean",
           "default": true
@@ -1068,6 +1076,14 @@
         "scriptsOnly": {
           "type": "boolean",
           "default": true
+        },
+        "failOnRemoteDrift": {
+          "type": "boolean",
+          "default": true
+        },
+        "forceOverwrite": {
+          "type": "boolean",
+          "default": false
         },
         "verifyScope": {
           "type": "string",

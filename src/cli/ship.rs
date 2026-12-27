@@ -47,6 +47,20 @@ pub struct Ship {
 	#[arg(long = "allow-non-scripts")]
 	allow_non_scripts: bool,
 
+	/// Abort ship if any script changed in Studio since the last baseline (default: on)
+	#[arg(
+		long = "fail-on-remote-drift",
+		default_value_t = true,
+		num_args = 0..=1,
+		default_missing_value = "true",
+		require_equals = true
+	)]
+	fail_on_remote_drift: bool,
+
+	/// Opt out of remote Studio drift protection and overwrite Studio with local disk
+	#[arg(long = "force-overwrite")]
+	force_overwrite: bool,
+
 	/// Smoke playtest duration in seconds (1..30)
 	#[arg(short = 'd', long = "smoke-duration", default_value_t = 3.0)]
 	smoke_duration: f64,
@@ -126,6 +140,8 @@ pub struct ShipOptions {
 	pub lint_traps: bool,
 	pub fail_on_traps: bool,
 	pub scripts_only: bool,
+	pub fail_on_remote_drift: bool,
+	pub force_overwrite: bool,
 	pub verify_scope: String,
 	pub push_timeout_ms: u64,
 	pub smoke_duration: f64,
@@ -153,6 +169,8 @@ impl Default for ShipOptions {
 			lint_traps: true,
 			fail_on_traps: false,
 			scripts_only: true,
+			fail_on_remote_drift: true,
+			force_overwrite: false,
 			verify_scope: String::from("auto"),
 			push_timeout_ms: 15_000,
 			smoke_duration: 3.0,
@@ -185,6 +203,8 @@ impl Ship {
 			lint_traps: !self.no_lint_traps,
 			fail_on_traps: self.fail_on_traps,
 			scripts_only: !self.allow_non_scripts,
+			fail_on_remote_drift: self.fail_on_remote_drift,
+			force_overwrite: self.force_overwrite,
 			verify_scope: self.verify_scope,
 			push_timeout_ms: self.timeout.saturating_mul(1000).clamp(1000, 120_000),
 			smoke_duration: self.smoke_duration,
@@ -296,12 +316,14 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 
 	// Stage 2: SHA-256 verified push to Studio (--scripts-only by default)
 	let push_started = Instant::now();
-	let push_val = push::run_push_with_scope(
+	let push_val = push::run_push_with_drift(
 		target,
 		Some(opts.scripts_only),
 		true,
 		false,
 		false,
+		opts.fail_on_remote_drift,
+		opts.force_overwrite,
 		"edit",
 		&opts.verify_scope,
 		opts.push_timeout_ms,
@@ -324,6 +346,7 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 		"error",
 		"compileErrors",
 		"mismatched",
+		"driftedScripts",
 	] {
 		if let Some(v) = push_val.get(key) {
 			let skip = v.is_null() || v.as_array().is_some_and(Vec::is_empty);
@@ -338,15 +361,27 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 			.get("error")
 			.and_then(Value::as_str)
 			.unwrap_or("Push to Studio failed");
-		return Ok(json!({
-			"ok": false,
-			"verdict": "FAIL",
-			"stage": "push",
-			"totalDurationMs": total_started.elapsed().as_millis() as u64,
-			"check": Value::Object(check_summary),
-			"push": Value::Object(push_summary),
-			"failureReasons": [err],
-		}));
+		let mut out = serde_json::Map::new();
+		out.insert("ok".into(), json!(false));
+		out.insert("verdict".into(), json!("FAIL"));
+		out.insert("stage".into(), json!("push"));
+		if let Some(code) = push_val.get("errorCode").filter(|v| !v.is_null()) {
+			out.insert("errorCode".into(), code.clone());
+		}
+		if let Some(drifted) = push_val
+			.get("driftedScripts")
+			.filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+		{
+			out.insert("driftedScripts".into(), drifted.clone());
+		}
+		out.insert(
+			"totalDurationMs".into(),
+			json!(total_started.elapsed().as_millis() as u64),
+		);
+		out.insert("check".into(), Value::Object(check_summary));
+		out.insert("push".into(), Value::Object(push_summary));
+		out.insert("failureReasons".into(), json!([err]));
+		return Ok(Value::Object(out));
 	}
 
 	// Optional pre-Play Studio SurfaceAppearance/ImageLabel DecalId -> ImageId validation
@@ -446,4 +481,26 @@ pub fn run_ship(target: &client_util::TargetSession, opts: &ShipOptions) -> Resu
 	}
 
 	Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn ship_cli_drift_flags_default_on_and_opt_out() {
+		let s = Ship::try_parse_from(["ship"]).unwrap();
+		assert!(s.fail_on_remote_drift);
+		assert!(!s.force_overwrite);
+
+		let s2 = Ship::try_parse_from(["ship", "--fail-on-remote-drift", "games/Test"]).unwrap();
+		assert!(s2.fail_on_remote_drift);
+		assert_eq!(s2.project.as_deref(), Some(std::path::Path::new("games/Test")));
+
+		let s3 = Ship::try_parse_from(["ship", "--fail-on-remote-drift=false", "games/Test"]).unwrap();
+		assert!(!s3.fail_on_remote_drift);
+
+		let s4 = Ship::try_parse_from(["ship", "--force-overwrite"]).unwrap();
+		assert!(s4.force_overwrite);
+	}
 }

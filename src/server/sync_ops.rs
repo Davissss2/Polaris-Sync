@@ -25,6 +25,7 @@ use std::{
 
 use crate::{
 	core::{
+		baseline::{self, DiffScriptChange, DriftedScript},
 		changes::Changes,
 		hash,
 		meta::Meta,
@@ -54,6 +55,10 @@ struct PushBody {
 	dry_run: bool,
 	#[serde(default)]
 	force_full: bool,
+	#[serde(default = "default_true")]
+	fail_on_remote_drift: bool,
+	#[serde(default)]
+	force_overwrite: bool,
 	#[serde(default = "default_push_mode")]
 	mode: String,
 	#[serde(default = "default_verify_scope")]
@@ -104,6 +109,8 @@ struct PushResponse {
 	checked_scripts: usize,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	mismatched: Vec<MismatchedScript>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	drifted_scripts: Vec<DriftedScript>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	place_id: Option<u64>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -225,6 +232,7 @@ pub async fn push(
 				in_sync: false,
 				checked_scripts: 0,
 				mismatched: Vec::new(),
+				drifted_scripts: Vec::new(),
 				place_id: None,
 				universe_id: None,
 				project_name: None,
@@ -255,6 +263,7 @@ pub async fn push(
 				in_sync: false,
 				checked_scripts: 0,
 				mismatched: Vec::new(),
+				drifted_scripts: Vec::new(),
 				place_id: None,
 				universe_id: None,
 				project_name: None,
@@ -287,6 +296,7 @@ pub async fn push(
 			in_sync: false,
 			checked_scripts: 0,
 			mismatched: Vec::new(),
+			drifted_scripts: Vec::new(),
 			place_id,
 			universe_id,
 			project_name,
@@ -324,6 +334,7 @@ pub async fn push(
 			in_sync: false,
 			checked_scripts: 0,
 			mismatched: Vec::new(),
+			drifted_scripts: Vec::new(),
 			place_id,
 			universe_id,
 			project_name,
@@ -351,6 +362,7 @@ pub async fn push(
 				in_sync: false,
 				checked_scripts: 0,
 				mismatched: Vec::new(),
+				drifted_scripts: Vec::new(),
 				place_id,
 				universe_id,
 				project_name,
@@ -366,6 +378,8 @@ pub async fn push(
 		}
 	}
 
+	let pre_scripts = core.collect_script_entries_by_ref();
+
 	let (changes, issues) = match core.rescan_disk(body.scripts_only, body.validate) {
 		Ok(res) => res,
 		Err(err) => {
@@ -379,6 +393,7 @@ pub async fn push(
 				in_sync: false,
 				checked_scripts: 0,
 				mismatched: Vec::new(),
+				drifted_scripts: Vec::new(),
 				place_id,
 				universe_id,
 				project_name,
@@ -413,6 +428,7 @@ pub async fn push(
 			in_sync: false,
 			checked_scripts: 0,
 			mismatched: Vec::new(),
+			drifted_scripts: Vec::new(),
 			place_id,
 			universe_id,
 			project_name,
@@ -444,6 +460,7 @@ pub async fn push(
 				in_sync: false,
 				checked_scripts: 0,
 				mismatched: Vec::new(),
+				drifted_scripts: Vec::new(),
 				place_id,
 				universe_id,
 				project_name,
@@ -468,6 +485,7 @@ pub async fn push(
 			in_sync: false,
 			checked_scripts: 0,
 			mismatched: Vec::new(),
+			drifted_scripts: Vec::new(),
 			place_id,
 			universe_id,
 			project_name,
@@ -482,6 +500,128 @@ pub async fn push(
 				"No Studio editor connected. Open Studio and connect Polaris (or enable AutoConnect).",
 			)),
 		});
+	}
+
+	// Remote Studio drift guard (default ON; opt-out with `--force-overwrite` or `failOnRemoteDrift=false`):
+	// Compare live Studio SHA-256 against `.polaris/sync-baseline.json` BEFORE mutating Studio.
+	let enforce_drift_guard = body.fail_on_remote_drift && !body.force_overwrite;
+	let all_scripts = core.collect_script_hashes();
+	let removed_scripts: Vec<crate::server::VerifySyncEntry> = changes
+		.removals
+		.iter()
+		.filter_map(|id| pre_scripts.get(id).cloned())
+		.map(|mut entry| {
+			entry.disk_hash = String::new();
+			entry
+		})
+		.collect();
+
+	let run_verify = |entries: Vec<crate::server::VerifySyncEntry>, validate: bool| {
+		let core = core.clone();
+		async move {
+			let (req_id, rx) = core.rpc().register();
+			let _ = core.queue().push_to_role(
+				VerifySyncRequest {
+					request_id: req_id.clone(),
+					scripts: entries,
+					validate,
+				},
+				"edit",
+			);
+			let rpc = core.rpc();
+			let id_clone = req_id.clone();
+			web::block(move || rpc.wait_json(&id_clone, rx, timeout))
+				.await
+				.ok()
+				.and_then(Result::ok)
+		}
+	};
+
+	let mut pre_verify_mismatched: Option<Vec<MismatchedScript>> = None;
+	if enforce_drift_guard && (!all_scripts.is_empty() || !removed_scripts.is_empty()) {
+		let mut check_entries = all_scripts.clone();
+		check_entries.extend(removed_scripts.clone());
+
+		if let Some(ref pre_val) = run_verify(check_entries, false).await {
+			let pre_mism = parse_mismatched(pre_val);
+			let baseline_opt = core.load_baseline();
+			let mut drifted_scripts: Vec<DriftedScript> = Vec::new();
+
+			for entry in &all_scripts {
+				let found = pre_mism.iter().find(|m| {
+					baseline::normalize_instance_path(&m.path) == baseline::normalize_instance_path(&entry.path)
+						|| baseline::normalize_script_path(&m.file) == baseline::normalize_script_path(&entry.file)
+				});
+				let studio_sha: Option<&str> = match found {
+					None => Some(entry.disk_hash.as_str()),
+					Some(m) => match m.reason.as_str() {
+						"hash_mismatch" => m.studio_hash.as_deref(),
+						"missing_in_studio" => None,
+						_ => Some(entry.disk_hash.as_str()),
+					},
+				};
+				let base_sha = baseline_opt
+					.as_ref()
+					.and_then(|b| b.get_sha_by_file_or_instance(Some(&entry.file), &entry.path));
+				if let Some(d) = baseline::check_script_drift(
+					&entry.file,
+					&entry.path,
+					Some(&entry.disk_hash),
+					studio_sha,
+					base_sha,
+				) {
+					drifted_scripts.push(d);
+				}
+			}
+
+			for entry in &removed_scripts {
+				let found = pre_mism.iter().find(|m| {
+					baseline::normalize_instance_path(&m.path) == baseline::normalize_instance_path(&entry.path)
+						|| baseline::normalize_script_path(&m.file) == baseline::normalize_script_path(&entry.file)
+				});
+				let studio_sha: Option<&str> = found
+					.filter(|m| m.reason == "hash_mismatch")
+					.and_then(|m| m.studio_hash.as_deref());
+				let base_sha = baseline_opt
+					.as_ref()
+					.and_then(|b| b.get_sha_by_file_or_instance(Some(&entry.file), &entry.path));
+				if let Some(d) = baseline::check_script_drift(&entry.file, &entry.path, None, studio_sha, base_sha) {
+					drifted_scripts.push(d);
+				}
+			}
+
+			if !drifted_scripts.is_empty() {
+				drifted_scripts.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.instance_path.cmp(&b.instance_path)));
+				let count = drifted_scripts.len();
+				return HttpResponse::Conflict().json(PushResponse {
+					ok: false,
+					error_code: Some(String::from("REMOTE_STUDIO_DRIFT")),
+					mode,
+					dry_run: body.dry_run,
+					studio_connected: true,
+					acknowledged: true,
+					in_sync: false,
+					checked_scripts: all_scripts.len() + removed_scripts.len(),
+					mismatched: pre_mism,
+					drifted_scripts,
+					place_id,
+					universe_id,
+					project_name,
+					scripts_only: effective_scripts_only,
+					additions,
+					updates,
+					removals,
+					validation_errors: Vec::new(),
+					compile_errors: Vec::new(),
+					recent_errors: Vec::new(),
+					error: Some(format!(
+						"Remote Studio drift detected on {count} script(s); push aborted without mutating Studio. Run `polaris pull` first or pass `--force-overwrite`."
+					)),
+				});
+			}
+
+			pre_verify_mismatched = Some(pre_mism);
+		}
 	}
 
 	// Pre-push real Studio `loadstring` compile check on incoming changes before touching DataModel
@@ -512,6 +652,7 @@ pub async fn push(
 						in_sync: false,
 						checked_scripts: 0,
 						mismatched: Vec::new(),
+						drifted_scripts: Vec::new(),
 						place_id,
 						universe_id,
 						project_name,
@@ -532,6 +673,7 @@ pub async fn push(
 		}
 	}
 
+	let mut additions = additions;
 	let had_changes = !changes.is_empty();
 	let changed_entries = if had_changes {
 		core.collect_changes_script_hashes(&changes)
@@ -551,6 +693,7 @@ pub async fn push(
 				in_sync: false,
 				checked_scripts: 0,
 				mismatched: Vec::new(),
+				drifted_scripts: Vec::new(),
 				place_id,
 				universe_id,
 				project_name,
@@ -567,11 +710,13 @@ pub async fn push(
 	}
 
 	// Scope SHA-256 verification cleanly:
-	// - "none": fast ACK only
+	// - "none": fast ACK only (unless pre-check or force_overwrite needs reconcile)
 	// - "changed": verify only scripts touched in this push
-	// - "all" (or force_full): verify every tracked script in the project
+	// - "all" (or force_full / force_overwrite): verify every tracked script in the project
 	// - "auto" (default): verify changed scripts when delta exists, else verify all (cached in Studio)
-	let scope = if body.force_full {
+	let scope = if body.force_full || body.force_overwrite {
+		"all"
+	} else if !had_changes && pre_verify_mismatched.as_ref().is_some_and(|m| !m.is_empty()) {
 		"all"
 	} else {
 		body.verify_scope.as_str()
@@ -579,40 +724,19 @@ pub async fn push(
 
 	let script_entries = match scope {
 		"none" => Vec::new(),
-		"changed" => changed_entries,
-		"all" => core.collect_script_hashes(),
+		"changed" => changed_entries.clone(),
+		"all" => all_scripts.clone(),
 		_ => {
 			if had_changes {
-				changed_entries
+				changed_entries.clone()
 			} else {
-				core.collect_script_hashes()
+				all_scripts.clone()
 			}
 		}
 	};
 	let expected_checked = script_entries.len();
 	// Avoid double `loadstring` when we just pre-compiled all changed scripts above
 	let verify_validate = body.validate && !(precompiled_changed && scope != "all");
-
-	let run_verify = |entries: Vec<crate::server::VerifySyncEntry>, validate: bool| {
-		let core = core.clone();
-		async move {
-			let (req_id, rx) = core.rpc().register();
-			let _ = core.queue().push_to_role(
-				VerifySyncRequest {
-					request_id: req_id.clone(),
-					scripts: entries,
-					validate,
-				},
-				"edit",
-			);
-			let rpc = core.rpc();
-			let id_clone = req_id.clone();
-			web::block(move || rpc.wait_json(&id_clone, rx, timeout))
-				.await
-				.ok()
-				.and_then(Result::ok)
-		}
-	};
 
 	let push_since_ts = Some(now_unix_secs().saturating_sub(2));
 	let verify_reply = if script_entries.is_empty() {
@@ -664,17 +788,25 @@ pub async fn push(
 	// push all tracked scripts unconditionally.
 	let force_push_all = body.force_full && verify_reply.is_none();
 	if !body.dry_run && ((!mismatched.is_empty() && compile_errors.is_empty()) || force_push_all) {
-		let drifted_refs: Vec<rbx_dom_weak::types::Ref> = if force_push_all {
-			script_entries.iter().map(|entry| entry.id).collect()
+		let (update_refs, add_refs): (Vec<rbx_dom_weak::types::Ref>, Vec<rbx_dom_weak::types::Ref>) = if force_push_all
+		{
+			(script_entries.iter().map(|entry| entry.id).collect(), Vec::new())
 		} else {
-			script_entries
-				.iter()
-				.filter(|entry| mismatched.iter().any(|m| m.path == entry.path || m.file == entry.file))
-				.map(|entry| entry.id)
-				.collect()
+			let mut upd = Vec::new();
+			let mut add = Vec::new();
+			for entry in &script_entries {
+				if let Some(m) = mismatched.iter().find(|m| m.path == entry.path || m.file == entry.file) {
+					if m.reason == "missing_in_studio" {
+						add.push(entry.id);
+					} else {
+						upd.push(entry.id);
+					}
+				}
+			}
+			(upd, add)
 		};
 
-		let reconcile = core.build_script_reconcile_changes(&drifted_refs);
+		let reconcile = core.build_script_reconcile_changes_detailed(&update_refs, &add_refs);
 		if !reconcile.is_empty() {
 			let mut compile_blocked = false;
 			if body.validate {
@@ -701,10 +833,12 @@ pub async fn push(
 			}
 
 			if !compile_blocked {
-				let reconciled_count = reconcile.updates.len();
+				let reconciled_adds = reconcile.additions.len();
+				let reconciled_updates = reconcile.updates.len();
 				if core.queue().push_to_role(SyncChanges(reconcile), "edit").is_ok() {
-					updates += reconciled_count;
-					if let Some(ref val) = run_verify(script_entries, body.validate).await {
+					additions += reconciled_adds;
+					updates += reconciled_updates;
+					if let Some(ref val) = run_verify(script_entries.clone(), body.validate).await {
 						mismatched = parse_mismatched(val);
 						compile_errors = parse_compile_errors(val);
 						let latest_errs = parse_recent_errors(val, push_since_ts);
@@ -738,6 +872,7 @@ pub async fn push(
 			in_sync,
 			checked_scripts,
 			mismatched,
+			drifted_scripts: Vec::new(),
 			place_id,
 			universe_id,
 			project_name,
@@ -752,6 +887,28 @@ pub async fn push(
 		});
 	}
 
+	// Persist verified script SHA-256 baseline after successful non-dry-run push
+	if !body.dry_run && acked {
+		let full_project_verified =
+			mismatched.is_empty() && (scope == "all" || enforce_drift_guard || body.force_overwrite || !had_changes);
+		if full_project_verified {
+			let _ = core.record_baseline_from_tree("push");
+		} else {
+			let mismatched_files: std::collections::HashSet<String> = mismatched
+				.iter()
+				.map(|m| baseline::normalize_script_path(&m.file))
+				.collect();
+			let upserts: Vec<(String, Option<String>, String)> = changed_entries
+				.iter()
+				.chain(script_entries.iter())
+				.filter(|e| !mismatched_files.contains(&baseline::normalize_script_path(&e.file)))
+				.map(|e| (e.file.clone(), Some(e.path.clone()), e.disk_hash.clone()))
+				.collect();
+			let removed_files: Vec<String> = removed_scripts.iter().map(|e| e.file.clone()).collect();
+			let _ = core.update_baseline_entries("push", &upserts, &removed_files);
+		}
+	}
+
 	HttpResponse::Ok().json(PushResponse {
 		ok: true,
 		error_code: None,
@@ -762,6 +919,7 @@ pub async fn push(
 		in_sync,
 		checked_scripts,
 		mismatched,
+		drifted_scripts: Vec::new(),
 		place_id,
 		universe_id,
 		project_name,
@@ -1051,6 +1209,10 @@ pub async fn diff(
 
 	let scripts_only = body.scripts_only.unwrap_or_else(|| core.scripts_only());
 	let include_visual = body.include_visual;
+	if scripts_only {
+		// Ensure the in-memory Tree reflects the latest disk edits before diffing against Studio
+		let _ = core.rescan_disk(Some(true), false);
+	}
 	let (request_id, rx) = core.rpc().register();
 
 	if let Err(err) = core.queue().push_to_role(
@@ -1098,6 +1260,195 @@ pub async fn diff(
 				}
 			}
 
+			if scripts_only && value.get("ok").and_then(Value::as_bool) == Some(true) {
+				let local_scripts = core.collect_script_hashes();
+				let by_inst: std::collections::HashMap<String, crate::server::VerifySyncEntry> = local_scripts
+					.into_iter()
+					.map(|e| (baseline::normalize_instance_path(&e.path), e))
+					.collect();
+				let baseline_opt = core.load_baseline();
+
+				// If an older Studio plugin omitted `studioSha` on `updates`, query only those scripts.
+				let mut fallback_studio_sha: std::collections::HashMap<String, String> =
+					std::collections::HashMap::new();
+				if let Some(updates_arr) = value.get("updates").and_then(Value::as_array) {
+					let missing_verify: Vec<crate::server::VerifySyncEntry> = updates_arr
+						.iter()
+						.filter(|item| item.get("studioSha").and_then(Value::as_str).is_none())
+						.filter_map(|item| {
+							let raw_path = item.get("path").and_then(Value::as_str)?;
+							let norm = baseline::normalize_instance_path(raw_path);
+							by_inst.get(&norm).cloned()
+						})
+						.collect();
+					if !missing_verify.is_empty() {
+						let (v_id, v_rx) = core.rpc().register();
+						if core
+							.queue()
+							.push_to_role(
+								VerifySyncRequest {
+									request_id: v_id.clone(),
+									scripts: missing_verify,
+									validate: false,
+								},
+								"edit",
+							)
+							.is_ok()
+						{
+							let rpc_v = core.rpc();
+							let v_clone = v_id.clone();
+							if let Ok(Ok(v_val)) = web::block(move || rpc_v.wait_json(&v_clone, v_rx, timeout)).await {
+								for m in parse_mismatched(&v_val) {
+									if let Some(sh) = m.studio_hash {
+										fallback_studio_sha.insert(baseline::normalize_instance_path(&m.path), sh);
+									}
+								}
+							}
+						} else {
+							core.rpc().cancel(&v_id);
+						}
+					}
+				}
+
+				let mut structured_changes: Vec<DiffScriptChange> = Vec::new();
+				let mut seen_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+				if let Some(adds) = value.get("additions").and_then(Value::as_array) {
+					for item in adds {
+						let raw_path = item
+							.get("path")
+							.or_else(|| item.get("name"))
+							.and_then(Value::as_str)
+							.unwrap_or("");
+						if raw_path.is_empty() {
+							continue;
+						}
+						let norm_path = baseline::normalize_instance_path(raw_path);
+						let cls = item.get("className").and_then(Value::as_str).unwrap_or("");
+						let local = by_inst.get(&norm_path);
+						if !util::is_script(cls) && local.is_none() {
+							continue;
+						}
+						if !seen_keys.insert((norm_path.clone(), String::from("disk_only"))) {
+							continue;
+						}
+						let file = local.map(|e| e.file.clone()).or_else(|| {
+							baseline_opt
+								.as_ref()
+								.and_then(|b| b.file_for_instance(&norm_path).map(str::to_owned))
+						});
+						let disk_sha = local.map(|e| e.disk_hash.clone());
+						let baseline_sha = baseline_opt.as_ref().and_then(|b| {
+							b.get_sha_by_file_or_instance(file.as_deref(), &norm_path)
+								.map(str::to_owned)
+						});
+						structured_changes.push(DiffScriptChange {
+							file,
+							instance_path: norm_path,
+							kind: String::from("disk_only"),
+							studio_sha: None,
+							disk_sha,
+							baseline_sha,
+						});
+					}
+				}
+
+				if let Some(upds) = value.get("updates").and_then(Value::as_array) {
+					for item in upds {
+						let raw_path = item
+							.get("path")
+							.or_else(|| item.get("name"))
+							.and_then(Value::as_str)
+							.unwrap_or("");
+						if raw_path.is_empty() {
+							continue;
+						}
+						let norm_path = baseline::normalize_instance_path(raw_path);
+						let cls = item.get("className").and_then(Value::as_str).unwrap_or("");
+						let local = by_inst.get(&norm_path);
+						if !util::is_script(cls) && local.is_none() {
+							continue;
+						}
+						if !seen_keys.insert((norm_path.clone(), String::from("modified"))) {
+							continue;
+						}
+						let file = local.map(|e| e.file.clone()).or_else(|| {
+							baseline_opt
+								.as_ref()
+								.and_then(|b| b.file_for_instance(&norm_path).map(str::to_owned))
+						});
+						let disk_sha = local.map(|e| e.disk_hash.clone());
+						let studio_sha = item
+							.get("studioSha")
+							.and_then(Value::as_str)
+							.map(str::to_owned)
+							.or_else(|| fallback_studio_sha.get(&norm_path).cloned());
+						let baseline_sha = baseline_opt.as_ref().and_then(|b| {
+							b.get_sha_by_file_or_instance(file.as_deref(), &norm_path)
+								.map(str::to_owned)
+						});
+						structured_changes.push(DiffScriptChange {
+							file,
+							instance_path: norm_path,
+							kind: String::from("modified"),
+							studio_sha,
+							disk_sha,
+							baseline_sha,
+						});
+					}
+				}
+
+				if let Some(rems) = value.get("removals").and_then(Value::as_array) {
+					for item in rems {
+						let raw_path = item
+							.get("path")
+							.or_else(|| item.get("name"))
+							.and_then(Value::as_str)
+							.unwrap_or("");
+						if raw_path.is_empty() {
+							continue;
+						}
+						let norm_path = baseline::normalize_instance_path(raw_path);
+						let cls = item.get("className").and_then(Value::as_str).unwrap_or("");
+						if !cls.is_empty() && !util::is_script(cls) {
+							continue;
+						}
+						if !seen_keys.insert((norm_path.clone(), String::from("studio_only"))) {
+							continue;
+						}
+						let file = baseline_opt
+							.as_ref()
+							.and_then(|b| b.file_for_instance(&norm_path).map(str::to_owned));
+						let studio_sha = item.get("studioSha").and_then(Value::as_str).map(str::to_owned);
+						let baseline_sha = baseline_opt.as_ref().and_then(|b| {
+							b.get_sha_by_file_or_instance(file.as_deref(), &norm_path)
+								.map(str::to_owned)
+						});
+						structured_changes.push(DiffScriptChange {
+							file,
+							instance_path: norm_path,
+							kind: String::from("studio_only"),
+							studio_sha,
+							disk_sha: None,
+							baseline_sha,
+						});
+					}
+				}
+
+				structured_changes.sort_by(|a, b| {
+					a.instance_path
+						.cmp(&b.instance_path)
+						.then_with(|| a.kind.cmp(&b.kind))
+				});
+
+				if let Some(obj) = value.as_object_mut() {
+					obj.insert(
+						String::from("changes"),
+						serde_json::to_value(&structured_changes).unwrap_or_else(|_| serde_json::json!([])),
+					);
+				}
+			}
+
 			if include_visual {
 				if let Some(curr_visual) = value.as_object_mut().and_then(|o| o.remove("visualState")) {
 					if !curr_visual.is_null() {
@@ -1110,6 +1461,11 @@ pub async fn diff(
 					}
 				}
 			}
+			// Record full post-pull script SHA-256 baseline on successful non-dry-run pull
+			if value.get("ok").and_then(Value::as_bool) == Some(true) {
+				let _ = core.record_baseline_from_tree("pull");
+			}
+
 			HttpResponse::Ok().json(value)
 		}
 		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
@@ -1263,6 +1619,11 @@ pub async fn pull(
 					);
 					obj.insert(String::from("error"), serde_json::json!(detail));
 				}
+			}
+
+			// Record full post-pull script SHA-256 baseline on successful non-dry-run pull
+			if value.get("ok").and_then(Value::as_bool) == Some(true) {
+				let _ = core.record_baseline_from_tree("pull");
 			}
 
 			HttpResponse::Ok().json(value)
@@ -1775,6 +2136,16 @@ pub async fn sync_file(
 		}
 
 		let new_hash = Some(hash::sha256_source(&source));
+		if let Some(ref h) = new_hash {
+			let workspace_dir = core.project().workspace_dir.clone();
+			let rel_file = baseline::normalize_script_path(
+				&full_path
+					.strip_prefix(&workspace_dir)
+					.unwrap_or(&full_path)
+					.to_string_lossy(),
+			);
+			let _ = core.update_baseline_entries("sync-file", &[(rel_file, None, h.clone())], &[]);
+		}
 		return HttpResponse::Ok().json(SyncFileResponse {
 			ok: true,
 			path: path_str,
@@ -1819,6 +2190,17 @@ pub async fn sync_file(
 		let rpc = core.rpc();
 		let ack_clone = ack_id.clone();
 		let _ = web::block(move || rpc.wait_json(&ack_clone, ack_rx, timeout)).await;
+	}
+
+	if let Some(ref h) = disk_hash {
+		let workspace_dir = core.project().workspace_dir.clone();
+		let rel_file = baseline::normalize_script_path(
+			&full_path
+				.strip_prefix(&workspace_dir)
+				.unwrap_or(&full_path)
+				.to_string_lossy(),
+		);
+		let _ = core.update_baseline_entries("sync-file", &[(rel_file, None, h.clone())], &[]);
 	}
 
 	HttpResponse::Ok().json(SyncFileResponse {
@@ -2630,6 +3012,11 @@ pub async fn studio_inspect(
 					}
 				}
 			}
+			// Record full post-pull script SHA-256 baseline on successful non-dry-run pull
+			if value.get("ok").and_then(Value::as_bool) == Some(true) {
+				let _ = core.record_baseline_from_tree("pull");
+			}
+
 			HttpResponse::Ok().json(value)
 		}
 		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
@@ -2751,6 +3138,11 @@ pub async fn studio_logs(
 	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
 		Ok(Ok(mut value)) => {
 			core.enrich_log_value(&mut value);
+			// Record full post-pull script SHA-256 baseline on successful non-dry-run pull
+			if value.get("ok").and_then(Value::as_bool) == Some(true) {
+				let _ = core.record_baseline_from_tree("pull");
+			}
+
 			HttpResponse::Ok().json(value)
 		}
 		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
@@ -3134,6 +3526,24 @@ pub async fn studio_sync_files(
 				}));
 			}
 		}
+	}
+
+	if failed == 0 && acknowledged && synced > 0 {
+		let entries: Vec<(String, Option<String>, String)> = core
+			.collect_script_hashes()
+			.into_iter()
+			.filter(|e| {
+				let norm = baseline::normalize_script_path(&e.file);
+				results.iter().any(|r| {
+					r.get("ok").and_then(Value::as_bool) == Some(true)
+						&& r.get("file")
+							.and_then(Value::as_str)
+							.is_some_and(|f| baseline::normalize_script_path(f) == norm)
+				})
+			})
+			.map(|e| (e.file, Some(e.path), e.disk_hash))
+			.collect();
+		let _ = core.update_baseline_entries("studio-sync-files", &entries, &[]);
 	}
 
 	let mut out = serde_json::Map::new();
@@ -3587,6 +3997,11 @@ pub async fn studio_diagnose(
 					);
 				}
 			}
+			// Record full post-pull script SHA-256 baseline on successful non-dry-run pull
+			if value.get("ok").and_then(Value::as_bool) == Some(true) {
+				let _ = core.record_baseline_from_tree("pull");
+			}
+
 			HttpResponse::Ok().json(value)
 		}
 		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({
@@ -3965,6 +4380,11 @@ pub async fn studio_smoke_probe(
 	match web::block(move || rpc.wait_json(&id_clone, rx, timeout)).await {
 		Ok(Ok(mut value)) => {
 			core.enrich_log_value(&mut value);
+			// Record full post-pull script SHA-256 baseline on successful non-dry-run pull
+			if value.get("ok").and_then(Value::as_bool) == Some(true) {
+				let _ = core.record_baseline_from_tree("pull");
+			}
+
 			HttpResponse::Ok().json(value)
 		}
 		Ok(Err(err)) => HttpResponse::GatewayTimeout().json(serde_json::json!({

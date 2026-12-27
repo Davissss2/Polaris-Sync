@@ -2,7 +2,12 @@ use actix_web::{get, web::Data, HttpRequest, HttpResponse, Responder};
 use serde::Serialize;
 use std::sync::Arc;
 
-use crate::{core::consent::Pending, luau_check::SyntaxIssue, server::Router, util};
+use crate::{
+	core::{baseline::DriftedScript, consent::Pending},
+	luau_check::SyntaxIssue,
+	server::Router,
+	util,
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +62,11 @@ struct Status {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	bound_place_ids: Vec<u64>,
 	scripts_only: bool,
+	initial_sync_mode: String,
+	has_baseline: bool,
+	requires_initial_pull: bool,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	watcher_drift_blocks: Vec<DriftedScript>,
 	#[serde(default)]
 	live_only: bool,
 	validate_luau: bool,
@@ -104,6 +114,10 @@ pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl 
 	};
 	let team_create = !clients.is_empty() && core.team_create();
 	let scripts_only = core.scripts_only();
+	let initial_sync_mode = core.initial_sync_mode();
+	let has_baseline = core.has_baseline();
+	let requires_initial_pull = scripts_only && !has_baseline && initial_sync_mode != "disk-first";
+	let watcher_drift_blocks = core.watcher_drift_blocks();
 	let validate_luau = core.validate_luau();
 	let unsynced_changes = queue.unsynced_count();
 	let pending_playtest_changes = core.pending_playtest_changes();
@@ -186,6 +200,10 @@ pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl 
 		bound_game_id,
 		bound_place_ids,
 		scripts_only,
+		initial_sync_mode,
+		has_baseline,
+		requires_initial_pull,
+		watcher_drift_blocks,
 		live_only: core.live_only(),
 		validate_luau,
 		unsynced_changes,

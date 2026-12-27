@@ -44,6 +44,20 @@ pub struct Push {
 	#[arg(long)]
 	force: bool,
 
+	/// Abort push if any script changed in Studio since the last baseline (default: on)
+	#[arg(
+		long = "fail-on-remote-drift",
+		default_value_t = true,
+		num_args = 0..=1,
+		default_missing_value = "true",
+		require_equals = true
+	)]
+	fail_on_remote_drift: bool,
+
+	/// Opt out of remote Studio drift protection and overwrite Studio with local disk
+	#[arg(long = "force-overwrite")]
+	force_overwrite: bool,
+
 	/// SHA-256 verification scope in Studio: auto, changed, all, or none
 	#[arg(long, default_value = "auto")]
 	verify_scope: String,
@@ -73,6 +87,8 @@ struct PushPayload {
 	validate: bool,
 	dry_run: bool,
 	force_full: bool,
+	fail_on_remote_drift: bool,
+	force_overwrite: bool,
 	mode: String,
 	verify_scope: String,
 	timeout_ms: u64,
@@ -85,12 +101,14 @@ impl Push {
 		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
 		let timeout_ms = self.timeout.saturating_mul(1000).clamp(1000, 120_000);
 
-		let value = run_push_with_scope(
+		let value = run_push_with_drift(
 			&target,
 			self.scripts_only.then_some(true),
 			!self.no_validate,
 			self.dry_run,
 			self.force,
+			self.fail_on_remote_drift,
+			self.force_overwrite,
 			self.mode.as_str(),
 			&self.verify_scope,
 			timeout_ms,
@@ -133,6 +151,18 @@ impl Push {
 						issue["file"].as_str().unwrap_or("<script>"),
 						issue["line"].as_u64().unwrap_or(0),
 						issue["msg"].as_str().unwrap_or(""),
+					);
+				}
+			} else if let Some(drifted) = value["driftedScripts"].as_array() {
+				for item in drifted {
+					eprintln!(
+						"  [DRIFT] {} ({}): studio={} baseline={} disk={} ({})",
+						item["file"].as_str().unwrap_or("<script>"),
+						item["instancePath"].as_str().unwrap_or("?"),
+						item["studioSha"].as_str().unwrap_or("none"),
+						item["baselineSha"].as_str().unwrap_or("none"),
+						item["diskSha"].as_str().unwrap_or("none"),
+						item["reason"].as_str().unwrap_or("drift"),
 					);
 				}
 			} else if let Some(errors) = value["validationErrors"].as_array() {
@@ -186,6 +216,33 @@ pub fn run_push_with_scope(
 	verify_scope: &str,
 	timeout_ms: u64,
 ) -> Result<Value> {
+	run_push_with_drift(
+		target,
+		scripts_only,
+		validate,
+		dry_run,
+		force_full,
+		true,
+		false,
+		mode,
+		verify_scope,
+		timeout_ms,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_push_with_drift(
+	target: &client_util::TargetSession,
+	scripts_only: Option<bool>,
+	validate: bool,
+	dry_run: bool,
+	force_full: bool,
+	fail_on_remote_drift: bool,
+	force_overwrite: bool,
+	mode: &str,
+	verify_scope: &str,
+	timeout_ms: u64,
+) -> Result<Value> {
 	let client = client_util::shared_client();
 	let resp = client_util::with_headers_timeout(
 		client.post(format!("{}/push", target.address)).json(&PushPayload {
@@ -193,6 +250,8 @@ pub fn run_push_with_scope(
 			validate,
 			dry_run,
 			force_full,
+			fail_on_remote_drift,
+			force_overwrite,
 			mode: mode.to_owned(),
 			verify_scope: verify_scope.to_owned(),
 			timeout_ms,
@@ -209,4 +268,27 @@ pub fn run_push_with_scope(
 			"error": text,
 		})
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn push_cli_drift_flags_default_on_and_opt_out() {
+		let p = Push::try_parse_from(["push"]).unwrap();
+		assert!(p.fail_on_remote_drift);
+		assert!(!p.force_overwrite);
+
+		let p2 = Push::try_parse_from(["push", "--fail-on-remote-drift", "games/Test"]).unwrap();
+		assert!(p2.fail_on_remote_drift);
+		assert_eq!(p2.project.as_deref(), Some(std::path::Path::new("games/Test")));
+
+		let p3 = Push::try_parse_from(["push", "--fail-on-remote-drift=false", "games/Test"]).unwrap();
+		assert!(!p3.fail_on_remote_drift);
+		assert_eq!(p3.project.as_deref(), Some(std::path::Path::new("games/Test")));
+
+		let p4 = Push::try_parse_from(["push", "--force-overwrite"]).unwrap();
+		assert!(p4.force_overwrite);
+	}
 }

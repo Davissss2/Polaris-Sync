@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use log::{debug, info};
 use std::{
@@ -157,6 +157,26 @@ impl ServeStop {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum InitialSyncMode {
+	/// Never auto-push disk->Studio on connect; Studio takes precedence (default)
+	StudioFirst,
+	/// Hydrate tree IDs only on connect; require explicit `polaris pull` / `polaris push`
+	None,
+	/// Legacy mode: allow plugin to auto-push disk->Studio on initial connect
+	DiskFirst,
+}
+
+impl InitialSyncMode {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::StudioFirst => "studio-first",
+			Self::None => "none",
+			Self::DiskFirst => "disk-first",
+		}
+	}
+}
+
 /// Start local server and listen for file changes
 #[derive(Parser)]
 pub struct Serve {
@@ -198,6 +218,10 @@ pub struct Serve {
 	/// Sync only Luau scripts (never modify or delete Studio UI, MeshParts, or Audio)
 	#[arg(long)]
 	scripts_only: bool,
+
+	/// Initial sync policy when Studio connects (default: studio-first, never overwrites Studio)
+	#[arg(long = "initial-sync", value_enum, default_value_t = InitialSyncMode::StudioFirst)]
+	initial_sync: InitialSyncMode,
 
 	/// Disable Luau syntax pre-validation before pushing script changes to Studio
 	#[arg(long, alias = "no-check")]
@@ -303,8 +327,10 @@ impl Serve {
 
 		let scripts_only = self.scripts_only || config.scripts_only;
 		let validate_luau = !self.no_validate && config.validate_luau;
+		let initial_sync_mode = self.initial_sync.as_str();
 
 		let core = Core::new_with_options(project, true, scripts_only, validate_luau)?;
+		core.set_initial_sync_mode(initial_sync_mode);
 		if util::env_yes() {
 			core.consent().set_auto_accept(true);
 		}
@@ -379,6 +405,7 @@ impl Serve {
 					"port": port,
 					"project": project_path.to_string_lossy(),
 					"scriptsOnly": scripts_only,
+					"initialSyncMode": initial_sync_mode,
 					"validateLuau": validate_luau,
 				}))?
 			);
@@ -406,6 +433,7 @@ impl Serve {
 		let scripts_only = self.scripts_only || config.scripts_only;
 		let validate_luau = !self.no_validate && config.validate_luau;
 		let auto_accept = util::env_yes();
+		let initial_sync_mode = self.initial_sync.as_str();
 
 		let mut paths = Vec::new();
 		if let Some(first) = self.project {
@@ -427,6 +455,7 @@ impl Serve {
 			}
 			let proj_scripts_only = scripts_only || Config::project_scripts_only(&project.workspace_dir).unwrap_or(false);
 			let core = Core::new_with_options(project, true, proj_scripts_only, validate_luau)?;
+			core.set_initial_sync_mode(initial_sync_mode);
 			if auto_accept {
 				core.consent().set_auto_accept(true);
 			}
@@ -487,6 +516,7 @@ impl Serve {
 					"multiProject": true,
 					"projects": resolved_paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
 					"scriptsOnly": scripts_only,
+					"initialSyncMode": initial_sync_mode,
 					"validateLuau": validate_luau,
 				}))?
 			);
@@ -523,6 +553,7 @@ impl Serve {
 		let scripts_only = self.scripts_only || config.scripts_only;
 		let validate_luau = !self.no_validate && config.validate_luau;
 		let auto_accept = util::env_yes();
+		let initial_sync_mode = self.initial_sync.as_str();
 
 		let mut resolved_paths = Vec::new();
 		let mut cores = Vec::new();
@@ -535,6 +566,7 @@ impl Serve {
 						scripts_only || Config::project_scripts_only(&project.workspace_dir).unwrap_or(false);
 					match Core::new_with_options(project, true, proj_scripts_only, validate_luau) {
 						Ok(core) => {
+							core.set_initial_sync_mode(initial_sync_mode);
 							if auto_accept {
 								core.consent().set_auto_accept(true);
 							}
@@ -634,6 +666,7 @@ impl Serve {
 					"routes": routes_summary,
 					"skipped": skipped,
 					"scriptsOnly": scripts_only,
+					"initialSyncMode": self.initial_sync.as_str(),
 					"validateLuau": validate_luau,
 				}))?
 			);
@@ -702,6 +735,11 @@ impl Serve {
 
 		if self.scripts_only {
 			args.push("--scripts-only".into());
+		}
+
+		if self.initial_sync != InitialSyncMode::StudioFirst {
+			args.push("--initial-sync".into());
+			args.push(self.initial_sync.as_str().into());
 		}
 
 		if self.no_validate {
