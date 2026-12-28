@@ -202,6 +202,37 @@ pub fn normalize_host(host: &str) -> String {
 	}
 }
 
+/// Normalizes a daemon base URL (e.g. `http://127.0.0.1:8000` -> `http://localhost:8000`)
+/// so Roblox Studio 0.751+ `HttpService:RequestAsync` never rejects it with
+/// `Request to private/reserved IP addresses is not allowed`.
+pub fn studio_safe_daemon_url(address: &str) -> String {
+	let trimmed = address.trim().trim_end_matches('/');
+	let Some((scheme, rest)) = trimmed.split_once("://") else {
+		return trimmed.to_owned();
+	};
+	let (authority, path_suffix) = match rest.find('/') {
+		Some(idx) => (&rest[..idx], &rest[idx..]),
+		None => (rest, ""),
+	};
+	let normalized_authority = if let Some(after_bracket) = authority.strip_prefix('[') {
+		if let Some((host, tail)) = after_bracket.split_once(']') {
+			let safe_host = normalize_host(host);
+			if safe_host.contains(':') {
+				format!("[{safe_host}]{tail}")
+			} else {
+				format!("{safe_host}{tail}")
+			}
+		} else {
+			authority.to_owned()
+		}
+	} else if let Some((host, port)) = authority.rsplit_once(':') {
+		format!("{}:{port}", normalize_host(host))
+	} else {
+		normalize_host(authority)
+	};
+	format!("{scheme}://{normalized_authority}{path_suffix}")
+}
+
 pub fn target_file_path() -> Result<PathBuf> {
 	Ok(util::get_data_dir()?.join("plugin-target.json"))
 }

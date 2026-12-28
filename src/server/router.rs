@@ -51,7 +51,13 @@ pub struct Router {
 	default_scripts_only: RwLock<bool>,
 	default_validate_luau: RwLock<bool>,
 	default_auto_accept: RwLock<bool>,
+	default_watch: RwLock<bool>,
+	default_initial_sync: RwLock<String>,
+	default_allow_initial_push: RwLock<bool>,
 	expected_playtest: RwLock<Option<(String, Instant)>>,
+	/// Active on-demand non-watching project Core attached over a `--live` Studio bridge
+	/// so Studio's `/snapshot` and `/write` callbacks hit the project being pulled/diffed/pushed.
+	live_attached: RwLock<Option<(String, Arc<Core>)>>,
 }
 
 /// Auto-discovers all Roblox place projects inside a workspace directory
@@ -121,6 +127,8 @@ impl Router {
 		let scripts_only = core.scripts_only();
 		let validate_luau = core.validate_luau();
 		let auto_accept = core.consent().is_auto_accept() || util::env_yes();
+		let initial_sync = core.initial_sync_mode();
+		let allow_initial_push = core.consent().is_allow_initial_push();
 
 		Self {
 			routes: RwLock::new(vec![RouteEntry {
@@ -133,7 +141,11 @@ impl Router {
 			default_scripts_only: RwLock::new(scripts_only),
 			default_validate_luau: RwLock::new(validate_luau),
 			default_auto_accept: RwLock::new(auto_accept),
+			default_watch: RwLock::new(true),
+			default_initial_sync: RwLock::new(initial_sync),
+			default_allow_initial_push: RwLock::new(allow_initial_push),
 			expected_playtest: RwLock::new(None),
+			live_attached: RwLock::new(None),
 		}
 	}
 
@@ -141,6 +153,11 @@ impl Router {
 		let scripts_only = cores.first().is_some_and(|c| c.scripts_only());
 		let validate_luau = cores.first().is_none_or(|c| c.validate_luau());
 		let auto_accept = cores.first().is_some_and(|c| c.consent().is_auto_accept()) || util::env_yes();
+		let initial_sync = cores
+			.first()
+			.map(|c| c.initial_sync_mode())
+			.unwrap_or_else(|| String::from("none"));
+		let allow_initial_push = cores.first().is_some_and(|c| c.consent().is_allow_initial_push());
 		let entries = cores
 			.into_iter()
 			.map(|core| {
@@ -161,7 +178,11 @@ impl Router {
 			default_scripts_only: RwLock::new(scripts_only),
 			default_validate_luau: RwLock::new(validate_luau),
 			default_auto_accept: RwLock::new(auto_accept),
+			default_watch: RwLock::new(true),
+			default_initial_sync: RwLock::new(initial_sync),
+			default_allow_initial_push: RwLock::new(allow_initial_push),
 			expected_playtest: RwLock::new(None),
+			live_attached: RwLock::new(None),
 		}
 	}
 
@@ -185,6 +206,25 @@ impl Router {
 		self
 	}
 
+	pub fn set_default_watch(&self, enabled: bool) {
+		*self.default_watch.write().unwrap() = enabled;
+	}
+
+	pub fn set_default_initial_sync(&self, mode: String, allow_initial_push: bool) {
+		*self.default_initial_sync.write().unwrap() = mode;
+		*self.default_allow_initial_push.write().unwrap() = allow_initial_push;
+	}
+
+	pub fn with_default_watch(self, enabled: bool) -> Self {
+		self.set_default_watch(enabled);
+		self
+	}
+
+	pub fn with_default_initial_sync(self, mode: String, allow_initial_push: bool) -> Self {
+		self.set_default_initial_sync(mode, allow_initial_push);
+		self
+	}
+
 	pub fn default_scripts_only(&self) -> bool {
 		*self.default_scripts_only.read().unwrap()
 	}
@@ -195,6 +235,18 @@ impl Router {
 
 	pub fn default_auto_accept(&self) -> bool {
 		*self.default_auto_accept.read().unwrap()
+	}
+
+	pub fn default_watch(&self) -> bool {
+		*self.default_watch.read().unwrap()
+	}
+
+	pub fn default_initial_sync(&self) -> String {
+		self.default_initial_sync.read().unwrap().clone()
+	}
+
+	pub fn default_allow_initial_push(&self) -> bool {
+		*self.default_allow_initial_push.read().unwrap()
 	}
 
 	pub fn workspace_dir(&self) -> Option<PathBuf> {
@@ -252,6 +304,128 @@ impl Router {
 			.iter()
 			.map(|r| route_info(&r.key, &r.core))
 			.collect()
+	}
+
+	/// Resolves the target `Core` for Studio plugin sync callbacks (`/snapshot`, `/write`).
+	/// When running in `--live` mode and an on-demand project sync (`pull`/`diff`/`push`/`sync-file`)
+	/// is active, returns that attached project `Core` so snapshot/write hit the right disk project.
+	pub fn resolve_plugin_sync_core(&self, req: &HttpRequest, client_id: Option<u32>) -> Result<Arc<Core>, String> {
+		let base = self.resolve(req, client_id, None, None)?;
+		if base.live_only() {
+			if let Some((_, attached)) = self.live_attached.read().unwrap().as_ref() {
+				return Ok(attached.clone());
+			}
+		}
+		Ok(base)
+	}
+
+	/// Resolves the target `Core` for project-backed sync endpoints (`/pull`, `/diff`, `/push`,
+	/// `/sync-file`, `/sync-files`). When running on `polaris serve --live` and the request passes
+	/// `X-Polaris-Project` (or `?project=`), attaches an on-demand non-watching `Core` sharing the
+	/// live Studio connection after validating `placeId`/`gameId` against `default.project.json`.
+	pub fn resolve_for_project_sync(
+		&self,
+		req: &HttpRequest,
+		scripts_only_override: Option<bool>,
+		require_write_binding: bool,
+	) -> Result<Arc<Core>, (actix_web::http::StatusCode, &'static str, String)> {
+		use actix_web::http::StatusCode;
+
+		let project_hint = req
+			.headers()
+			.get("x-polaris-project")
+			.and_then(|v| v.to_str().ok())
+			.map(str::to_owned)
+			.or_else(|| query_param(req, "project"));
+
+		match self.resolve(req, None, None, None) {
+			Ok(core) if !core.live_only() => return Ok(core),
+			Ok(live_core) => {
+				// Matched the live-only route directly (no project hint provided)
+				let Some(hint) = project_hint else {
+					return Err((
+						StatusCode::BAD_REQUEST,
+						"LIVE_ONLY_MODE",
+						String::from(
+							"Session is running in live-only mode (no local project on disk). Pass a [PROJECT] path (or `--project <path>`) to run pull/diff/push/ship/sync-file directly over `--live`.",
+						),
+					));
+				};
+				return self.attach_live_project(&live_core, &hint, scripts_only_override, require_write_binding);
+			}
+			Err(err) => {
+				// If a project hint was supplied against a `--live` bridge, attach it on demand
+				// instead of failing with "No mounted project matches ...".
+				let live_core = {
+					let routes = self.routes.read().unwrap();
+					routes.iter().find(|r| r.core.live_only()).map(|r| r.core.clone())
+				};
+				if let (Some(live_core), Some(hint)) = (live_core, project_hint) {
+					return self.attach_live_project(&live_core, &hint, scripts_only_override, require_write_binding);
+				}
+				Err((StatusCode::NOT_FOUND, "PROJECT_NOT_FOUND", err))
+			}
+		}
+	}
+
+	fn attach_live_project(
+		&self,
+		live_core: &Arc<Core>,
+		hint: &str,
+		scripts_only_override: Option<bool>,
+		require_write_binding: bool,
+	) -> Result<Arc<Core>, (actix_web::http::StatusCode, &'static str, String)> {
+		use actix_web::http::StatusCode;
+
+		let proj_path = crate::project::resolve(PathBuf::from(hint)).map_err(|e| {
+			(
+				StatusCode::NOT_FOUND,
+				"PROJECT_NOT_FOUND",
+				format!("Failed to resolve project '{hint}': {e}"),
+			)
+		})?;
+		let proj = Project::load(&proj_path).map_err(|e| {
+			(
+				StatusCode::BAD_REQUEST,
+				"PROJECT_LOAD_FAILED",
+				format!("Failed to load {}: {e}", proj_path.display()),
+			)
+		})?;
+		if !proj.is_place() {
+			return Err((
+				StatusCode::BAD_REQUEST,
+				"NOT_A_PLACE",
+				format!("{} is not a place project", proj_path.display()),
+			));
+		}
+
+		// Validate placeId/gameId against the live connected Studio session
+		let live_place = live_core.place();
+		let live_game = live_core.game_id();
+		if let Err(reason) = proj.accepts_place(live_place, live_game) {
+			return Err((StatusCode::CONFLICT, "PLACE_MISMATCH", reason));
+		}
+		if require_write_binding {
+			if let Err((code, reason)) = proj.check_strict_place_binding(live_place, live_game) {
+				return Err((StatusCode::CONFLICT, code, reason));
+			}
+		}
+
+		let effective_scripts_only = scripts_only_override
+			.unwrap_or_else(|| Config::project_scripts_only(&proj.workspace_dir).unwrap_or(false) || self.default_scripts_only());
+		let validate_luau = self.default_validate_luau();
+
+		let core = Arc::new(
+			Core::new_on_live_bridge(proj, live_core, effective_scripts_only, validate_luau).map_err(|e| {
+				(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"LIVE_PROJECT_INIT_FAILED",
+					format!("Failed to initialize project '{}' on live bridge: {e}", proj_path.display()),
+				)
+			})?,
+		);
+		*self.live_attached.write().unwrap() = Some((route_key(&proj_path), core.clone()));
+		Ok(core)
 	}
 
 	/// Resolves the target `Core` for an incoming request using:
@@ -558,6 +732,9 @@ impl Router {
 		let daemon_scripts_only = self.default_scripts_only();
 		let validate_luau = self.default_validate_luau();
 		let auto_accept = self.default_auto_accept() || util::env_yes();
+		let watch = self.default_watch();
+		let initial_sync = self.default_initial_sync();
+		let allow_initial_push = self.default_allow_initial_push();
 
 		for path in discovered {
 			let key = route_key(&path);
@@ -578,7 +755,9 @@ impl Router {
 					let effective_scripts_only = daemon_scripts_only
 						|| Config::project_scripts_only(&proj.workspace_dir).unwrap_or(false)
 						|| Config::new().scripts_only;
-					if let Ok(core) = Core::new_with_options(proj, true, effective_scripts_only, validate_luau) {
+					if let Ok(core) = Core::new_with_options(proj, watch, effective_scripts_only, validate_luau) {
+						core.set_initial_sync_mode(&initial_sync);
+						core.consent().set_allow_initial_push(allow_initial_push);
 						if auto_accept {
 							core.consent().set_auto_accept(true);
 						}
@@ -766,11 +945,16 @@ pub async fn register_route(
 		.unwrap_or_else(|| daemon_scripts_only || project_scripts_only || Config::new().scripts_only);
 	let validate_luau = router.default_validate_luau();
 	let auto_accept = router.default_auto_accept() || util::env_yes();
+	let watch = router.default_watch();
+	let initial_sync = router.default_initial_sync();
+	let allow_initial_push = router.default_allow_initial_push();
 
-	let core = Core::new_with_options(project, true, effective_scripts_only, validate_luau);
+	let core = Core::new_with_options(project, watch, effective_scripts_only, validate_luau);
 
 	match core {
 		Ok(core) => {
+			core.set_initial_sync_mode(&initial_sync);
+			core.consent().set_allow_initial_push(allow_initial_push);
 			if auto_accept {
 				core.consent().set_auto_accept(true);
 			}

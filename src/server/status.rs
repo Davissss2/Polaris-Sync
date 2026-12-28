@@ -116,7 +116,8 @@ pub async fn main(http_request: HttpRequest, router: Data<Arc<Router>>) -> impl 
 	let scripts_only = core.scripts_only();
 	let initial_sync_mode = core.initial_sync_mode();
 	let has_baseline = core.has_baseline();
-	let requires_initial_pull = scripts_only && !has_baseline && initial_sync_mode != "disk-first";
+	let requires_initial_pull =
+		scripts_only && !has_baseline && initial_sync_mode != "push" && initial_sync_mode != "disk-first";
 	let watcher_drift_blocks = core.watcher_drift_blocks();
 	let validate_luau = core.validate_luau();
 	let unsynced_changes = queue.unsynced_count();

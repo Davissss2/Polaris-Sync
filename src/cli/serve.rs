@@ -159,20 +159,22 @@ impl ServeStop {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum InitialSyncMode {
-	/// Never auto-push disk->Studio on connect; Studio takes precedence (default)
-	StudioFirst,
-	/// Hydrate tree IDs only on connect; require explicit `polaris pull` / `polaris push`
+	/// Hydrate tree IDs only on connect; NEVER overwrite Studio (default)
+	#[value(alias = "studio-first")]
 	None,
-	/// Legacy mode: allow plugin to auto-push disk->Studio on initial connect
-	DiskFirst,
+	/// Pull Studio state into disk on connect; NEVER overwrite Studio
+	Pull,
+	/// Allow pushing disk -> Studio on initial connect (requires explicit `--force-initial-push`)
+	#[value(alias = "disk-first")]
+	Push,
 }
 
 impl InitialSyncMode {
 	pub fn as_str(self) -> &'static str {
 		match self {
-			Self::StudioFirst => "studio-first",
 			Self::None => "none",
-			Self::DiskFirst => "disk-first",
+			Self::Pull => "pull",
+			Self::Push => "push",
 		}
 	}
 }
@@ -219,9 +221,25 @@ pub struct Serve {
 	#[arg(long)]
 	scripts_only: bool,
 
-	/// Initial sync policy when Studio connects (default: studio-first, never overwrites Studio)
-	#[arg(long = "initial-sync", value_enum, default_value_t = InitialSyncMode::StudioFirst)]
+	/// Initial sync policy when Studio connects (default: none — never overwrites Studio)
+	#[arg(long = "initial-sync", value_enum, default_value_t = InitialSyncMode::None)]
 	initial_sync: InitialSyncMode,
+
+	/// Alias for `--initial-sync none`: never push local files over Studio on connect
+	#[arg(long = "no-initial-push", conflicts_with = "pull_first")]
+	no_initial_push: bool,
+
+	/// Alias for `--initial-sync pull`: pull Studio changes into disk on connect
+	#[arg(long = "pull-first", conflicts_with = "no_initial_push")]
+	pull_first: bool,
+
+	/// Explicitly allow overwriting Studio on initial connect when using `--initial-sync push` (`-y` alone never enables this)
+	#[arg(long = "force-initial-push")]
+	force_initial_push: bool,
+
+	/// Disable filesystem watcher auto-push; only explicit `push`, `ship`, and `sync-file` write to Studio
+	#[arg(long = "no-watch", alias = "manual-sync")]
+	no_watch: bool,
 
 	/// Disable Luau syntax pre-validation before pushing script changes to Studio
 	#[arg(long, alias = "no-check")]
@@ -253,12 +271,30 @@ pub struct Serve {
 }
 
 impl Serve {
+	fn resolve_initial_sync(&self) -> Result<InitialSyncMode> {
+		if self.no_initial_push {
+			return Ok(InitialSyncMode::None);
+		}
+		if self.pull_first {
+			return Ok(InitialSyncMode::Pull);
+		}
+		if self.initial_sync == InitialSyncMode::Push && !self.force_initial_push {
+			bail!(
+				"`--initial-sync push` requires explicit `--force-initial-push` to allow overwriting Roblox Studio on connect (`-y`/`--yes` never auto-approves initial Studio overwrite)."
+			);
+		}
+		Ok(self.initial_sync)
+	}
+
 	pub fn main(self) -> Result<()> {
 		if let Some(sub) = self.command {
 			return match sub {
 				ServeSubcommand::Stop(cmd) => cmd.main(),
 			};
 		}
+
+		// Validate initial-sync / --force-initial-push upfront before spawning or binding
+		let _ = self.resolve_initial_sync()?;
 
 		if self.workspace.is_some() {
 			return self.serve_workspace();
@@ -327,10 +363,12 @@ impl Serve {
 
 		let scripts_only = self.scripts_only || config.scripts_only;
 		let validate_luau = !self.no_validate && config.validate_luau;
-		let initial_sync_mode = self.initial_sync.as_str();
+		let initial_sync_mode = self.resolve_initial_sync()?.as_str();
+		let watch = !self.no_watch;
 
-		let core = Core::new_with_options(project, true, scripts_only, validate_luau)?;
+		let core = Core::new_with_options(project, watch, scripts_only, validate_luau)?;
 		core.set_initial_sync_mode(initial_sync_mode);
+		core.consent().set_allow_initial_push(self.force_initial_push);
 		if util::env_yes() {
 			core.consent().set_auto_accept(true);
 		}
@@ -405,6 +443,7 @@ impl Serve {
 					"port": port,
 					"project": project_path.to_string_lossy(),
 					"scriptsOnly": scripts_only,
+					"watch": watch,
 					"initialSyncMode": initial_sync_mode,
 					"validateLuau": validate_luau,
 				}))?
@@ -416,6 +455,10 @@ impl Serve {
 				project_path.to_string().bold(),
 				if scripts_only { " (scripts-only)" } else { "" }
 			);
+		}
+
+		if self.polaris_spawn {
+			crate::program::detach_stdio_for_daemon();
 		}
 
 		server.start()?;
@@ -433,7 +476,9 @@ impl Serve {
 		let scripts_only = self.scripts_only || config.scripts_only;
 		let validate_luau = !self.no_validate && config.validate_luau;
 		let auto_accept = util::env_yes();
-		let initial_sync_mode = self.initial_sync.as_str();
+		let initial_sync_mode = self.resolve_initial_sync()?.as_str();
+		let watch = !self.no_watch;
+		let force_initial_push = self.force_initial_push;
 
 		let mut paths = Vec::new();
 		if let Some(first) = self.project {
@@ -454,8 +499,9 @@ impl Serve {
 				bail!("Cannot serve non-place project: {}", resolved.to_string().bold());
 			}
 			let proj_scripts_only = scripts_only || Config::project_scripts_only(&project.workspace_dir).unwrap_or(false);
-			let core = Core::new_with_options(project, true, proj_scripts_only, validate_luau)?;
+			let core = Core::new_with_options(project, watch, proj_scripts_only, validate_luau)?;
 			core.set_initial_sync_mode(initial_sync_mode);
+			core.consent().set_allow_initial_push(force_initial_push);
 			if auto_accept {
 				core.consent().set_auto_accept(true);
 			}
@@ -497,8 +543,8 @@ impl Serve {
 		});
 
 		let token = resolve_token(self.secure)?;
-		let server =
-			Server::new_multi_with_defaults(cores, &host, port, token, scripts_only, validate_luau, auto_accept);
+		let server = Server::new_multi_with_defaults(cores, &host, port, token, scripts_only, validate_luau, auto_accept)
+			.with_router_sync_defaults(watch, initial_sync_mode, force_initial_push);
 
 		if !self.no_switch_plugin {
 			if let Ok(target) = crate::plugin_target::write_target(&host, port, Vec::new(), None) {
@@ -516,6 +562,7 @@ impl Serve {
 					"multiProject": true,
 					"projects": resolved_paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
 					"scriptsOnly": scripts_only,
+					"watch": watch,
 					"initialSyncMode": initial_sync_mode,
 					"validateLuau": validate_luau,
 				}))?
@@ -526,6 +573,10 @@ impl Serve {
 				resolved_paths.len().to_string().bold(),
 				server::format_address(&host, port).bold()
 			);
+		}
+
+		if self.polaris_spawn {
+			crate::program::detach_stdio_for_daemon();
 		}
 
 		server.start()?;
@@ -553,7 +604,9 @@ impl Serve {
 		let scripts_only = self.scripts_only || config.scripts_only;
 		let validate_luau = !self.no_validate && config.validate_luau;
 		let auto_accept = util::env_yes();
-		let initial_sync_mode = self.initial_sync.as_str();
+		let initial_sync_mode = self.resolve_initial_sync()?.as_str();
+		let watch = !self.no_watch;
+		let force_initial_push = self.force_initial_push;
 
 		let mut resolved_paths = Vec::new();
 		let mut cores = Vec::new();
@@ -564,9 +617,10 @@ impl Serve {
 				Ok(project) if project.is_place() => {
 					let proj_scripts_only =
 						scripts_only || Config::project_scripts_only(&project.workspace_dir).unwrap_or(false);
-					match Core::new_with_options(project, true, proj_scripts_only, validate_luau) {
+					match Core::new_with_options(project, watch, proj_scripts_only, validate_luau) {
 						Ok(core) => {
 							core.set_initial_sync_mode(initial_sync_mode);
+							core.consent().set_allow_initial_push(force_initial_push);
 							if auto_accept {
 								core.consent().set_auto_accept(true);
 							}
@@ -645,7 +699,8 @@ impl Serve {
 			scripts_only,
 			validate_luau,
 			auto_accept,
-		);
+		)
+		.with_router_sync_defaults(watch, initial_sync_mode, force_initial_push);
 
 		if !self.no_switch_plugin {
 			if let Ok(target) = crate::plugin_target::write_target(&host, port, Vec::new(), None) {
@@ -666,7 +721,8 @@ impl Serve {
 					"routes": routes_summary,
 					"skipped": skipped,
 					"scriptsOnly": scripts_only,
-					"initialSyncMode": self.initial_sync.as_str(),
+					"watch": watch,
+					"initialSyncMode": initial_sync_mode,
 					"validateLuau": validate_luau,
 				}))?
 			);
@@ -680,11 +736,16 @@ impl Serve {
 			);
 		}
 
+		if self.polaris_spawn {
+			crate::program::detach_stdio_for_daemon();
+		}
+
 		server.start()?;
 		Ok(())
 	}
 
 	fn spawn(self) -> Result<()> {
+		let effective_initial = self.resolve_initial_sync()?;
 		let config = Config::new();
 		let is_daemon = self.daemon;
 		let host_for_probe = self.host.clone().unwrap_or_else(|| config.host.clone());
@@ -737,9 +798,17 @@ impl Serve {
 			args.push("--scripts-only".into());
 		}
 
-		if self.initial_sync != InitialSyncMode::StudioFirst {
+		if effective_initial != InitialSyncMode::None {
 			args.push("--initial-sync".into());
-			args.push(self.initial_sync.as_str().into());
+			args.push(effective_initial.as_str().into());
+		}
+
+		if self.force_initial_push {
+			args.push("--force-initial-push".into());
+		}
+
+		if self.no_watch {
+			args.push("--no-watch".into());
 		}
 
 		if self.no_validate {
@@ -830,6 +899,9 @@ impl Serve {
 						"liveOnly": live,
 					}))?
 				);
+				use std::io::Write;
+				let _ = std::io::stdout().flush();
+				let _ = std::io::stderr().flush();
 			} else if healthy {
 				argon_info!(
 					"Polaris daemon started detached on {} (PID {}{})",
@@ -896,6 +968,10 @@ impl Serve {
 			);
 		}
 
+		if self.polaris_spawn {
+			crate::program::detach_stdio_for_daemon();
+		}
+
 		server.start()?;
 		Ok(())
 	}
@@ -958,7 +1034,31 @@ pub fn spawn_detached_serve(
 	no_validate: bool,
 	no_switch_plugin: bool,
 ) -> Result<()> {
-	let mut args = vec![String::from("serve"), project_path.to_string_lossy().to_string()];
+	spawn_detached_serve_with_options(
+		project_path,
+		host,
+		port,
+		scripts_only,
+		no_validate,
+		no_switch_plugin,
+		false,
+	)
+}
+
+pub fn spawn_detached_serve_with_options(
+	project_path: &Path,
+	host: Option<&str>,
+	port: Option<u16>,
+	scripts_only: bool,
+	no_validate: bool,
+	no_switch_plugin: bool,
+	no_watch: bool,
+) -> Result<()> {
+	let mut args = vec![
+		String::from("serve"),
+		project_path.to_string_lossy().to_string(),
+		String::from("--no-initial-push"),
+	];
 
 	if let Some(host) = host {
 		args.push("--host".into());
@@ -972,6 +1072,10 @@ pub fn spawn_detached_serve(
 
 	if scripts_only {
 		args.push("--scripts-only".into());
+	}
+
+	if no_watch {
+		args.push("--no-watch".into());
 	}
 
 	if no_validate {
@@ -1001,6 +1105,7 @@ pub fn spawn_detached_serve(
 }
 
 /// Spawns a detached `polaris serve --workspace <dir>` daemon (used by MCP autoStart).
+#[allow(dead_code)]
 pub fn spawn_detached_workspace(
 	workspace_dir: &Path,
 	host: Option<&str>,
@@ -1009,8 +1114,33 @@ pub fn spawn_detached_workspace(
 	no_validate: bool,
 	no_switch_plugin: bool,
 ) -> Result<()> {
+	spawn_detached_workspace_with_options(
+		workspace_dir,
+		host,
+		port,
+		scripts_only,
+		no_validate,
+		no_switch_plugin,
+		false,
+	)
+}
+
+pub fn spawn_detached_workspace_with_options(
+	workspace_dir: &Path,
+	host: Option<&str>,
+	port: Option<u16>,
+	scripts_only: bool,
+	no_validate: bool,
+	no_switch_plugin: bool,
+	no_watch: bool,
+) -> Result<()> {
 	let abs_ws = clean_abs_path(workspace_dir);
-	let mut args = vec![String::from("serve"), String::from("--workspace"), abs_ws.clone()];
+	let mut args = vec![
+		String::from("serve"),
+		String::from("--workspace"),
+		abs_ws.clone(),
+		String::from("--no-initial-push"),
+	];
 
 	if let Some(host) = host {
 		args.push("--host".into());
@@ -1024,6 +1154,10 @@ pub fn spawn_detached_workspace(
 
 	if scripts_only {
 		args.push("--scripts-only".into());
+	}
+
+	if no_watch {
+		args.push("--no-watch".into());
 	}
 
 	if no_validate {
@@ -1075,4 +1209,39 @@ pub fn spawn_detached_live(host: Option<&str>, port: Option<u16>, no_switch_plug
 
 	Program::new(ProgramName::Polaris).args(args).spawn()?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn serve_initial_sync_defaults_to_none_and_guards_push() {
+		let default_ws = Serve::try_parse_from(["serve", "--workspace", "games"]).unwrap();
+		assert_eq!(default_ws.resolve_initial_sync().unwrap(), InitialSyncMode::None);
+		assert!(!default_ws.no_watch);
+
+		let manual = Serve::try_parse_from(["serve", "--workspace", "games", "--no-initial-push", "--no-watch"]).unwrap();
+		assert_eq!(manual.resolve_initial_sync().unwrap(), InitialSyncMode::None);
+		assert!(manual.no_watch);
+
+		let manual_alias = Serve::try_parse_from(["serve", "--workspace", "games", "--manual-sync", "--pull-first"]).unwrap();
+		assert_eq!(manual_alias.resolve_initial_sync().unwrap(), InitialSyncMode::Pull);
+		assert!(manual_alias.no_watch);
+
+		// `--initial-sync push` MUST fail without `--force-initial-push`
+		let unsafe_push = Serve::try_parse_from(["serve", "--workspace", "games", "--initial-sync", "push"]).unwrap();
+		assert!(unsafe_push.resolve_initial_sync().is_err());
+
+		let forced_push = Serve::try_parse_from([
+			"serve",
+			"--workspace",
+			"games",
+			"--initial-sync",
+			"push",
+			"--force-initial-push",
+		])
+		.unwrap();
+		assert_eq!(forced_push.resolve_initial_sync().unwrap(), InitialSyncMode::Push);
+	}
 }

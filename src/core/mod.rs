@@ -188,7 +188,7 @@ impl Core {
 		let project = Arc::new(Mutex::new(project));
 		let place = Arc::new(Mutex::new(None));
 		let game_id = Arc::new(Mutex::new(None));
-		let initial_sync_mode = Arc::new(Mutex::new(String::from("studio-first")));
+		let initial_sync_mode = Arc::new(Mutex::new(String::from("none")));
 		let baseline_lock = Arc::new(Mutex::new(()));
 		let watcher_drift_blocks = Arc::new(Mutex::new(Vec::new()));
 		let processor = Arc::new(Processor::new(
@@ -254,7 +254,7 @@ impl Core {
 		let project = Arc::new(Mutex::new(project));
 		let place = Arc::new(Mutex::new(None));
 		let game_id = Arc::new(Mutex::new(None));
-		let initial_sync_mode = Arc::new(Mutex::new(String::from("studio-first")));
+		let initial_sync_mode = Arc::new(Mutex::new(String::from("none")));
 		let baseline_lock = Arc::new(Mutex::new(()));
 		let watcher_drift_blocks = Arc::new(Mutex::new(Vec::new()));
 		let processor = Arc::new(Processor::new(
@@ -291,6 +291,84 @@ impl Core {
 			validation_errors,
 			playtest_logs: Mutex::new(Vec::new()),
 			client_relay_ready: AtomicBool::new(false),
+			last_visual_state: Mutex::new(None),
+			active_execs: Mutex::new(HashMap::new()),
+			last_exec_timeout: Mutex::new(HashMap::new()),
+			active_pull: AtomicBool::new(false),
+			pull_write_report: Mutex::new(WriteReport::default()),
+			initial_sync_mode,
+			baseline_lock,
+			watcher_drift_blocks,
+			vfs,
+		})
+	}
+
+	/// Creates an on-demand, non-watching Core for `project` sharing the live Studio
+	/// connection (`queue`, `rpc`, `place`, `game_id`, `studio_mode`, `team_create`)
+	/// from a `--live` bridge Core so `pull`, `diff`, `push`, `ship`, and `sync-file`
+	/// operate directly over `polaris serve --live` with zero file-watcher.
+	pub fn new_on_live_bridge(
+		project: Project,
+		live_core: &Core,
+		scripts_only: bool,
+		validate_luau: bool,
+	) -> Result<Self> {
+		let vfs = Vfs::new(false);
+		let meta = Meta::from_project(&project);
+		let snapshot = new_snapshot(&project.path, &meta.context, &vfs)?.expect(
+			"Failed to snapshot root project. \
+		Note that projects cannot be empty.",
+		);
+
+		let vfs = Arc::new(vfs);
+		let tree = Arc::new(Mutex::new(Tree::new(snapshot)));
+		let queue = live_core.queue.clone();
+		let consent = Arc::new(Consent::new());
+		consent.set_auto_accept(true);
+		let rpc = live_core.rpc.clone();
+		let scripts_only = Arc::new(AtomicBool::new(scripts_only));
+		let validate_luau = Arc::new(AtomicBool::new(validate_luau));
+		let validation_errors = Arc::new(Mutex::new(Vec::new()));
+		let project = Arc::new(Mutex::new(project));
+		let place = live_core.place.clone();
+		let game_id = live_core.game_id.clone();
+		let initial_sync_mode = Arc::new(Mutex::new(String::from("none")));
+		let baseline_lock = Arc::new(Mutex::new(()));
+		let watcher_drift_blocks = Arc::new(Mutex::new(Vec::new()));
+		let processor = Arc::new(Processor::new(
+			queue.clone(),
+			tree.clone(),
+			vfs.clone(),
+			project.clone(),
+			consent.clone(),
+			rpc.clone(),
+			scripts_only.clone(),
+			validate_luau.clone(),
+			validation_errors.clone(),
+			place.clone(),
+			game_id.clone(),
+			initial_sync_mode.clone(),
+			baseline_lock.clone(),
+			watcher_drift_blocks.clone(),
+		));
+
+		Ok(Core {
+			project,
+			tree,
+			queue,
+			processor,
+			consent,
+			rpc,
+			place,
+			game_id,
+			studio_mode: Mutex::new(live_core.studio_mode()),
+			team_create: AtomicBool::new(live_core.team_create()),
+			scripts_only,
+			live_only: false,
+			validate_luau,
+			validation_errors,
+			playtest_logs: Mutex::new(Vec::new()),
+			client_relay_ready: AtomicBool::new(live_core.client_relay_ready()),
 			last_visual_state: Mutex::new(None),
 			active_execs: Mutex::new(HashMap::new()),
 			last_exec_timeout: Mutex::new(HashMap::new()),

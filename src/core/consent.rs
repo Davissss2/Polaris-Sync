@@ -25,6 +25,9 @@ pub struct Pending {
 pub struct Consent {
 	inner: Mutex<Option<Pending>>,
 	auto_accept: AtomicBool,
+	/// Explicit opt-in (`--force-initial-push`) required before an initial disk->Studio
+	/// overwrite prompt can be auto-accepted. `-y` (`auto_accept`) NEVER sets this.
+	allow_initial_push: AtomicBool,
 }
 
 impl Consent {
@@ -32,8 +35,10 @@ impl Consent {
 		Self::default()
 	}
 
-	/// When enabled (e.g. via `polaris serve -y`), any announced consent prompt
-	/// is accepted immediately so unattended sessions never stall waiting on a click.
+	/// When enabled (e.g. via `polaris serve -y`), non-destructive consent prompts
+	/// (e.g. `project` confirmation) are accepted automatically, while initial
+	/// disk->Studio overwrite prompts (`changes` / `initial_push`) still require
+	/// explicit `--force-initial-push`.
 	pub fn set_auto_accept(&self, enabled: bool) {
 		self.auto_accept.store(enabled, Ordering::Relaxed);
 	}
@@ -42,10 +47,21 @@ impl Consent {
 		self.auto_accept.load(Ordering::Relaxed)
 	}
 
+	pub fn set_allow_initial_push(&self, enabled: bool) {
+		self.allow_initial_push.store(enabled, Ordering::Relaxed);
+	}
+
+	pub fn is_allow_initial_push(&self) -> bool {
+		self.allow_initial_push.load(Ordering::Relaxed)
+	}
+
 	/// Registers a prompt the plugin is waiting on. The interface shows one at
 	/// a time, so a new one replaces whatever was there
 	pub fn announce(&self, mut pending: Pending) {
-		if self.auto_accept.load(Ordering::Relaxed) && pending.decision.is_none() {
+		let is_destructive_initial = pending.kind == "initial_push" || pending.kind == "changes";
+		let can_auto = self.auto_accept.load(Ordering::Relaxed)
+			&& (!is_destructive_initial || self.allow_initial_push.load(Ordering::Relaxed));
+		if can_auto && pending.decision.is_none() {
 			pending.decision = Some(String::from("accept"));
 		}
 		*lock!(self.inner) = Some(pending);

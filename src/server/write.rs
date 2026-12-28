@@ -22,7 +22,7 @@ pub async fn main(
 	}
 
 	let request = request.0;
-	let core = match router.resolve(&http_request, Some(request.client_id), None, None) {
+	let core = match router.resolve_plugin_sync_core(&http_request, Some(request.client_id)) {
 		Ok(core) => core,
 		Err(err) => return HttpResponse::NotFound().body(err),
 	};

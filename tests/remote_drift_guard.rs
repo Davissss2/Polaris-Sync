@@ -475,7 +475,7 @@ fn serve_details_enforces_studio_first_and_pull_records_baseline() {
 
 	let client = Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
 
-	// Before pull: no baseline, studio-first default, requiresInitialPull = true in --scripts-only
+	// Before pull: no baseline, default initialSyncMode = "none" (never pushes disk->Studio), requiresInitialPull = true in --scripts-only
 	let details_bytes = client
 		.get(format!("{addr}/details?placeId=910101&gameId=910202"))
 		.send()
@@ -483,12 +483,12 @@ fn serve_details_enforces_studio_first_and_pull_records_baseline() {
 		.bytes()
 		.unwrap();
 	let details = decode_msgpack_value(&details_bytes).expect("decode details msgpack");
-	assert_eq!(details["initialSyncMode"], json!("studio-first"));
+	assert_eq!(details["initialSyncMode"], json!("none"));
 	assert_eq!(details["hasBaseline"], json!(false));
 	assert_eq!(details["requiresInitialPull"], json!(true));
 
 	let status_before: Value = client.get(format!("{addr}/status")).send().unwrap().json().unwrap();
-	assert_eq!(status_before["initialSyncMode"], json!("studio-first"));
+	assert_eq!(status_before["initialSyncMode"], json!("none"));
 	assert_eq!(status_before["hasBaseline"], json!(false));
 	assert_eq!(status_before["requiresInitialPull"], json!(true));
 

@@ -399,7 +399,7 @@ pub fn run_snapshot_create_with_include(
 		plan.push((p.clone(), *optional, token, safe_file));
 	}
 
-	let daemon_base = target.address.replace("localhost", "127.0.0.1");
+	let daemon_base = crate::plugin_target::studio_safe_daemon_url(&target.address);
 	let auth_token = util::read_token().unwrap_or_default();
 
 	let mut plan_luau = String::from("local PLAN = {\n");
@@ -920,7 +920,7 @@ pub fn run_snapshot_restore(
 		}));
 	}
 
-	let daemon_base = target.address.replace("localhost", "127.0.0.1");
+	let daemon_base = crate::plugin_target::studio_safe_daemon_url(&target.address);
 	let auth_token = util::read_token().unwrap_or_default();
 	let plan_json = serde_json::to_string(&plan_items)?;
 

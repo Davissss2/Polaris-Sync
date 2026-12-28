@@ -427,3 +427,182 @@ fn multi_studio_isolation_editor_lock_and_target_routing() {
 		None
 	);
 }
+
+#[test]
+fn playtest_client_role_routing_and_loadstring_error_code() {
+	let queue = Queue::new();
+	queue.subscribe_with_role(1, "PlaceEdit", "edit").unwrap();
+	queue.subscribe_with_role(2, "PlacePlayServer", "server").unwrap();
+	queue.subscribe_with_role(3, "PlacePlayClient", "client").unwrap();
+
+	assert!(queue.has_client_with_role("server"));
+	assert!(queue.has_client_with_role("client"));
+
+	// Client exec, logs, and tree all route cleanly to the role="client" bridge
+	assert!(queue
+		.push_to_role(
+			ExecuteCode {
+				code: String::from("return game.Players.LocalPlayer.Name"),
+				request_id: Some(String::from("req-cli-exec")),
+				mode: Some(String::from("client")),
+				rollback: false,
+				timeout_ms: Some(5000),
+			},
+			"client",
+		)
+		.unwrap());
+	assert!(queue
+		.push_to_role(
+			polaris::server::GetLogsRequest {
+				request_id: String::from("req-cli-logs"),
+				level: String::from("warn"),
+				limit: 30,
+				contains: None,
+				clear: false,
+				since_ts: None,
+				include_history: false,
+			},
+			"client",
+		)
+		.unwrap());
+	assert!(queue
+		.push_to_role(
+			polaris::server::TreeRequest {
+				request_id: String::from("req-cli-tree"),
+				path: String::from("game.Players"),
+				depth: 2,
+				class_filter: None,
+				max_nodes: 60,
+				max_children: None,
+				scripts_only: false,
+				bounds: false,
+			},
+			"client",
+		)
+		.unwrap());
+
+	assert!(matches!(
+		queue.get(3).unwrap(),
+		Some(polaris::server::Message::ExecuteCode(_))
+	));
+	assert!(matches!(
+		queue.get(3).unwrap(),
+		Some(polaris::server::Message::GetLogsRequest(_))
+	));
+	assert!(matches!(
+		queue.get(3).unwrap(),
+		Some(polaris::server::Message::TreeRequest(_))
+	));
+
+	// Structured LOADSTRING_DISABLED errorCode round-trips cleanly through ExecResult
+	let payload = json!({
+		"requestId": "req-ls",
+		"ok": false,
+		"errorCode": "LOADSTRING_DISABLED",
+		"result": null,
+		"logs": [],
+		"error": "loadstring() is not available in 'server' mode",
+		"mode": "server",
+		"durationMs": 4
+	});
+	let parsed: polaris::core::rpc::ExecResult = serde_json::from_value(payload).unwrap();
+	assert!(!parsed.ok);
+	assert_eq!(parsed.error_code.as_deref(), Some("LOADSTRING_DISABLED"));
+	assert_eq!(parsed.mode, "server");
+	assert!(parsed.duration_ms < 200);
+}
+
+#[test]
+fn plugin_playtest_luau_sources_pass_syntax_check() {
+	let files = [
+		"plugin/src/Executor.luau",
+		"plugin/src/PlaytestClientRelay.luau",
+		"plugin/src/init.server.luau",
+		"plugin/src/Core/init.luau",
+	];
+	for rel in files {
+		let src = std::fs::read_to_string(rel).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+		let issues = validate_luau(&src, Some(rel));
+		assert!(issues.is_empty(), "Luau syntax issues in {rel}: {issues:?}");
+	}
+
+	// Also validate the embedded CLIENT_RELAY_SOURCE Luau chunk inside PlaytestClientRelay.luau
+	let relay_file = std::fs::read_to_string("plugin/src/PlaytestClientRelay.luau").unwrap();
+	let start_marker = "local CLIENT_RELAY_SOURCE = [==[\n";
+	let start_idx = relay_file
+		.find(start_marker)
+		.expect("CLIENT_RELAY_SOURCE start marker")
+		+ start_marker.len();
+	let end_idx = relay_file[start_idx..]
+		.find("]==]")
+		.expect("CLIENT_RELAY_SOURCE end marker")
+		+ start_idx;
+	let embedded = &relay_file[start_idx..end_idx];
+	let embedded_issues = validate_luau(embedded, Some("CLIENT_RELAY_SOURCE"));
+	assert!(
+		embedded_issues.is_empty(),
+		"Luau syntax issues in CLIENT_RELAY_SOURCE: {embedded_issues:?}"
+	);
+}
+
+#[test]
+fn studio_safe_daemon_url_normalizes_private_loopback_ips_to_localhost() {
+	assert_eq!(
+		polaris::plugin_target::studio_safe_daemon_url("http://127.0.0.1:8000"),
+		"http://localhost:8000"
+	);
+	assert_eq!(
+		polaris::plugin_target::studio_safe_daemon_url("http://localhost:8000/"),
+		"http://localhost:8000"
+	);
+	assert_eq!(
+		polaris::plugin_target::studio_safe_daemon_url("http://[::1]:8001"),
+		"http://localhost:8001"
+	);
+	assert_eq!(
+		polaris::plugin_target::studio_safe_daemon_url("http://0.0.0.0:8000"),
+		"http://localhost:8000"
+	);
+}
+
+#[test]
+fn live_bridge_attaches_project_on_demand_with_place_validation() {
+	let dir = std::env::temp_dir().join(format!("polaris_live_attach_test_{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(dir.join("src")).unwrap();
+	std::fs::write(dir.join("src/Main.server.luau"), "print('hello')\n").unwrap();
+	let proj_path = dir.join("default.project.json");
+	std::fs::write(
+		&proj_path,
+		r#"{
+  "name": "LiveAttachGame",
+  "placeIds": [555123],
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Main": { "$path": "src/Main.server.luau" }
+    }
+  }
+}"#,
+	)
+	.unwrap();
+
+	let live_core = std::sync::Arc::new(polaris::core::Core::new_live().unwrap());
+	live_core.queue().subscribe_with_role(42, "LiveStudio", "edit").unwrap();
+	live_core.note_studio_info(Some(555123), Some(999), Some("edit"), Some(false));
+
+	let project = polaris::project::Project::load(&proj_path).unwrap();
+	let attached = polaris::core::Core::new_on_live_bridge(project, &live_core, true, true).unwrap();
+	assert!(!attached.live_only());
+	assert!(attached.queue().has_client_with_role("edit"));
+	assert_eq!(attached.place(), Some(555123));
+	assert_eq!(attached.initial_sync_mode(), "none");
+	assert!(attached.check_write_place_binding().is_ok());
+
+	// Wrong placeId must be rejected by accepts_place / check_write_place_binding
+	live_core.note_studio_info(Some(999999), Some(999), Some("edit"), Some(false));
+	assert!(attached.check_write_place_binding().is_err());
+
+	let _ = std::fs::remove_dir_all(&dir);
+}

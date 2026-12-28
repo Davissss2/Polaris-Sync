@@ -1,4 +1,5 @@
 --!strict
+local LogService = game:GetService("LogService")
 local RunService = game:GetService("RunService")
 
 local Polaris = script:FindFirstAncestor("Polaris")
@@ -18,6 +19,13 @@ type ExecutorImpl = {
 		rollback: boolean?,
 		timeoutMs: number?
 	) -> (),
+	executeSync: (
+		self: Executor,
+		code: string,
+		mode: string?,
+		rollback: boolean?,
+		timeoutMs: number?
+	) -> { [string]: any },
 }
 
 type Executor = typeof(setmetatable(
@@ -29,12 +37,94 @@ type Executor = typeof(setmetatable(
 	{} :: ExecutorImpl
 ))
 
+local execModuleCounter = 0
+
 local function formatArgs(...: any): string
 	local parts = {}
 	for i = 1, select("#", ...) do
 		parts[i] = tostring(select(i, ...))
 	end
 	return table.concat(parts, "\t")
+end
+
+local function compileCode(code: string, execMode: string): (((...any) -> ...any)?, boolean, string?, string?, ModuleScript?)
+	-- Stage 1: Try native loadstring() safely inside pcall so "loadstring() is not available"
+	-- in Playtest (LoadStringEnabled = false or Client DM) NEVER throws uncaught.
+	local loadstringErr: string? = nil
+	if type(loadstring) == "function" then
+		local lsOk, fnOrErr, compileErr = pcall(loadstring, code)
+		if lsOk then
+			if type(fnOrErr) == "function" then
+				return fnOrErr, false, nil, nil, nil
+			end
+			return nil, false, tostring(compileErr or fnOrErr or "loadstring did not return a function"), "LUAU_SYNTAX_ERROR", nil
+		else
+			loadstringErr = tostring(fnOrErr)
+		end
+	else
+		loadstringErr = "loadstring() is not available"
+	end
+
+	-- Stage 2: Native ModuleScript Luau compilation fallback (requires PluginSecurity,
+	-- works in Playtest Server with LoadStringEnabled = false and Playtest Client without loadstring).
+	execModuleCounter += 1
+	local modName = `__PolarisExec_{execModuleCounter}_{math.floor(os.clock() * 100000)}`
+	local mod: ModuleScript? = nil
+	local createOk, createErr = pcall(function()
+		local m = Instance.new("ModuleScript")
+		m.Name = modName
+		m.Archivable = false
+		-- Keep line 1 aligned with user code so error line numbers match 1:1.
+		m.Source = "return function(print, warn, ...) " .. code .. "\nend"
+		m.Parent = script
+		mod = m
+	end)
+
+	if not createOk or not mod then
+		local detail = tostring(createErr or "failed to create temporary ModuleScript")
+		return nil,
+			false,
+			`{loadstringErr or "loadstring() is not available"} in '{execMode}' mode (ModuleScript fallback failed: {detail})`,
+			"LOADSTRING_DISABLED",
+			nil
+	end
+
+	-- Capture exact Luau compiler diagnostic from LogService if require(mod) fails to compile.
+	local capturedCompileLog: string? = nil
+	local logConn: RBXScriptConnection? = nil
+	pcall(function()
+		logConn = LogService.MessageOut:Connect(function(msg: string, msgType: Enum.MessageType)
+			if
+				msgType == Enum.MessageType.MessageError
+				and not capturedCompileLog
+				and string.find(msg, modName, 1, true) ~= nil
+			then
+				capturedCompileLog = msg
+			end
+		end)
+	end)
+
+	local reqOk, factoryOrErr = pcall(require, mod :: ModuleScript)
+
+	if logConn then
+		pcall(function()
+			logConn:Disconnect()
+		end)
+		logConn = nil
+	end
+
+	if reqOk and type(factoryOrErr) == "function" then
+		return factoryOrErr, true, nil, nil, mod
+	end
+
+	pcall(function()
+		if mod then
+			mod:Destroy()
+		end
+	end)
+
+	local errDetail = capturedCompileLog or tostring(factoryOrErr or "ModuleScript compilation failed")
+	return nil, false, errDetail, "LUAU_COMPILE_ERROR", nil
 end
 
 local MAX_LOG_ENTRIES = 250
@@ -176,6 +266,17 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 	local timeoutSec = math.clamp((tonumber(timeoutMs) or 15000) / 1000, 1, 300)
 	local execThread: thread? = nil
 	local watchdogThread: thread? = nil
+	local tempModule: ModuleScript? = nil
+
+	local function cleanupTempModule()
+		if tempModule then
+			local m = tempModule
+			tempModule = nil
+			pcall(function()
+				m:Destroy()
+			end)
+		end
+	end
 
 	local function finish(payload: { [string]: any })
 		if finished then
@@ -183,6 +284,7 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 		end
 		finished = true
 		self.busy = false
+		cleanupTempModule()
 		if watchdogThread then
 			pcall(task.cancel, watchdogThread)
 			watchdogThread = nil
@@ -223,14 +325,23 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 		self.thread = coroutine.running()
 		local ok = false
 		local returnValue: any = nil
+		local errorCode: string? = nil
 		local errorMsg: string? = nil
 		local traceback: string? = nil
 
-		local fn, compileErr = loadstring(code)
-		if not fn then
-			errorMsg = tostring(compileErr or "loadstring did not return a function")
-			Log.error("Code compile error:", errorMsg)
-		else
+		-- Outer pcall guarantees NO internal error (e.g. loadstring disabled,
+		-- getfenv restriction, sanitizer error) can ever skip finish() and hang until timeout.
+		local outerOk, outerErr = pcall(function()
+			local fn, isModuleFactory, compileErr, compileErrCode, createdMod = compileCode(code, execMode)
+			tempModule = createdMod
+
+			if not fn then
+				errorCode = compileErrCode or "LUAU_COMPILE_ERROR"
+				errorMsg = tostring(compileErr or "Failed to compile Luau code")
+				Log.error("Code compile error:", errorMsg)
+				return
+			end
+
 			-- Capture print/warn into structured logs while preserving normal Studio output
 			local droppedLogs = 0
 			local function recordLog(level: string, msg: string)
@@ -244,29 +355,41 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 				end
 			end
 
-			local baseEnv = getfenv(0)
-			local env = setmetatable({
-				print = function(...: any)
-					recordLog("print", formatArgs(...))
-					print(...)
-				end,
-				warn = function(...: any)
-					recordLog("warn", formatArgs(...))
-					warn(...)
-				end,
-			}, {
-				__index = baseEnv,
-				__newindex = baseEnv,
-			})
-			pcall(setfenv, fn, env)
+			local capturedPrint = function(...: any)
+				recordLog("print", formatArgs(...))
+				print(...)
+			end
+			local capturedWarn = function(...: any)
+				recordLog("warn", formatArgs(...))
+				warn(...)
+			end
+
+			if not isModuleFactory then
+				local baseEnv = getfenv(0)
+				local env = setmetatable({
+					print = capturedPrint,
+					warn = capturedWarn,
+				}, {
+					__index = baseEnv,
+					__newindex = baseEnv,
+				})
+				pcall(setfenv, fn, env)
+			end
 
 			local capturedErr: any = nil
 			local capturedTrace: string? = nil
 			local success = false
 			local res: any = nil
 
+			local function invokeTarget()
+				if isModuleFactory then
+					return (fn :: any)(capturedPrint, capturedWarn)
+				end
+				return (fn :: any)()
+			end
+
 			local function runFn()
-				success, res = xpcall(fn, function(err)
+				success, res = xpcall(invokeTarget, function(err)
 					capturedErr = tostring(err)
 					capturedTrace = debug.traceback(tostring(err), 2)
 					return capturedErr
@@ -296,6 +419,18 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 					message = `<truncated {droppedLogs} additional log lines>`,
 				})
 			end
+		end)
+
+		if not outerOk then
+			ok = false
+			local msg = tostring(outerErr)
+			if string.find(string.lower(msg), "loadstring", 1, true) ~= nil then
+				errorCode = "LOADSTRING_DISABLED"
+			else
+				errorCode = errorCode or "EXEC_INTERNAL_ERROR"
+			end
+			errorMsg = msg
+			Log.error("Executor internal error:", msg)
 		end
 
 		local durationMs = math.floor((os.clock() - started) * 1000)
@@ -303,6 +438,7 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 		finish({
 			requestId = requestId,
 			ok = ok,
+			errorCode = errorCode,
 			result = returnValue,
 			logs = logs,
 			error = errorMsg,
@@ -312,6 +448,44 @@ function Executor:execute(code, requestId, mode, client, rollback, timeoutMs)
 		})
 	end)
 	self.thread = execThread
+end
+
+function Executor:executeSync(code, mode, rollback, timeoutMs)
+	local done = false
+	local capturedPayload: { [string]: any }? = nil
+	local proxyClient = {
+		sendExecResult = function(_self: any, payload: { [string]: any })
+			capturedPayload = payload
+			done = true
+			return {
+				catch = function() end,
+			}
+		end,
+	}
+
+	self:execute(code, "__sync__", mode, proxyClient, rollback, timeoutMs)
+
+	local maxWait = math.clamp((tonumber(timeoutMs) or 15000) / 1000, 1, 300) + 1.5
+	local deadline = os.clock() + maxWait
+	while not done and os.clock() < deadline do
+		task.wait(0.02)
+	end
+
+	if capturedPayload then
+		capturedPayload.requestId = nil
+		return capturedPayload
+	end
+
+	return {
+		ok = false,
+		errorCode = "EXEC_TIMEOUT",
+		result = nil,
+		logs = {},
+		error = `Execution timed out in '{mode or "client"}' mode`,
+		traceback = nil,
+		mode = mode or "client",
+		durationMs = math.floor(maxWait * 1000),
+	}
 end
 
 return Executor

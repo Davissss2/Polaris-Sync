@@ -185,18 +185,25 @@ function Core:run(): Promise.Promise
 		self.watcher:setScriptsOnly(isScriptsOnly)
 
 		-- Guard against overwriting Studio with stale local scripts on initial connect:
-		-- Under default `studio-first` (or `--scripts-only` without baseline), never
-		-- allow automatic disk->Studio push (`Server`) during handshake.
-		local serverInitialMode = project.initialSyncMode or "studio-first"
-		if project.requiresInitialPull == true or (isScriptsOnly and project.hasBaseline == false and serverInitialMode ~= "disk-first") then
-			if initialSyncPriority == "Server" then
-				Log.warn("Initial disk->Studio sync blocked in --scripts-only without baseline; run `polaris pull` first.")
+		-- Under default `none` / `studio-first`, NEVER allow automatic disk->Studio push (`Server`).
+		-- Under `pull`, pull Studio -> disk (`Client`). Only explicit `push`/`disk-first`
+		-- (which requires `--force-initial-push` on the daemon) permits initial disk->Studio push.
+		local serverInitialMode = project.initialSyncMode or "none"
+		if serverInitialMode == "pull" then
+			initialSyncPriority = "Client"
+		elseif serverInitialMode == "push" or serverInitialMode == "disk-first" then
+			-- Explicitly authorized by `--initial-sync push --force-initial-push`
+			if project.requiresInitialPull == true then
+				initialSyncPriority = "None"
 			end
-			initialSyncPriority = "None"
-		elseif serverInitialMode == "none" then
-			initialSyncPriority = "None"
-		elseif serverInitialMode ~= "disk-first" and initialSyncPriority == "Server" then
-			Log.warn("Initial disk->Studio sync suppressed by studio-first protection (pass `--initial-sync disk-first` to override).")
+		else
+			if initialSyncPriority == "Server" then
+				Log.warn(
+					"Initial disk->Studio sync blocked by initial-sync='"
+						.. tostring(serverInitialMode)
+						.. "' protection (run `polaris pull` / `polaris push` explicitly, or pass `--initial-sync push --force-initial-push`)."
+				)
+			end
 			initialSyncPriority = "None"
 		end
 
@@ -578,6 +585,46 @@ function Core:__startSyncLoop()
 			Log.trace("Received message:", kind)
 
 			if kind == "SyncChanges" then
+				-- On `--live` bridges, Studio skipped initial snapshot hydration; reconcile
+				-- the attached project's snapshot on demand before applying explicit push/sync-file edits.
+				if self.project and self.project.liveOnly == true then
+					local needsHydrate = false
+					if data.additions then
+						for _, add in data.additions do
+							if add.parent and not self.tree:getInstance(add.parent) then
+								needsHydrate = true
+								break
+							end
+						end
+					end
+					if not needsHydrate and data.updates then
+						for _, upd in data.updates do
+							if upd.id and not self.tree:getInstance(upd.id) then
+								needsHydrate = true
+								break
+							end
+						end
+					end
+					if not needsHydrate and data.removals then
+						for _, rem in data.removals do
+							if typeof(rem) ~= "Instance" and not self.tree:getInstance(rem) then
+								needsHydrate = true
+								break
+							end
+						end
+					end
+					if needsHydrate then
+						local snapOk, snapshot = pcall(function()
+							return self.client:getSnapshot():expect()
+						end)
+						if snapOk and snapshot then
+							pcall(function()
+								self.processor:reconcile(snapshot)
+							end)
+						end
+					end
+				end
+
 				self:__verifyChanges(data):expect()
 
 				self.__progress("Syncing", data)
@@ -1062,6 +1109,17 @@ function Core:__handleInspectFileRequest(data: Types.InspectFileRequest)
 	task.spawn(function()
 		local Dom = require(Polaris.Lib.Dom)
 		local inst = self.tree:getInstance(data.instanceId)
+		if not inst and self.project and self.project.liveOnly == true then
+			local snapOk, snapshot = pcall(function()
+				return self.client:getSnapshot():expect()
+			end)
+			if snapOk and snapshot then
+				pcall(function()
+					self.processor:reconcile(snapshot)
+				end)
+				inst = self.tree:getInstance(data.instanceId)
+			end
+		end
 		if not inst then
 			self.client:sendRpcResult(data.requestId, {
 				ok = true,
@@ -1434,9 +1492,11 @@ function Core:__handleCompileCheckRequest(data: Types.CompileCheckRequest)
 		for _, item in scripts do
 			local file = item.file or "<script>"
 			local source = item.source or ""
-			local fn, compileErr = loadstring(source, "@" .. file)
-			if not fn then
-				table.insert(compileErrors, parseCompileError(file, compileErr))
+			if type(loadstring) == "function" then
+				local lsOk, fn, compileErr = pcall(loadstring, source, "@" .. file)
+				if lsOk and not fn then
+					table.insert(compileErrors, parseCompileError(file, compileErr))
+				end
 			end
 		end
 
@@ -1487,13 +1547,21 @@ function Core:__getCachedScript(inst: Instance, sourceVal: string, file: string,
 
 	if shouldValidate and cached.compiledOk == nil then
 		didHeavyWork = true
-		local fn, compileErr = loadstring(sourceVal, "@" .. file)
-		if fn then
+		if type(loadstring) == "function" then
+			local lsOk, fn, compileErr = pcall(loadstring, sourceVal, "@" .. file)
+			if not lsOk then
+				cached.compiledOk = true
+				cached.compileErr = nil
+			elseif fn then
+				cached.compiledOk = true
+				cached.compileErr = nil
+			else
+				cached.compiledOk = false
+				cached.compileErr = compileErr
+			end
+		else
 			cached.compiledOk = true
 			cached.compileErr = nil
-		else
-			cached.compiledOk = false
-			cached.compileErr = compileErr
 		end
 	end
 

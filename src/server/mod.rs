@@ -564,6 +564,7 @@ impl Server {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub fn new_workspace_with_defaults(
 		cores: Vec<Arc<Core>>,
 		workspace_dir: std::path::PathBuf,
@@ -586,6 +587,13 @@ impl Server {
 			port,
 			token,
 		}
+	}
+
+	pub fn with_router_sync_defaults(self, watch: bool, initial_sync: &str, allow_initial_push: bool) -> Self {
+		self.router.set_default_watch(watch);
+		self.router
+			.set_default_initial_sync(initial_sync.to_owned(), allow_initial_push);
+		self
 	}
 
 	#[actix_web::main]

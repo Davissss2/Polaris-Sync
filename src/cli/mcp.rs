@@ -664,6 +664,14 @@ fn revive_last_daemon() -> Option<Result<client_util::TargetSession>> {
 }
 
 fn ensure_project_bridge_running(project_path: &Path, scripts_only: bool) -> Result<client_util::TargetSession> {
+	ensure_project_bridge_running_with_options(project_path, scripts_only, false)
+}
+
+fn ensure_project_bridge_running_with_options(
+	project_path: &Path,
+	scripts_only: bool,
+	no_watch: bool,
+) -> Result<client_util::TargetSession> {
 	let resolved = project::resolve(project_path.to_path_buf())?;
 	if !resolved.exists() {
 		anyhow::bail!("Project file not found: {}", resolved.display());
@@ -689,7 +697,7 @@ fn ensure_project_bridge_running(project_path: &Path, scripts_only: bool) -> Res
 	let config = Config::new();
 	let host = config.host.clone();
 	let port = server::get_free_port(&host, config.port);
-	serve::spawn_detached_serve(&resolved, Some(&host), Some(port), scripts_only, false, false)?;
+	serve::spawn_detached_serve_with_options(&resolved, Some(&host), Some(port), scripts_only, false, false, no_watch)?;
 
 	let target = client_util::TargetSession {
 		address: server::format_address(&host, port),
@@ -725,6 +733,14 @@ fn ensure_project_bridge_running(project_path: &Path, scripts_only: bool) -> Res
 }
 
 fn ensure_workspace_bridge_running(workspace_dir: &Path, scripts_only: bool) -> Result<client_util::TargetSession> {
+	ensure_workspace_bridge_running_with_options(workspace_dir, scripts_only, false)
+}
+
+fn ensure_workspace_bridge_running_with_options(
+	workspace_dir: &Path,
+	scripts_only: bool,
+	no_watch: bool,
+) -> Result<client_util::TargetSession> {
 	// Reuse an already-running healthy non-live daemon if it already serves projects from this workspace
 	let canon_ws = workspace_dir
 		.canonicalize()
@@ -758,7 +774,15 @@ fn ensure_workspace_bridge_running(workspace_dir: &Path, scripts_only: bool) -> 
 	let config = Config::new();
 	let host = config.host.clone();
 	let port = server::get_free_port(&host, config.port);
-	serve::spawn_detached_workspace(workspace_dir, Some(&host), Some(port), scripts_only, false, false)?;
+	serve::spawn_detached_workspace_with_options(
+		workspace_dir,
+		Some(&host),
+		Some(port),
+		scripts_only,
+		false,
+		false,
+		no_watch,
+	)?;
 
 	let target = client_util::TargetSession {
 		address: server::format_address(&host, port),
@@ -863,6 +887,31 @@ fn resolve_target_or_autostart_with_options(
 	scripts_only_default: bool,
 	default_project: &mut Option<PathBuf>,
 ) -> Result<client_util::TargetSession> {
+	resolve_target_or_autostart_inner(
+		project,
+		session,
+		host,
+		port,
+		auto_start,
+		workspace_override,
+		scripts_only_default,
+		false,
+		default_project,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_target_or_autostart_inner(
+	project: Option<PathBuf>,
+	session: Option<String>,
+	host: Option<String>,
+	port: Option<u16>,
+	auto_start: bool,
+	workspace_override: Option<PathBuf>,
+	scripts_only_default: bool,
+	safe_no_watch: bool,
+	default_project: &mut Option<PathBuf>,
+) -> Result<client_util::TargetSession> {
 	// Fast path: reuse recently resolved daemon target (5s TTL) to avoid per-call disk + HTTP status probes.
 	let cacheable = workspace_override.is_none() && session.is_none() && host.is_none() && port.is_none();
 	let cache_key = project.clone().or_else(|| default_project.clone());
@@ -892,15 +941,18 @@ fn resolve_target_or_autostart_with_options(
 	if let Some(ref raw_ws) = workspace_override {
 		let ws_dir = resolve_mcp_path(raw_ws);
 		if auto_start && ws_dir.is_dir() {
-			return ensure_workspace_bridge_running(&ws_dir, scripts_only_default);
+			return ensure_workspace_bridge_running_with_options(&ws_dir, scripts_only_default, safe_no_watch);
 		}
 	}
 
 	let resolved_raw_project = project.as_ref().map(|p| resolve_mcp_path(p));
 	let project_path = client_util::resolve_optional_project(resolved_raw_project.clone());
 
-	// When the caller explicitly names a project (e.g. `project="games/DeepCast"`),
-	// never silently attach to an unrelated `liveOnly` daemon!
+	// When the caller explicitly names a project (e.g. `project="games/DeepCast"`):
+	// 1. Prefer a running non-live daemon serving that project.
+	// 2. Otherwise, if a `--live` bridge is already connected to Studio, reuse it directly
+	//    with `X-Polaris-Project` (supported natively by `resolve_for_project_sync`).
+	// 3. Otherwise auto-start with `--no-initial-push` (and `--no-watch` for safe pull).
 	if let Some(ref explicit_proj) = project_path.clone().or(resolved_raw_project.clone()) {
 		if session.is_none() && host.is_none() && port.is_none() {
 			if let Ok(Some((sid, s))) = sessions::find_for_project(explicit_proj) {
@@ -923,17 +975,34 @@ fn resolve_target_or_autostart_with_options(
 				}
 			}
 
+			// Reuse an already-connected `--live` bridge with explicit `X-Polaris-Project`
+			if let Some((mut live_target, _)) = find_connected_fallback_target() {
+				if client_util::fetch_daemon_status(&live_target).is_some_and(|st| st.live_only) {
+					live_target.project_header = Some(explicit_proj.to_string_lossy().to_string());
+					if default_project.is_none() && explicit_proj.exists() {
+						*default_project = Some(explicit_proj.clone());
+					}
+					store_cached_target(cache_key, &live_target);
+					return Ok(live_target);
+				}
+			}
+
 			if auto_start && explicit_proj.exists() {
 				// If the requested project lives inside a `games/` workspace (e.g. `games/DeepCast`),
-				// start the shared workspace daemon `--workspace games --scripts-only -D`!
+				// start the shared workspace daemon `--workspace games --scripts-only --no-initial-push`!
 				if let Some(games_dir) = detect_workspace_games_dir(Some(explicit_proj)) {
-					let mut target = ensure_workspace_bridge_running(&games_dir, scripts_only_default)?;
+					let mut target = ensure_workspace_bridge_running_with_options(
+						&games_dir,
+						scripts_only_default,
+						safe_no_watch,
+					)?;
 					target.project_header = Some(explicit_proj.to_string_lossy().to_string());
 					*default_project = Some(explicit_proj.clone());
 					return Ok(target);
 				}
 
-				let target = ensure_project_bridge_running(explicit_proj, scripts_only_default)?;
+				let target =
+					ensure_project_bridge_running_with_options(explicit_proj, scripts_only_default, safe_no_watch)?;
 				*default_project = Some(explicit_proj.clone());
 				return Ok(target);
 			}
@@ -949,17 +1018,22 @@ fn resolve_target_or_autostart_with_options(
 		}
 		Err(err) => {
 			if auto_start && session.is_none() && host.is_none() && port.is_none() {
-				// 1. Auto-recover identical daemon persisted in `~/.polaris/last_daemon.json`
-				if let Some(Ok(target)) = revive_last_daemon() {
-					return Ok(target);
+				// For safe `polaris_pull` autoStart, never revive an old watching daemon before pull;
+				// spawn `--no-initial-push --no-watch` (or `--live`).
+				if !safe_no_watch {
+					if let Some(Ok(target)) = revive_last_daemon() {
+						return Ok(target);
+					}
 				}
-				// 2. Auto-detect `games/` workspace before falling back to `liveOnly`!
 				if let Some(games_dir) =
 					detect_workspace_games_dir(resolved_raw_project.as_deref().or(default_project.as_deref()))
 				{
-					return ensure_workspace_bridge_running(&games_dir, scripts_only_default);
+					return ensure_workspace_bridge_running_with_options(
+						&games_dir,
+						scripts_only_default,
+						safe_no_watch,
+					);
 				}
-				// 3. Zero-config fallback: open Studio place with no local projects or `games/` workspace on disk
 				return ensure_live_bridge_running();
 			}
 			Err(err)
@@ -975,7 +1049,38 @@ fn resolve_target_or_autostart(
 	auto_start: bool,
 	default_project: &mut Option<PathBuf>,
 ) -> Result<client_util::TargetSession> {
-	resolve_target_or_autostart_with_options(project, session, host, port, auto_start, None, true, default_project)
+	resolve_target_or_autostart_inner(
+		project,
+		session,
+		host,
+		port,
+		auto_start,
+		None,
+		true,
+		false,
+		default_project,
+	)
+}
+
+fn resolve_target_or_autostart_safe_pull(
+	project: Option<PathBuf>,
+	session: Option<String>,
+	host: Option<String>,
+	port: Option<u16>,
+	auto_start: bool,
+	default_project: &mut Option<PathBuf>,
+) -> Result<client_util::TargetSession> {
+	resolve_target_or_autostart_inner(
+		project,
+		session,
+		host,
+		port,
+		auto_start,
+		None,
+		true,
+		true,
+		default_project,
+	)
 }
 
 fn format_error_with_hints(val: &Value) -> String {
@@ -3347,7 +3452,9 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			Ok((val, !ok))
 		}
 		"polaris_pull" => {
-			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			// Safe pull autoStart: if no daemon is running yet, always spawn with
+			// `--no-initial-push --no-watch` so Studio can NEVER be overwritten before pull.
+			let target = resolve_target_or_autostart_safe_pull(project, session, host, port, auto_start, default_project)?;
 			let raw = pull::run_pull(
 				&target,
 				opt_bool(args, "scriptsOnly"),

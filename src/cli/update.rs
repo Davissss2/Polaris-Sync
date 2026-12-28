@@ -519,20 +519,22 @@ pub fn maybe_trigger_auto_update(is_update_cmd: bool, is_mcp_cmd: bool, is_json:
 	stamped.last_check_epoch = now;
 	save_update_state(&stamped);
 
-	let mut child = Command::new(&exe);
-	child
-		.args(["update", "--background"])
-		.stdin(Stdio::null())
-		.stdout(Stdio::null())
-		.stderr(Stdio::null());
 	#[cfg(windows)]
 	{
-		use std::os::windows::process::CommandExt;
-		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-		const DETACHED_PROCESS: u32 = 0x0000_0008;
-		child.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+		let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+		let args = vec![String::from("update"), String::from("--background")];
+		let _ = crate::program::spawn_windows_detached_raw(&exe, &args, &cwd);
 	}
-	let _ = child.spawn();
+	#[cfg(not(windows))]
+	{
+		let mut child = Command::new(&exe);
+		child
+			.args(["update", "--background"])
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null());
+		let _ = child.spawn();
+	}
 }
 
 impl Update {

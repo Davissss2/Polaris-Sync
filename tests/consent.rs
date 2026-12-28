@@ -96,3 +96,29 @@ fn auto_accept_immediately_approves_announced_prompts() {
 
 	assert_eq!(consent.decision_for(7).as_deref(), Some("accept"));
 }
+
+#[test]
+fn auto_accept_never_approves_initial_studio_overwrite_without_force_flag() {
+	let consent = Consent::new();
+	consent.set_auto_accept(true);
+
+	consent.announce(Pending {
+		client_id: 11,
+		kind: String::from("changes"),
+		message: String::from("Overwrite Studio scripts?"),
+		decision: None,
+	});
+	assert!(
+		consent.decision_for(11).is_none(),
+		"-y must never auto-approve initial Studio overwrite prompts"
+	);
+
+	consent.set_allow_initial_push(true);
+	consent.announce(Pending {
+		client_id: 12,
+		kind: String::from("changes"),
+		message: String::from("Overwrite Studio scripts?"),
+		decision: None,
+	});
+	assert_eq!(consent.decision_for(12).as_deref(), Some("accept"));
+}

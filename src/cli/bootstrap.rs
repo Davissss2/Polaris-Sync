@@ -342,7 +342,9 @@ pub fn run_bootstrap(
 	}
 
 	let token = format!("boot_{}", Uuid::new_v4().simple());
-	let daemon_base = target.address.replace("localhost", "127.0.0.1");
+	// Always use `localhost` (never 127.0.0.1 / ::1): Roblox Studio 0.751+ blocks
+	// raw loopback IPs with "Request to private/reserved IP addresses is not allowed".
+	let daemon_base = crate::plugin_target::studio_safe_daemon_url(&target.address);
 	let auth_token = util::read_token().unwrap_or_default();
 
 	let mut services_luau = String::from("local SERVICES = {");
@@ -414,6 +416,18 @@ local payload = HttpService:JSONEncode({{
 }})
 
 local totalLen = #payload
+-- Small payloads return inline via the RPC channel itself (zero direct HttpService call);
+-- larger places stream in 700 KB chunks over Studio-allowed `localhost`.
+if totalLen <= 6000 then
+	return {{
+		ok = true,
+		token = TOKEN,
+		scriptCount = #scripts,
+		payloadBytes = totalLen,
+		inlinePayload = payload,
+	}}
+end
+
 if totalLen <= CHUNK_BYTES then
 	local headers = {{ ["Content-Type"] = "application/octet-stream" }}
 	if AUTH_TOKEN ~= "" then
@@ -477,16 +491,19 @@ return {{
 	}
 
 	let client = client_util::shared_client();
-	let blob_url = format!("{}/snapshot-blob/{}", target.address, token);
-	let resp = client_util::with_headers_timeout(client.get(&blob_url), target, 45_000).send()?;
-	if !resp.status().is_success() {
-		bail!("Failed to download bootstrap script bundle (HTTP {})", resp.status());
-	}
-	let raw_bytes = resp.bytes()?;
-	let _ = client_util::with_headers_timeout(client.delete(&blob_url), target, 5_000).send();
-
 	let extracted: StudioBootstrapPayload =
-		serde_json::from_slice(&raw_bytes).context("Failed to decode Studio bootstrap payload")?;
+		if let Some(inline_json) = exec_res.result.get("inlinePayload").and_then(Value::as_str) {
+			serde_json::from_str(inline_json).context("Failed to decode inline Studio bootstrap payload")?
+		} else {
+			let blob_url = format!("{}/snapshot-blob/{}", target.address, token);
+			let resp = client_util::with_headers_timeout(client.get(&blob_url), target, 45_000).send()?;
+			if !resp.status().is_success() {
+				bail!("Failed to download bootstrap script bundle (HTTP {})", resp.status());
+			}
+			let raw_bytes = resp.bytes()?;
+			let _ = client_util::with_headers_timeout(client.delete(&blob_url), target, 5_000).send();
+			serde_json::from_slice(&raw_bytes).context("Failed to decode Studio bootstrap payload")?
+		};
 
 	let dir_name = game_dir
 		.file_name()

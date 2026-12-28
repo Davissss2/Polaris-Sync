@@ -250,12 +250,12 @@ pub async fn push(
 		}
 	};
 
-	let core = match router.resolve(&http_request, None, None, None) {
+	let core = match router.resolve_for_project_sync(&http_request, body.scripts_only, !body.dry_run) {
 		Ok(core) => core,
-		Err(err) => {
-			return HttpResponse::NotFound().json(PushResponse {
+		Err((status, code, err)) => {
+			return HttpResponse::build(status).json(PushResponse {
 				ok: false,
-				error_code: Some(String::from("PROJECT_NOT_FOUND")),
+				error_code: Some(code.to_owned()),
 				mode,
 				dry_run: body.dry_run,
 				studio_connected: false,
@@ -1181,23 +1181,16 @@ pub async fn diff(
 		return response;
 	}
 
-	let core = match router.resolve(&http_request, None, None, None) {
+	let core = match router.resolve_for_project_sync(&http_request, body.scripts_only, false) {
 		Ok(core) => core,
-		Err(err) => {
-			return HttpResponse::NotFound().json(serde_json::json!({
+		Err((status, code, err)) => {
+			return HttpResponse::build(status).json(serde_json::json!({
 				"ok": false,
+				"errorCode": code,
 				"error": err,
 			}));
 		}
 	};
-
-	if core.live_only() {
-		return HttpResponse::BadRequest().json(serde_json::json!({
-			"ok": false,
-			"errorCode": "LIVE_ONLY_MODE",
-			"error": "Session is running in live-only mode (no local project on disk to diff against).",
-		}));
-	}
 
 	if !core.queue().has_client_with_role("edit") {
 		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
@@ -1503,23 +1496,16 @@ pub async fn pull(
 		return response;
 	}
 
-	let core = match router.resolve(&http_request, None, None, None) {
+	let core = match router.resolve_for_project_sync(&http_request, body.scripts_only, false) {
 		Ok(core) => core,
-		Err(err) => {
-			return HttpResponse::NotFound().json(serde_json::json!({
+		Err((status, code, err)) => {
+			return HttpResponse::build(status).json(serde_json::json!({
 				"ok": false,
+				"errorCode": code,
 				"error": err,
 			}));
 		}
 	};
-
-	if core.live_only() {
-		return HttpResponse::BadRequest().json(serde_json::json!({
-			"ok": false,
-			"errorCode": "LIVE_ONLY_MODE",
-			"error": "Session is running in live-only mode (no local project on disk). Use polaris_pull_instance to export a Studio subtree to disk.",
-		}));
-	}
 
 	if !core.queue().has_client_with_role("edit") {
 		return HttpResponse::ServiceUnavailable().json(serde_json::json!({
@@ -1693,10 +1679,12 @@ pub async fn sync_file(
 		return response;
 	}
 
-	let core = match router.resolve(&http_request, None, None, None) {
+	let require_write_binding =
+		body.direction.eq_ignore_ascii_case("push") || body.direction.eq_ignore_ascii_case("auto");
+	let core = match router.resolve_for_project_sync(&http_request, None, require_write_binding) {
 		Ok(core) => core,
-		Err(err) => {
-			return HttpResponse::NotFound().json(SyncFileResponse {
+		Err((status, _code, err)) => {
+			return HttpResponse::build(status).json(SyncFileResponse {
 				ok: false,
 				path: body.path.to_string_lossy().to_string(),
 				direction: body.direction.clone(),
@@ -1710,23 +1698,6 @@ pub async fn sync_file(
 			});
 		}
 	};
-
-	if core.live_only() {
-		return HttpResponse::BadRequest().json(SyncFileResponse {
-			ok: false,
-			path: body.path.to_string_lossy().to_string(),
-			direction: body.direction.clone(),
-			changed: false,
-			drift: false,
-			disk_hash: None,
-			studio_hash: None,
-			expected_hash: body.expected_hash.clone(),
-			validation_errors: Vec::new(),
-			error: Some(String::from(
-				"Session is running in live-only mode (no local project on disk).",
-			)),
-		});
-	}
 
 	if body.direction.eq_ignore_ascii_case("push") || body.direction.eq_ignore_ascii_case("auto") {
 		if let Err((code, reason)) = core.check_write_place_binding() {
@@ -3227,18 +3198,18 @@ pub async fn studio_sync_files(
 		return response;
 	}
 
-	let core = match router.resolve(&http_request, None, None, None) {
+	let require_write_binding =
+		body.direction.eq_ignore_ascii_case("push") || body.direction.eq_ignore_ascii_case("auto");
+	let core = match router.resolve_for_project_sync(&http_request, None, require_write_binding) {
 		Ok(core) => core,
-		Err(err) => return HttpResponse::NotFound().json(serde_json::json!({ "ok": false, "error": err })),
+		Err((status, code, err)) => {
+			return HttpResponse::build(status).json(serde_json::json!({
+				"ok": false,
+				"errorCode": code,
+				"error": err,
+			}));
+		}
 	};
-
-	if core.live_only() {
-		return HttpResponse::BadRequest().json(serde_json::json!({
-			"ok": false,
-			"errorCode": "LIVE_ONLY_MODE",
-			"error": "Session is running in live-only mode (no local project on disk).",
-		}));
-	}
 
 	if core.is_in_play_mode() {
 		return HttpResponse::Conflict().json(serde_json::json!({

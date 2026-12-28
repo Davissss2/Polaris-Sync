@@ -86,7 +86,18 @@ struct SyncFilePayload {
 impl SyncFile {
 	pub fn main(self) -> Result<()> {
 		let file_path = self.file.resolve()?;
-		let project_path = client_util::resolve_optional_project(self.project);
+		let inferred_project = self.project.or_else(|| {
+			let mut cur = file_path.parent();
+			while let Some(dir) = cur {
+				let candidate = dir.join("default.project.json");
+				if candidate.is_file() {
+					return Some(candidate);
+				}
+				cur = dir.parent();
+			}
+			None
+		});
+		let project_path = client_util::resolve_optional_project(inferred_project);
 		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
 		let timeout_ms = self.timeout.saturating_mul(1000).clamp(1000, 120_000);
 
