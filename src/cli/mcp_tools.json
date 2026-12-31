@@ -307,6 +307,16 @@
           "type": "boolean",
           "default": false
         },
+        "failOnRemoteDrift": {
+          "type": "boolean",
+          "default": true,
+          "description": "Abort with REMOTE_STUDIO_DRIFT if any script changed remotely in Studio since baseline (default true)."
+        },
+        "forceOverwrite": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicitly opt out of remote Studio drift protection and overwrite Studio scripts."
+        },
         "validate": {
           "type": "boolean",
           "default": true

@@ -34,6 +34,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **[P0]** Closed remaining fail-open and batch remote-drift overwrite paths so stale local scripts can never overwrite live Studio work:
+  - `POST /sync-files` (MCP `polaris_sync_files`): added fail-closed `VerifySyncRequest` + `.polaris/sync-baseline.json` drift guard (default ON, opt-out ONLY via `forceOverwrite: true` or `failOnRemoteDrift: false`; `force: true` no longer bypasses remote drift) returning HTTP `409 REMOTE_STUDIO_DRIFT` or `503 REMOTE_DRIFT_CHECK_FAILED` before mutating Studio
+  - `POST /sync-file` (`polaris sync-file`): added `IN_PLAY_MODE` guard, switched `push` and `auto` 3-way conflict detection for scripts to `.polaris/sync-baseline.json` (`409 REMOTE_STUDIO_DRIFT` when Studio drifted or differs without baseline), and isolated the unmapped new-file `rescan_disk` branch to only the target subtree with pre-push `VerifySyncRequest` drift verification
+  - `POST /push` and live watcher (`Processor`): switched pre-push `VerifySyncRequest` timeout/failure and `unreadable_source` replies from fail-open to fail-closed (`503 REMOTE_DRIFT_CHECK_FAILED` / `409 REMOTE_STUDIO_DRIFT`), disabled blind `force_full` pushes when drift guard is active, and re-verified baseline drift before reconcile
+
 - **[P0]** Prevented silent Studio overwrite on initial connect and filesystem watch:
   - Added `--initial-sync <none|pull|push>` (default `none`; aliases `--no-initial-push`, `--pull-first`, legacy `studio-first`/`disk-first`), `--no-watch` / `--manual-sync` (disables filesystem auto-push so only explicit `push`/`ship`/`sync-file` write to Studio), and `--force-initial-push` (required to allow `--initial-sync push`)
   - Hardened `Consent` (`-y`/`--yes` NEVER auto-approves initial Studio overwrite prompts without explicit `--force-initial-push`) and Studio plugin `Core:run()` (default `none` suppresses `InitialSyncPriority = "Server"`, `pull` pulls Studio -> disk)

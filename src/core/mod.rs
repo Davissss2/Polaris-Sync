@@ -1306,6 +1306,35 @@ impl Core {
 		None
 	}
 
+	/// Returns the Roblox DataModel path (`ServerScriptService.Foo.Bar`) for a `Ref`.
+	pub fn instance_path_for_ref(&self, id: Ref) -> Option<String> {
+		let tree = self.tree();
+		let root = tree.root_ref();
+		let mut parts = Vec::new();
+		let mut cur = id;
+		let mut hops = 0usize;
+		while cur != root && hops < 128 {
+			let inst = tree.get_instance(cur)?;
+			parts.push(inst.name.clone());
+			cur = inst.parent();
+			if cur.is_none() {
+				break;
+			}
+			hops += 1;
+		}
+		if parts.is_empty() {
+			return None;
+		}
+		parts.reverse();
+		Some(parts.join("."))
+	}
+
+	/// Returns true when the given instance `Ref` points to a Luau script class.
+	pub fn is_script_ref(&self, id: Ref) -> bool {
+		let tree = self.tree();
+		tree.get_instance(id).is_some_and(|inst| util::is_script(&inst.class))
+	}
+
 	/// Collects every Luau script in the in-memory tree with its Ref, relative
 	/// disk path, DataModel path, and normalized SHA-256 hash for live Studio verification.
 	pub fn collect_script_hashes(&self) -> Vec<crate::server::VerifySyncEntry> {

@@ -539,35 +539,101 @@ impl Handler {
 							|| baseline::normalize_script_path(m_file) == baseline::normalize_script_path(&entry.file)
 					});
 
-					let (disk_sha, studio_sha): (Option<&str>, Option<&str>) = if *is_removal {
-						let studio = found_mismatch
-							.filter(|m| m.get("reason").and_then(Value::as_str) == Some("hash_mismatch"))
-							.and_then(|m| m.get("studioHash").and_then(Value::as_str));
-						(None, studio)
-					} else {
-						let studio = match found_mismatch {
-							None => Some(entry.disk_hash.as_str()),
-							Some(m) => match m.get("reason").and_then(Value::as_str) {
-								Some("hash_mismatch") => m.get("studioHash").and_then(Value::as_str),
-								Some("missing_in_studio") => None,
-								_ => Some(entry.disk_hash.as_str()),
-							},
-						};
-						(Some(entry.disk_hash.as_str()), studio)
-					};
-
 					let base_sha = baseline_opt
 						.as_ref()
 						.and_then(|b| b.get_sha_by_file_or_instance(Some(&entry.file), &entry.path));
 
-					if let Some(d) = baseline::check_script_drift(
-						&entry.file,
-						&entry.path,
-						disk_sha,
-						studio_sha,
-						base_sha,
-					) {
-						drifted.push(d);
+					if *is_removal {
+						match found_mismatch {
+							Some(m) if m.get("reason").and_then(Value::as_str) == Some("missing_in_studio") => {}
+							Some(m) if m.get("reason").and_then(Value::as_str) == Some("hash_mismatch") => {
+								if let Some(studio) = m.get("studioHash").and_then(Value::as_str) {
+									if let Some(d) = baseline::check_script_drift(
+										&entry.file,
+										&entry.path,
+										None,
+										Some(studio),
+										base_sha,
+									) {
+										drifted.push(d);
+									}
+								} else {
+									drifted.push(DriftedScript {
+										file: baseline::normalize_script_path(&entry.file),
+										instance_path: baseline::normalize_instance_path(&entry.path),
+										reason: String::from("studio_unverifiable:hash_mismatch"),
+										studio_sha: None,
+										disk_sha: None,
+										baseline_sha: base_sha.map(str::to_owned),
+									});
+								}
+							}
+							Some(m) => {
+								let r = m.get("reason").and_then(Value::as_str).unwrap_or("unknown");
+								drifted.push(DriftedScript {
+									file: baseline::normalize_script_path(&entry.file),
+									instance_path: baseline::normalize_instance_path(&entry.path),
+									reason: format!("studio_unverifiable:{r}"),
+									studio_sha: m.get("studioHash").and_then(Value::as_str).map(str::to_owned),
+									disk_sha: None,
+									baseline_sha: base_sha.map(str::to_owned),
+								});
+							}
+							None => {
+								drifted.push(DriftedScript {
+									file: baseline::normalize_script_path(&entry.file),
+									instance_path: baseline::normalize_instance_path(&entry.path),
+									reason: String::from("studio_unverifiable:missing_reply"),
+									studio_sha: None,
+									disk_sha: None,
+									baseline_sha: base_sha.map(str::to_owned),
+								});
+							}
+						}
+					} else {
+						let studio_sha: Option<&str> = match found_mismatch {
+							None => Some(entry.disk_hash.as_str()),
+							Some(m) => match m.get("reason").and_then(Value::as_str) {
+								Some("duplicate_sibling") => Some(entry.disk_hash.as_str()),
+								Some("missing_in_studio") => None,
+								Some("hash_mismatch") => {
+									if let Some(sh) = m.get("studioHash").and_then(Value::as_str) {
+										Some(sh)
+									} else {
+										drifted.push(DriftedScript {
+											file: baseline::normalize_script_path(&entry.file),
+											instance_path: baseline::normalize_instance_path(&entry.path),
+											reason: String::from("studio_unverifiable:hash_mismatch"),
+											studio_sha: None,
+											disk_sha: Some(entry.disk_hash.clone()),
+											baseline_sha: base_sha.map(str::to_owned),
+										});
+										continue;
+									}
+								}
+								other => {
+									drifted.push(DriftedScript {
+										file: baseline::normalize_script_path(&entry.file),
+										instance_path: baseline::normalize_instance_path(&entry.path),
+										reason: format!("studio_unverifiable:{}", other.unwrap_or("unknown")),
+										studio_sha: m.get("studioHash").and_then(Value::as_str).map(str::to_owned),
+										disk_sha: Some(entry.disk_hash.clone()),
+										baseline_sha: base_sha.map(str::to_owned),
+									});
+									continue;
+								}
+							},
+						};
+
+						if let Some(d) = baseline::check_script_drift(
+							&entry.file,
+							&entry.path,
+							Some(&entry.disk_hash),
+							studio_sha,
+							base_sha,
+						) {
+							drifted.push(d);
+						}
 					}
 				}
 

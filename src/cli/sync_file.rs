@@ -46,6 +46,20 @@ pub struct SyncFile {
 	#[arg(short = 'f', long)]
 	force: bool,
 
+	/// Abort push if Studio copy drifted since baseline (default: on)
+	#[arg(
+		long = "fail-on-remote-drift",
+		default_value_t = true,
+		num_args = 0..=1,
+		default_missing_value = "true",
+		require_equals = true
+	)]
+	fail_on_remote_drift: bool,
+
+	/// Opt out of remote Studio drift protection and overwrite Studio with local disk
+	#[arg(long = "force-overwrite")]
+	force_overwrite: bool,
+
 	/// Skip Luau syntax pre-validation
 	#[arg(long, alias = "no-check")]
 	no_validate: bool,
@@ -79,6 +93,8 @@ struct SyncFilePayload {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	expected_hash: Option<String>,
 	force: bool,
+	fail_on_remote_drift: bool,
+	force_overwrite: bool,
 	validate: bool,
 	timeout_ms: u64,
 }
@@ -101,12 +117,14 @@ impl SyncFile {
 		let target = client_util::resolve_target(project_path.as_deref(), self.session, self.host, self.port)?;
 		let timeout_ms = self.timeout.saturating_mul(1000).clamp(1000, 120_000);
 
-		let value = run_sync_file(
+		let value = run_sync_file_with_drift(
 			&target,
 			file_path,
 			self.direction.as_str(),
 			self.expected_hash,
 			self.force,
+			self.fail_on_remote_drift,
+			self.force_overwrite,
 			!self.no_validate,
 			timeout_ms,
 		)?;
@@ -148,12 +166,15 @@ impl SyncFile {
 	}
 }
 
-pub fn run_sync_file(
+#[allow(clippy::too_many_arguments)]
+pub fn run_sync_file_with_drift(
 	target: &client_util::TargetSession,
 	path: PathBuf,
 	direction: &str,
 	expected_hash: Option<String>,
 	force: bool,
+	fail_on_remote_drift: bool,
+	force_overwrite: bool,
 	validate: bool,
 	timeout_ms: u64,
 ) -> Result<Value> {
@@ -166,6 +187,8 @@ pub fn run_sync_file(
 				direction: direction.to_owned(),
 				expected_hash,
 				force,
+				fail_on_remote_drift,
+				force_overwrite,
 				validate,
 				timeout_ms,
 			}),

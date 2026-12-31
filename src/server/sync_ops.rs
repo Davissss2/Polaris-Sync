@@ -206,6 +206,135 @@ fn now_unix_secs() -> u64 {
 		.as_secs()
 }
 
+fn snapshot_contains_id(snap: &crate::core::snapshot::AddedSnapshot, target: rbx_dom_weak::types::Ref) -> bool {
+	fn walk_children(children: &[crate::core::snapshot::Snapshot], target: rbx_dom_weak::types::Ref) -> bool {
+		for child in children {
+			if child.id == target || walk_children(&child.children, target) {
+				return true;
+			}
+		}
+		false
+	}
+	snap.id == target || walk_children(&snap.children, target)
+}
+
+/// Evaluates live Studio `VerifySyncRequest` results against `.polaris/sync-baseline.json`.
+/// Always FAILS CLOSED on unreadable Studio sources or malformed replies so stale local
+/// scripts can never overwrite newer remote Studio work.
+fn evaluate_script_drift_against_baseline(
+	present_entries: &[crate::server::VerifySyncEntry],
+	removed_entries: &[crate::server::VerifySyncEntry],
+	mismatched: &[MismatchedScript],
+	baseline_opt: Option<&baseline::SyncBaseline>,
+) -> Vec<DriftedScript> {
+	let mut drifted_scripts: Vec<DriftedScript> = Vec::new();
+
+	for entry in present_entries {
+		let found = mismatched.iter().find(|m| {
+			baseline::normalize_instance_path(&m.path) == baseline::normalize_instance_path(&entry.path)
+				|| baseline::normalize_script_path(&m.file) == baseline::normalize_script_path(&entry.file)
+		});
+		let base_sha = baseline_opt.and_then(|b| b.get_sha_by_file_or_instance(Some(&entry.file), &entry.path));
+
+		let studio_sha: Option<&str> = match found {
+			None => Some(entry.disk_hash.as_str()),
+			Some(m) => match m.reason.as_str() {
+				"duplicate_sibling" => Some(entry.disk_hash.as_str()),
+				"missing_in_studio" => None,
+				"hash_mismatch" => {
+					if let Some(sh) = m.studio_hash.as_deref() {
+						Some(sh)
+					} else {
+						drifted_scripts.push(DriftedScript {
+							file: baseline::normalize_script_path(&entry.file),
+							instance_path: baseline::normalize_instance_path(&entry.path),
+							reason: String::from("studio_unverifiable:hash_mismatch"),
+							studio_sha: None,
+							disk_sha: Some(entry.disk_hash.clone()),
+							baseline_sha: base_sha.map(str::to_owned),
+						});
+						continue;
+					}
+				}
+				other => {
+					drifted_scripts.push(DriftedScript {
+						file: baseline::normalize_script_path(&entry.file),
+						instance_path: baseline::normalize_instance_path(&entry.path),
+						reason: format!("studio_unverifiable:{other}"),
+						studio_sha: m.studio_hash.clone(),
+						disk_sha: Some(entry.disk_hash.clone()),
+						baseline_sha: base_sha.map(str::to_owned),
+					});
+					continue;
+				}
+			},
+		};
+
+		if let Some(d) = baseline::check_script_drift(
+			&entry.file,
+			&entry.path,
+			Some(&entry.disk_hash),
+			studio_sha,
+			base_sha,
+		) {
+			drifted_scripts.push(d);
+		}
+	}
+
+	for entry in removed_entries {
+		let found = mismatched.iter().find(|m| {
+			baseline::normalize_instance_path(&m.path) == baseline::normalize_instance_path(&entry.path)
+				|| baseline::normalize_script_path(&m.file) == baseline::normalize_script_path(&entry.file)
+		});
+		let base_sha = baseline_opt.and_then(|b| b.get_sha_by_file_or_instance(Some(&entry.file), &entry.path));
+
+		match found {
+			Some(m) if m.reason == "missing_in_studio" => {}
+			Some(m) if m.reason == "hash_mismatch" => {
+				if let Some(sh) = m.studio_hash.as_deref() {
+					if let Some(d) =
+						baseline::check_script_drift(&entry.file, &entry.path, None, Some(sh), base_sha)
+					{
+						drifted_scripts.push(d);
+					}
+				} else {
+					drifted_scripts.push(DriftedScript {
+						file: baseline::normalize_script_path(&entry.file),
+						instance_path: baseline::normalize_instance_path(&entry.path),
+						reason: String::from("studio_unverifiable:hash_mismatch"),
+						studio_sha: None,
+						disk_sha: None,
+						baseline_sha: base_sha.map(str::to_owned),
+					});
+				}
+			}
+			Some(m) => {
+				drifted_scripts.push(DriftedScript {
+					file: baseline::normalize_script_path(&entry.file),
+					instance_path: baseline::normalize_instance_path(&entry.path),
+					reason: format!("studio_unverifiable:{}", m.reason),
+					studio_sha: m.studio_hash.clone(),
+					disk_sha: None,
+					baseline_sha: base_sha.map(str::to_owned),
+				});
+			}
+			None => {
+				drifted_scripts.push(DriftedScript {
+					file: baseline::normalize_script_path(&entry.file),
+					instance_path: baseline::normalize_instance_path(&entry.path),
+					reason: String::from("studio_unverifiable:missing_reply"),
+					studio_sha: None,
+					disk_sha: None,
+					baseline_sha: base_sha.map(str::to_owned),
+				});
+			}
+		}
+	}
+
+	drifted_scripts.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.instance_path.cmp(&b.instance_path)));
+	drifted_scripts
+}
+
 #[post("/push")]
 pub async fn push(
 	http_request: HttpRequest,
@@ -541,87 +670,75 @@ pub async fn push(
 	if enforce_drift_guard && (!all_scripts.is_empty() || !removed_scripts.is_empty()) {
 		let mut check_entries = all_scripts.clone();
 		check_entries.extend(removed_scripts.clone());
+		let checked_count = check_entries.len();
 
-		if let Some(ref pre_val) = run_verify(check_entries, false).await {
-			let pre_mism = parse_mismatched(pre_val);
-			let baseline_opt = core.load_baseline();
-			let mut drifted_scripts: Vec<DriftedScript> = Vec::new();
+		let Some(ref pre_val) = run_verify(check_entries, false).await else {
+			return HttpResponse::ServiceUnavailable().json(PushResponse {
+				ok: false,
+				error_code: Some(String::from("REMOTE_DRIFT_CHECK_FAILED")),
+				mode,
+				dry_run: body.dry_run,
+				studio_connected: true,
+				acknowledged: false,
+				in_sync: false,
+				checked_scripts: checked_count,
+				mismatched: Vec::new(),
+				drifted_scripts: Vec::new(),
+				place_id,
+				universe_id,
+				project_name,
+				scripts_only: effective_scripts_only,
+				additions,
+				updates,
+				removals,
+				validation_errors: Vec::new(),
+				compile_errors: Vec::new(),
+				recent_errors: Vec::new(),
+				error: Some(String::from(
+					"Could not verify live Studio SHA-256 before push (Studio did not reply within timeout); push aborted without mutating Studio to prevent overwrites. Retry, update the Polaris Studio plugin, or pass `--force-overwrite`.",
+				)),
+			});
+		};
 
-			for entry in &all_scripts {
-				let found = pre_mism.iter().find(|m| {
-					baseline::normalize_instance_path(&m.path) == baseline::normalize_instance_path(&entry.path)
-						|| baseline::normalize_script_path(&m.file) == baseline::normalize_script_path(&entry.file)
-				});
-				let studio_sha: Option<&str> = match found {
-					None => Some(entry.disk_hash.as_str()),
-					Some(m) => match m.reason.as_str() {
-						"hash_mismatch" => m.studio_hash.as_deref(),
-						"missing_in_studio" => None,
-						_ => Some(entry.disk_hash.as_str()),
-					},
-				};
-				let base_sha = baseline_opt
-					.as_ref()
-					.and_then(|b| b.get_sha_by_file_or_instance(Some(&entry.file), &entry.path));
-				if let Some(d) = baseline::check_script_drift(
-					&entry.file,
-					&entry.path,
-					Some(&entry.disk_hash),
-					studio_sha,
-					base_sha,
-				) {
-					drifted_scripts.push(d);
-				}
-			}
+		let pre_mism = parse_mismatched(pre_val);
+		let baseline_opt = core.load_baseline();
+		let drifted_scripts = evaluate_script_drift_against_baseline(
+			&all_scripts,
+			&removed_scripts,
+			&pre_mism,
+			baseline_opt.as_ref(),
+		);
 
-			for entry in &removed_scripts {
-				let found = pre_mism.iter().find(|m| {
-					baseline::normalize_instance_path(&m.path) == baseline::normalize_instance_path(&entry.path)
-						|| baseline::normalize_script_path(&m.file) == baseline::normalize_script_path(&entry.file)
-				});
-				let studio_sha: Option<&str> = found
-					.filter(|m| m.reason == "hash_mismatch")
-					.and_then(|m| m.studio_hash.as_deref());
-				let base_sha = baseline_opt
-					.as_ref()
-					.and_then(|b| b.get_sha_by_file_or_instance(Some(&entry.file), &entry.path));
-				if let Some(d) = baseline::check_script_drift(&entry.file, &entry.path, None, studio_sha, base_sha) {
-					drifted_scripts.push(d);
-				}
-			}
-
-			if !drifted_scripts.is_empty() {
-				drifted_scripts.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.instance_path.cmp(&b.instance_path)));
-				let count = drifted_scripts.len();
-				return HttpResponse::Conflict().json(PushResponse {
-					ok: false,
-					error_code: Some(String::from("REMOTE_STUDIO_DRIFT")),
-					mode,
-					dry_run: body.dry_run,
-					studio_connected: true,
-					acknowledged: true,
-					in_sync: false,
-					checked_scripts: all_scripts.len() + removed_scripts.len(),
-					mismatched: pre_mism,
-					drifted_scripts,
-					place_id,
-					universe_id,
-					project_name,
-					scripts_only: effective_scripts_only,
-					additions,
-					updates,
-					removals,
-					validation_errors: Vec::new(),
-					compile_errors: Vec::new(),
-					recent_errors: Vec::new(),
-					error: Some(format!(
-						"Remote Studio drift detected on {count} script(s); push aborted without mutating Studio. Run `polaris pull` first or pass `--force-overwrite`."
-					)),
-				});
-			}
-
-			pre_verify_mismatched = Some(pre_mism);
+		if !drifted_scripts.is_empty() {
+			let count = drifted_scripts.len();
+			return HttpResponse::Conflict().json(PushResponse {
+				ok: false,
+				error_code: Some(String::from("REMOTE_STUDIO_DRIFT")),
+				mode,
+				dry_run: body.dry_run,
+				studio_connected: true,
+				acknowledged: true,
+				in_sync: false,
+				checked_scripts: checked_count,
+				mismatched: pre_mism,
+				drifted_scripts,
+				place_id,
+				universe_id,
+				project_name,
+				scripts_only: effective_scripts_only,
+				additions,
+				updates,
+				removals,
+				validation_errors: Vec::new(),
+				compile_errors: Vec::new(),
+				recent_errors: Vec::new(),
+				error: Some(format!(
+					"Remote Studio drift detected on {count} script(s); push aborted without mutating Studio. Run `polaris pull` first or pass `--force-overwrite`."
+				)),
+			});
 		}
+
+		pre_verify_mismatched = Some(pre_mism);
 	}
 
 	// Pre-push real Studio `loadstring` compile check on incoming changes before touching DataModel
@@ -785,9 +902,47 @@ pub async fn push(
 
 	// Auto-reconcile any SHA-256 drifted scripts in Studio when not dry-run.
 	// When `force_full` is set and the connected plugin is older (no VerifySyncRequest reply),
-	// push all tracked scripts unconditionally.
-	let force_push_all = body.force_full && verify_reply.is_none();
+	// ONLY push unconditionally if remote drift protection was explicitly disabled.
+	let force_push_all = body.force_full && verify_reply.is_none() && !enforce_drift_guard;
 	if !body.dry_run && ((!mismatched.is_empty() && compile_errors.is_empty()) || force_push_all) {
+		if enforce_drift_guard && !mismatched.is_empty() {
+			let baseline_opt = core.load_baseline();
+			let drifted_scripts = evaluate_script_drift_against_baseline(
+				&script_entries,
+				&[],
+				&mismatched,
+				baseline_opt.as_ref(),
+			);
+			if !drifted_scripts.is_empty() {
+				let count = drifted_scripts.len();
+				return HttpResponse::Conflict().json(PushResponse {
+					ok: false,
+					error_code: Some(String::from("REMOTE_STUDIO_DRIFT")),
+					mode,
+					dry_run: false,
+					studio_connected: true,
+					acknowledged: acked,
+					in_sync: false,
+					checked_scripts,
+					mismatched,
+					drifted_scripts,
+					place_id,
+					universe_id,
+					project_name,
+					scripts_only: effective_scripts_only,
+					additions,
+					updates,
+					removals,
+					validation_errors: Vec::new(),
+					compile_errors: Vec::new(),
+					recent_errors,
+					error: Some(format!(
+						"Remote Studio drift detected on {count} script(s) before reconcile; reconcile aborted to protect Studio. Run `polaris pull` first or pass `--force-overwrite`."
+					)),
+				});
+			}
+		}
+
 		let (update_refs, add_refs): (Vec<rbx_dom_weak::types::Ref>, Vec<rbx_dom_weak::types::Ref>) = if force_push_all
 		{
 			(script_entries.iter().map(|entry| entry.id).collect(), Vec::new())
@@ -1636,6 +1791,10 @@ struct SyncFileBody {
 	#[serde(default)]
 	force: bool,
 	#[serde(default = "default_true")]
+	fail_on_remote_drift: bool,
+	#[serde(default)]
+	force_overwrite: bool,
+	#[serde(default = "default_true")]
 	validate: bool,
 	#[serde(default = "default_timeout_ms")]
 	timeout_ms: u64,
@@ -1699,7 +1858,20 @@ pub async fn sync_file(
 		}
 	};
 
+	let enforce_drift_guard = body.fail_on_remote_drift && !body.force_overwrite && !body.force;
+
 	if body.direction.eq_ignore_ascii_case("push") || body.direction.eq_ignore_ascii_case("auto") {
+		if core.is_in_play_mode() {
+			return HttpResponse::Conflict().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "IN_PLAY_MODE",
+				"path": body.path.to_string_lossy(),
+				"direction": body.direction,
+				"changed": false,
+				"drift": false,
+				"error": "Cannot sync-file while Studio is in Playtest mode",
+			}));
+		}
 		if let Err((code, reason)) = core.check_write_place_binding() {
 			return HttpResponse::Conflict().json(serde_json::json!({
 				"ok": false,
@@ -1804,8 +1976,85 @@ pub async fn sync_file(
 						});
 					}
 					if let Some(id) = core.find_ref_for_path(&full_path) {
-						if !new_changes.is_empty() {
-							let _ = core.queue().push_to_role(SyncChanges(new_changes), "edit");
+						// Only attach the target addition subtree; never leak unrelated dirty edits/removals
+						let mut target_changes = Changes::new();
+						for snap in new_changes.additions {
+							if snapshot_contains_id(&snap, id) {
+								target_changes.additions.push(snap);
+							}
+						}
+						if !target_changes.is_empty() {
+							let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 120_000));
+							let workspace_dir = core.project().workspace_dir.clone();
+							let rel_file = baseline::normalize_script_path(
+								&full_path
+									.strip_prefix(&workspace_dir)
+									.unwrap_or(&full_path)
+									.to_string_lossy(),
+							);
+							let inst_path = core.instance_path_for_ref(id).unwrap_or_else(|| rel_file.clone());
+
+							if enforce_drift_guard && core.is_script_ref(id) {
+								if let Some(ref d_hash) = disk_hash {
+									let verify_entry = crate::server::VerifySyncEntry {
+										id,
+										file: rel_file.clone(),
+										path: inst_path.clone(),
+										disk_hash: d_hash.clone(),
+									};
+									let (req_id, rx) = core.rpc().register();
+									let _ = core.queue().push_to_role(
+										VerifySyncRequest {
+											request_id: req_id.clone(),
+											scripts: vec![verify_entry.clone()],
+											validate: false,
+										},
+										"edit",
+									);
+									let rpc = core.rpc();
+									let id_clone = req_id.clone();
+									let pre_val = web::block(move || rpc.wait_json(&id_clone, rx, timeout))
+										.await
+										.ok()
+										.and_then(Result::ok);
+									let Some(ref val) = pre_val else {
+										return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+											"ok": false,
+											"errorCode": "REMOTE_DRIFT_CHECK_FAILED",
+											"path": path_str,
+											"direction": "push",
+											"changed": false,
+											"drift": true,
+											"diskHash": disk_hash,
+											"error": "Could not verify live Studio SHA-256 before syncing new file; aborted without mutating Studio.",
+										}));
+									};
+									let pre_mism = parse_mismatched(val);
+									let baseline_opt = core.load_baseline();
+									let drifted = evaluate_script_drift_against_baseline(
+										&[verify_entry],
+										&[],
+										&pre_mism,
+										baseline_opt.as_ref(),
+									);
+									if !drifted.is_empty() {
+										return HttpResponse::Conflict().json(serde_json::json!({
+											"ok": false,
+											"errorCode": "REMOTE_STUDIO_DRIFT",
+											"path": path_str,
+											"direction": "push",
+											"changed": false,
+											"drift": true,
+											"diskHash": disk_hash,
+											"studioHash": drifted[0].studio_sha,
+											"driftedScripts": drifted,
+											"error": "Remote Studio drift detected on target script; sync-file aborted without mutating Studio. Run `polaris pull` first or pass `--force-overwrite`.",
+										}));
+									}
+								}
+							}
+
+							let _ = core.queue().push_to_role(SyncChanges(target_changes), "edit");
 							let (ack_id, ack_rx) = core.rpc().register();
 							let _ = core.queue().push_to_role(
 								SyncAckRequest {
@@ -1815,8 +2064,14 @@ pub async fn sync_file(
 							);
 							let rpc = core.rpc();
 							let ack_clone = ack_id.clone();
-							let timeout = Duration::from_millis(body.timeout_ms.clamp(500, 120_000));
 							let _ = web::block(move || rpc.wait_json(&ack_clone, ack_rx, timeout)).await;
+							if let Some(ref h) = disk_hash {
+								let _ = core.update_baseline_entries(
+									"sync-file",
+									&[(rel_file, Some(inst_path), h.clone())],
+									&[],
+								);
+							}
 							return HttpResponse::Ok().json(SyncFileResponse {
 								ok: true,
 								path: path_str,
@@ -1963,9 +2218,28 @@ pub async fn sync_file(
 				_ => None,
 			})
 	};
+	let is_script = core.is_script_ref(instance_id);
+	let workspace_dir = core.project().workspace_dir.clone();
+	let rel_file = baseline::normalize_script_path(
+		&full_path
+			.strip_prefix(&workspace_dir)
+			.unwrap_or(&full_path)
+			.to_string_lossy(),
+	);
+	let inst_path = core.instance_path_for_ref(instance_id).unwrap_or_else(|| rel_file.clone());
+	let baseline_opt = core.load_baseline();
+	let base_sha: Option<&str> = baseline_opt
+		.as_ref()
+		.and_then(|b| b.get_sha_by_file_or_instance(Some(&rel_file), &inst_path));
 
-	let disk_changed = disk_hash != tree_hash;
-	let studio_changed = studio_hash.is_some() && studio_hash != tree_hash;
+	let disk_changed = match base_sha {
+		Some(b) if is_script => disk_hash.as_deref() != Some(b),
+		_ => disk_hash != tree_hash,
+	};
+	let studio_changed = match base_sha {
+		Some(b) if is_script => studio_hash.as_deref() != Some(b),
+		_ => studio_hash.is_some() && studio_hash != tree_hash,
+	};
 
 	// Already in sync
 	if disk_hash.is_some() && disk_hash == studio_hash {
@@ -1985,26 +2259,46 @@ pub async fn sync_file(
 
 	let effective_direction = match body.direction.as_str() {
 		"push" => {
-			if studio_changed && !body.force {
-				return HttpResponse::Conflict().json(SyncFileResponse {
-					ok: false,
-					path: path_str,
-					direction: String::from("push"),
-					changed: false,
-					drift: true,
-					disk_hash,
-					studio_hash,
-					expected_hash: body.expected_hash.clone(),
-					validation_errors: Vec::new(),
-					error: Some(String::from(
-						"Studio copy drifted from last synced version; pull first or pass --force",
-					)),
-				});
+			if is_script && enforce_drift_guard {
+				if let Some(d) = baseline::check_script_drift(
+					&rel_file,
+					&inst_path,
+					disk_hash.as_deref(),
+					studio_hash.as_deref(),
+					base_sha,
+				) {
+					return HttpResponse::Conflict().json(serde_json::json!({
+						"ok": false,
+						"errorCode": "REMOTE_STUDIO_DRIFT",
+						"path": path_str,
+						"direction": "push",
+						"changed": false,
+						"drift": true,
+						"diskHash": disk_hash,
+						"studioHash": studio_hash,
+						"expectedHash": body.expected_hash,
+						"driftedScripts": [d],
+						"error": "Remote Studio drift detected on script; sync-file aborted without mutating Studio. Run `polaris pull` first or pass `--force-overwrite`.",
+					}));
+				}
+			} else if studio_changed && enforce_drift_guard {
+				return HttpResponse::Conflict().json(serde_json::json!({
+					"ok": false,
+					"errorCode": "REMOTE_STUDIO_DRIFT",
+					"path": path_str,
+					"direction": "push",
+					"changed": false,
+					"drift": true,
+					"diskHash": disk_hash,
+					"studioHash": studio_hash,
+					"expectedHash": body.expected_hash,
+					"error": "Studio copy drifted from last synced version; pull first or pass `--force-overwrite`",
+				}));
 			}
 			"push"
 		}
 		"pull" => {
-			if disk_changed && !body.force {
+			if disk_changed && !body.force && !body.force_overwrite {
 				return HttpResponse::Conflict().json(SyncFileResponse {
 					ok: false,
 					path: path_str,
@@ -2023,7 +2317,66 @@ pub async fn sync_file(
 			"pull"
 		}
 		"auto" => {
-			if disk_changed && studio_changed && !body.force {
+			if is_script {
+				match base_sha {
+					Some(_) => {
+						if disk_changed && studio_changed && enforce_drift_guard {
+							let d = baseline::check_script_drift(
+								&rel_file,
+								&inst_path,
+								disk_hash.as_deref(),
+								studio_hash.as_deref(),
+								base_sha,
+							);
+							return HttpResponse::Conflict().json(serde_json::json!({
+								"ok": false,
+								"errorCode": "REMOTE_STUDIO_DRIFT",
+								"path": path_str,
+								"direction": "auto",
+								"changed": false,
+								"drift": true,
+								"diskHash": disk_hash,
+								"studioHash": studio_hash,
+								"expectedHash": body.expected_hash,
+								"driftedScripts": d.into_iter().collect::<Vec<_>>(),
+								"error": "Both disk and Studio modified this script (3-way conflict); resolve manually or pass `--direction push|pull --force-overwrite`",
+							}));
+						} else if studio_changed && !disk_changed {
+							"pull"
+						} else {
+							"push"
+						}
+					}
+					None => {
+						if disk_hash.is_some() && studio_hash.is_some() && disk_hash != studio_hash && enforce_drift_guard {
+							let d = baseline::check_script_drift(
+								&rel_file,
+								&inst_path,
+								disk_hash.as_deref(),
+								studio_hash.as_deref(),
+								None,
+							);
+							return HttpResponse::Conflict().json(serde_json::json!({
+								"ok": false,
+								"errorCode": "REMOTE_STUDIO_DRIFT",
+								"path": path_str,
+								"direction": "auto",
+								"changed": false,
+								"drift": true,
+								"diskHash": disk_hash,
+								"studioHash": studio_hash,
+								"expectedHash": body.expected_hash,
+								"driftedScripts": d.into_iter().collect::<Vec<_>>(),
+								"error": "Disk and Studio differ without a sync baseline; run `polaris pull` first or pass `--direction push|pull --force-overwrite`",
+							}));
+						} else if studio_hash.is_some() && disk_hash.is_none() {
+							"pull"
+						} else {
+							"push"
+						}
+					}
+				}
+			} else if disk_changed && studio_changed && enforce_drift_guard {
 				return HttpResponse::Conflict().json(SyncFileResponse {
 					ok: false,
 					path: path_str,
@@ -3182,6 +3535,10 @@ struct BatchSyncFilesBody {
 	#[serde(default)]
 	force: bool,
 	#[serde(default = "default_true")]
+	fail_on_remote_drift: bool,
+	#[serde(default)]
+	force_overwrite: bool,
+	#[serde(default = "default_true")]
 	validate: bool,
 	#[serde(default = "default_timeout_ms")]
 	timeout_ms: u64,
@@ -3255,17 +3612,14 @@ pub async fn studio_sync_files(
 	let mut recent_errors: Vec<Value> = Vec::new();
 	let mut acknowledged = true;
 
-	fn snapshot_contains_id(snap: &crate::core::snapshot::AddedSnapshot, target: rbx_dom_weak::types::Ref) -> bool {
-		fn walk_children(children: &[crate::core::snapshot::Snapshot], target: rbx_dom_weak::types::Ref) -> bool {
-			for child in children {
-				if child.id == target || walk_children(&child.children, target) {
-					return true;
-				}
-			}
-			false
-		}
-		snap.id == target || walk_children(&snap.children, target)
+	struct PendingPushFile {
+		label: String,
+		instance_id: rbx_dom_weak::types::Ref,
+		disk_content: String,
+		added_via_rescan: Option<crate::core::snapshot::AddedSnapshot>,
 	}
+	let mut pending_pushes: Vec<PendingPushFile> = Vec::new();
+	let mut push_verify_entries: Vec<crate::server::VerifySyncEntry> = Vec::new();
 
 	for raw in &body.files {
 		let full_path = if raw.is_absolute() {
@@ -3346,7 +3700,7 @@ pub async fn studio_sync_files(
 			continue;
 		}
 
-		// Push path (batched!)
+		// Push path (Phase 1: validate & collect without mutating Studio or Tree)
 		let disk_content = match fs::read_to_string(&full_path) {
 			Ok(c) => c,
 			Err(err) => {
@@ -3385,42 +3739,41 @@ pub async fn studio_sync_files(
 			continue;
 		};
 
-		// Attach only the newly discovered addition subtree containing this target file
-		let mut added_via_rescan = false;
+		let mut added_snap = None;
 		if !rescan_additions.is_empty() {
 			let mut i = 0;
 			while i < rescan_additions.len() {
 				if snapshot_contains_id(&rescan_additions[i], instance_id) {
-					let snap = rescan_additions.remove(i);
-					merged.additions.push(snap);
-					added_via_rescan = true;
+					added_snap = Some(rescan_additions.remove(i));
+					break;
 				} else {
 					i += 1;
 				}
 			}
 		}
 
-		if !added_via_rescan {
-			let file_changes = {
-				let mut tree = core.tree();
-				let mut ch = read::process_changes(instance_id, &mut tree, &core.vfs()).unwrap_or_else(Changes::new);
-				if ch.is_empty() || body.force {
-					if let Some(inst) = tree.get_instance_mut(instance_id) {
-						if util::is_script(&inst.class) {
-							inst.properties
-								.insert(ustr("Source"), Variant::String(disk_content.clone()));
-							let mut upd = UpdatedSnapshot::new(instance_id);
-							upd.properties = Some(inst.properties.clone());
-							ch.update(upd);
-						}
-					}
-				}
-				ch
-			};
-			merged.extend(file_changes);
+		if core.is_script_ref(instance_id) {
+			let rel_file = baseline::normalize_script_path(
+				&full_path
+					.strip_prefix(&workspace_dir)
+					.unwrap_or(&full_path)
+					.to_string_lossy(),
+			);
+			let inst_path = core.instance_path_for_ref(instance_id).unwrap_or_else(|| rel_file.clone());
+			push_verify_entries.push(crate::server::VerifySyncEntry {
+				id: instance_id,
+				file: rel_file,
+				path: inst_path,
+				disk_hash: hash::sha256_source(&disk_content),
+			});
 		}
-		synced += 1;
-		results.push(serde_json::json!({ "file": label, "ok": true, "direction": "push" }));
+
+		pending_pushes.push(PendingPushFile {
+			label,
+			instance_id,
+			disk_content,
+			added_via_rescan: added_snap,
+		});
 	}
 
 	if !validation_errors.is_empty() {
@@ -3432,6 +3785,93 @@ pub async fn studio_sync_files(
 			"validationErrors": validation_errors,
 			"results": results,
 		}));
+	}
+
+	// Phase 2: Remote Studio drift guard (default ON; opt-out ONLY via `forceOverwrite: true` or `failOnRemoteDrift: false`).
+	// Fails CLOSED if Studio cannot confirm live SHA-256 or if any script drifted since baseline.
+	let enforce_drift_guard = body.fail_on_remote_drift && !body.force_overwrite;
+	if enforce_drift_guard && !push_verify_entries.is_empty() {
+		let (req_id, rx) = core.rpc().register();
+		let _ = core.queue().push_to_role(
+			VerifySyncRequest {
+				request_id: req_id.clone(),
+				scripts: push_verify_entries.clone(),
+				validate: false,
+			},
+			"edit",
+		);
+		let rpc = core.rpc();
+		let id_clone = req_id.clone();
+		let pre_val = web::block(move || rpc.wait_json(&id_clone, rx, timeout))
+			.await
+			.ok()
+			.and_then(Result::ok);
+
+		let Some(ref val) = pre_val else {
+			return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "REMOTE_DRIFT_CHECK_FAILED",
+				"acknowledged": false,
+				"drift": true,
+				"synced": 0,
+				"failed": pending_pushes.len() + failed,
+				"error": "Could not verify live Studio SHA-256 before batch sync-files; aborted without mutating Studio to prevent overwrites. Retry or pass `forceOverwrite: true`.",
+				"results": results,
+			}));
+		};
+
+		let pre_mism = parse_mismatched(val);
+		let baseline_opt = core.load_baseline();
+		let drifted = evaluate_script_drift_against_baseline(
+			&push_verify_entries,
+			&[],
+			&pre_mism,
+			baseline_opt.as_ref(),
+		);
+		if !drifted.is_empty() {
+			let count = drifted.len();
+			return HttpResponse::Conflict().json(serde_json::json!({
+				"ok": false,
+				"errorCode": "REMOTE_STUDIO_DRIFT",
+				"acknowledged": true,
+				"drift": true,
+				"synced": 0,
+				"failed": count + failed,
+				"driftedScripts": drifted,
+				"mismatched": pre_mism,
+				"error": format!(
+					"Remote Studio drift detected on {count} script(s); batch sync-files aborted without mutating Studio. Run `polaris pull` first or pass `forceOverwrite: true`."
+				),
+				"results": results,
+			}));
+		}
+	}
+
+	// Phase 3: Build Changes only after drift guard passed
+	for item in pending_pushes {
+		if let Some(snap) = item.added_via_rescan {
+			merged.additions.push(snap);
+		} else {
+			let file_changes = {
+				let mut tree = core.tree();
+				let mut ch = read::process_changes(item.instance_id, &mut tree, &core.vfs()).unwrap_or_else(Changes::new);
+				if ch.is_empty() || body.force {
+					if let Some(inst) = tree.get_instance_mut(item.instance_id) {
+						if util::is_script(&inst.class) {
+							inst.properties
+								.insert(ustr("Source"), Variant::String(item.disk_content.clone()));
+							let mut upd = UpdatedSnapshot::new(item.instance_id);
+							upd.properties = Some(inst.properties.clone());
+							ch.update(upd);
+						}
+					}
+				}
+				ch
+			};
+			merged.extend(file_changes);
+		}
+		synced += 1;
+		results.push(serde_json::json!({ "file": item.label, "ok": true, "direction": "push" }));
 	}
 
 	if !merged.is_empty() {

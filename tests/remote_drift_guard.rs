@@ -300,6 +300,25 @@ impl MockStudio {
 							}
 						}
 					}
+				} else if let Some(inspect) = msg.get("InspectFileRequest") {
+					let req_id = inspect["requestId"].as_str().unwrap().to_owned();
+					let map = sources_clone.lock().unwrap();
+					let id_key = inspect.get("instanceId").map(ToString::to_string).unwrap_or_default();
+					let src = ref_map
+						.get(&id_key)
+						.and_then(|p| map.get(p))
+						.or_else(|| if map.len() == 1 { map.values().next() } else { None })
+						.cloned();
+					let _ = pclient
+						.post(format!("{addr_owned}/rpc/result"))
+						.json(&json!({
+							"clientId": client_id,
+							"requestId": req_id,
+							"ok": true,
+							"exists": src.is_some(),
+							"source": src,
+						}))
+						.send();
 				} else if let Some(ack) = msg.get("SyncAckRequest") {
 					let req_id = ack["requestId"].as_str().unwrap().to_owned();
 					let _ = pclient
@@ -857,5 +876,247 @@ fn diff_scripts_only_returns_structured_changes_with_all_three_kinds() {
 	assert_eq!(changes[2]["diskSha"], Value::Null);
 	assert_eq!(changes[2]["baselineSha"], json!(hash::sha256_source(studio_only_base)));
 
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_files_aborts_on_remote_drift_even_with_force_true_and_allows_force_overwrite() {
+	let dir = unique_temp_dir("drift_sync_files");
+	let proj_path = write_test_project(&dir, "SyncFilesGame", 940101, 940202);
+	let script_rel = "src/ServerScriptService/Main.server.luau";
+	let script_path = dir.join(script_rel);
+
+	let base_src = "local v = 'base_v1'\n";
+	let disk_src = "local v = 'stale_local_v2'\n";
+	let studio_src = "local v = 'newer_studio_v3'\n";
+
+	fs::write(&script_path, disk_src).unwrap();
+
+	let mut base = baseline::SyncBaseline::new("pull", Some(940101));
+	base.upsert(script_rel, Some("ServerScriptService.Main"), &hash::sha256_source(base_src));
+	baseline::save(&dir, &base).unwrap();
+
+	let project = Project::load(&proj_path).unwrap();
+	let core = Arc::new(Core::new_with_options(project, false, true, true).unwrap());
+	core.consent().set_auto_accept(true);
+
+	let port = free_port();
+	let addr = format!("http://127.0.0.1:{port}");
+	let core_srv = core.clone();
+	thread::spawn(move || {
+		let server = Server::new(core_srv, "127.0.0.1", port, None);
+		let _ = server.start();
+	});
+	wait_for_server(&addr);
+
+	let client = Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+	let client_id = 5001;
+	subscribe_edit(&client, &addr, client_id, "SyncFilesGame", 940101, 940202);
+
+	let mut studio_sources = HashMap::new();
+	studio_sources.insert(String::from("ServerScriptService.Main"), studio_src.to_owned());
+	let studio = MockStudio::start(&addr, client_id, studio_sources, HashMap::new());
+
+	// 1. Default batch sync-files (even with force=true!) MUST abort with 409 REMOTE_STUDIO_DRIFT
+	let resp = client
+		.post(format!("{addr}/sync-files"))
+		.json(&json!({
+			"files": [script_rel],
+			"direction": "push",
+			"force": true,
+			"validate": true,
+			"timeoutMs": 10_000,
+		}))
+		.send()
+		.unwrap();
+	assert_eq!(resp.status().as_u16(), 409, "expected 409 Conflict on drifted sync-files");
+	let body: Value = resp.json().unwrap();
+	assert_eq!(body["ok"], Value::Bool(false));
+	assert_eq!(body["errorCode"], json!("REMOTE_STUDIO_DRIFT"));
+	assert_eq!(body["drift"], Value::Bool(true));
+	assert_eq!(body["driftedScripts"].as_array().unwrap().len(), 1);
+	assert_eq!(
+		studio.sync_changes_count.load(Ordering::SeqCst),
+		0,
+		"Studio must NOT be mutated when sync-files detects REMOTE_STUDIO_DRIFT"
+	);
+	assert_eq!(
+		studio.sources.lock().unwrap().get("ServerScriptService.Main").unwrap(),
+		studio_src
+	);
+
+	// 2. Explicit forceOverwrite=true succeeds and updates Studio + baseline
+	let resp2 = client
+		.post(format!("{addr}/sync-files"))
+		.json(&json!({
+			"files": [script_rel],
+			"direction": "push",
+			"force": true,
+			"forceOverwrite": true,
+			"validate": true,
+			"timeoutMs": 10_000,
+		}))
+		.send()
+		.unwrap();
+	assert!(resp2.status().is_success(), "forceOverwrite sync-files should succeed");
+	let body2: Value = resp2.json().unwrap();
+	assert_eq!(body2["ok"], Value::Bool(true));
+	assert_eq!(
+		studio.sources.lock().unwrap().get("ServerScriptService.Main").unwrap(),
+		disk_src
+	);
+
+	studio.shutdown(&addr, client_id);
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn push_and_sync_files_fail_closed_when_studio_verify_times_out() {
+	let dir = unique_temp_dir("drift_fail_closed");
+	let proj_path = write_test_project(&dir, "FailClosedGame", 950101, 950202);
+	let script_rel = "src/ServerScriptService/Main.server.luau";
+	let disk_src = "local v = 'local_edit'\n";
+	fs::write(dir.join(script_rel), disk_src).unwrap();
+
+	let project = Project::load(&proj_path).unwrap();
+	let core = Arc::new(Core::new_with_options(project, false, true, true).unwrap());
+	core.consent().set_auto_accept(true);
+
+	let port = free_port();
+	let addr = format!("http://127.0.0.1:{port}");
+	let core_srv = core.clone();
+	thread::spawn(move || {
+		let server = Server::new(core_srv, "127.0.0.1", port, None);
+		let _ = server.start();
+	});
+	wait_for_server(&addr);
+
+	let client = Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+	let client_id = 5002;
+	// Subscribed Studio client that never answers VerifySyncRequest (simulates timeout / hung Studio)
+	subscribe_edit(&client, &addr, client_id, "FailClosedGame", 950101, 950202);
+
+	let push_resp = client
+		.post(format!("{addr}/push"))
+		.json(&json!({
+			"scriptsOnly": true,
+			"validate": true,
+			"timeoutMs": 600,
+		}))
+		.send()
+		.unwrap();
+	assert_eq!(push_resp.status().as_u16(), 503, "push must fail closed on verify timeout");
+	let push_body: Value = push_resp.json().unwrap();
+	assert_eq!(push_body["ok"], Value::Bool(false));
+	assert_eq!(push_body["errorCode"], json!("REMOTE_DRIFT_CHECK_FAILED"));
+
+	let batch_resp = client
+		.post(format!("{addr}/sync-files"))
+		.json(&json!({
+			"files": [script_rel],
+			"direction": "push",
+			"validate": true,
+			"timeoutMs": 600,
+		}))
+		.send()
+		.unwrap();
+	assert_eq!(batch_resp.status().as_u16(), 503, "sync-files must fail closed on verify timeout");
+	let batch_body: Value = batch_resp.json().unwrap();
+	assert_eq!(batch_body["ok"], Value::Bool(false));
+	assert_eq!(batch_body["errorCode"], json!("REMOTE_DRIFT_CHECK_FAILED"));
+
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_file_aborts_on_remote_drift_in_push_and_auto_without_mutating_studio() {
+	let dir = unique_temp_dir("drift_sync_file");
+	let proj_path = write_test_project(&dir, "SyncFileGame", 960101, 960202);
+	let script_rel = "src/ServerScriptService/Main.server.luau";
+	let script_path = dir.join(script_rel);
+
+	let disk_src = "local v = 'stale_disk'\n";
+	let studio_src = "local v = 'newer_studio'\n";
+	fs::write(&script_path, disk_src).unwrap();
+
+	let project = Project::load(&proj_path).unwrap();
+	let core = Arc::new(Core::new_with_options(project, false, true, true).unwrap());
+	core.consent().set_auto_accept(true);
+
+	let port = free_port();
+	let addr = format!("http://127.0.0.1:{port}");
+	let core_srv = core.clone();
+	thread::spawn(move || {
+		let server = Server::new(core_srv, "127.0.0.1", port, None);
+		let _ = server.start();
+	});
+	wait_for_server(&addr);
+
+	let client = Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+	let client_id = 5003;
+	subscribe_edit(&client, &addr, client_id, "SyncFileGame", 960101, 960202);
+
+	let mut studio_sources = HashMap::new();
+	studio_sources.insert(String::from("ServerScriptService.Main"), studio_src.to_owned());
+	let studio = MockStudio::start(&addr, client_id, studio_sources, HashMap::new());
+
+	// 1. Without baseline, push MUST block with 409 REMOTE_STUDIO_DRIFT
+	let resp_push = client
+		.post(format!("{addr}/sync-file"))
+		.json(&json!({
+			"path": script_rel,
+			"direction": "push",
+			"validate": true,
+			"timeoutMs": 10_000,
+		}))
+		.send()
+		.unwrap();
+	assert_eq!(resp_push.status().as_u16(), 409);
+	let body_push: Value = resp_push.json().unwrap();
+	assert_eq!(body_push["errorCode"], json!("REMOTE_STUDIO_DRIFT"));
+	assert_eq!(studio.sync_changes_count.load(Ordering::SeqCst), 0);
+
+	// 2. Without baseline, auto MUST ALSO block instead of guessing and overwriting Studio
+	let resp_auto = client
+		.post(format!("{addr}/sync-file"))
+		.json(&json!({
+			"path": script_rel,
+			"direction": "auto",
+			"validate": true,
+			"timeoutMs": 10_000,
+		}))
+		.send()
+		.unwrap();
+	assert_eq!(resp_auto.status().as_u16(), 409);
+	let body_auto: Value = resp_auto.json().unwrap();
+	assert_eq!(body_auto["errorCode"], json!("REMOTE_STUDIO_DRIFT"));
+	assert_eq!(studio.sync_changes_count.load(Ordering::SeqCst), 0);
+	assert_eq!(
+		studio.sources.lock().unwrap().get("ServerScriptService.Main").unwrap(),
+		studio_src
+	);
+
+	// 3. After recording matching baseline (Studio untouched since baseline), push succeeds
+	let mut base = baseline::SyncBaseline::new("pull", Some(960101));
+	base.upsert(script_rel, Some("ServerScriptService.Main"), &hash::sha256_source(studio_src));
+	baseline::save(&dir, &base).unwrap();
+
+	let resp_ok = client
+		.post(format!("{addr}/sync-file"))
+		.json(&json!({
+			"path": script_rel,
+			"direction": "push",
+			"validate": true,
+			"timeoutMs": 10_000,
+		}))
+		.send()
+		.unwrap();
+	assert!(resp_ok.status().is_success(), "clean push against matching baseline should succeed");
+	assert_eq!(
+		studio.sources.lock().unwrap().get("ServerScriptService.Main").unwrap(),
+		disk_src
+	);
+
+	studio.shutdown(&addr, client_id);
 	let _ = fs::remove_dir_all(&dir);
 }

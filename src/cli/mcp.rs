@@ -1856,9 +1856,22 @@ fn compact_sync_files_response(val: Value) -> Value {
 	if val.get("drift").and_then(Value::as_bool) == Some(true) {
 		head.push_str(" DRIFT");
 	}
+	if let Some(code) = val.get("errorCode").and_then(Value::as_str) {
+		head.push_str(&format!(" [{code}]"));
+	}
 	let mut lines = vec![head];
 	if let Some(err) = val.get("error").and_then(Value::as_str) {
 		lines.push(format!("error: {err}"));
+	}
+	if let Some(drifted) = val.get("driftedScripts").and_then(Value::as_array) {
+		for d in drifted.iter().take(12) {
+			let f = d.get("file").and_then(Value::as_str).unwrap_or("?");
+			let r = d.get("reason").and_then(Value::as_str).unwrap_or("drifted");
+			lines.push(format!("drift: {f} ({r})"));
+		}
+		if drifted.len() > 12 {
+			lines.push(format!("  ... +{} more drifted scripts", drifted.len() - 12));
+		}
 	}
 	if let Some(results) = val.get("results").and_then(Value::as_array) {
 		for item in results {
@@ -3492,12 +3505,14 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 			let file = opt_str(args, "file").ok_or_else(|| anyhow::anyhow!("Missing required argument 'file'"))?;
 			let file_path = resolve_mcp_path_in_context(Path::new(&file), project.as_deref(), false);
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
-			let raw = sync_file::run_sync_file(
+			let raw = sync_file::run_sync_file_with_drift(
 				&target,
 				file_path,
 				opt_str(args, "direction").as_deref().unwrap_or("push"),
 				opt_str(args, "expectedHash"),
 				opt_bool(args, "force").unwrap_or(false),
+				opt_bool(args, "failOnRemoteDrift").unwrap_or(true),
+				opt_bool(args, "forceOverwrite").unwrap_or(false),
 				opt_bool(args, "validate").unwrap_or(true),
 				opt_timeout_ms(args, 15),
 			)?;
@@ -3525,13 +3540,17 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				.map(|f| resolve_mcp_path_in_context(Path::new(f), project.as_deref(), false))
 				.collect();
 			let target = resolve_target_or_autostart(project, session, host, port, auto_start, default_project)?;
+			let fail_on_remote_drift = opt_bool(args, "failOnRemoteDrift").unwrap_or(true);
+			let force_overwrite = opt_bool(args, "forceOverwrite").unwrap_or(false);
 			if resolved_files.len() == 1 && opt_str(args, "expectedHash").is_some() {
-				let val = sync_file::run_sync_file(
+				let val = sync_file::run_sync_file_with_drift(
 					&target,
 					resolved_files[0].clone(),
 					opt_str(args, "direction").as_deref().unwrap_or("push"),
 					opt_str(args, "expectedHash"),
 					opt_bool(args, "force").unwrap_or(false),
+					fail_on_remote_drift,
+					force_overwrite,
 					opt_bool(args, "validate").unwrap_or(true),
 					opt_timeout_ms(args, 15),
 				)?;
@@ -3547,6 +3566,8 @@ fn dispatch_tool(name: &str, args: &Value, default_project: &mut Option<PathBuf>
 				"files": files_payload,
 				"direction": opt_str(args, "direction").unwrap_or_else(|| String::from("push")),
 				"force": opt_bool(args, "force").unwrap_or(false),
+				"failOnRemoteDrift": fail_on_remote_drift,
+				"forceOverwrite": force_overwrite,
 				"validate": opt_bool(args, "validate").unwrap_or(true),
 				"timeoutMs": timeout_ms,
 			});
